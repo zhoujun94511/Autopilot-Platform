@@ -58,8 +58,19 @@ export function connectRemoteTransport(
 
   function markFallback(reason: "timeout" | "error" | "close") {
     if (fellBack && mode === "http") return;
-    if (reason === "timeout" && socket?.readyState === WebSocket.OPEN && !ready) {
-      socket.close(4000, "auth timeout");
+    if (
+      reason === "timeout" &&
+      socket &&
+      (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) &&
+      !ready
+    ) {
+      const stale = socket;
+      socket = null;
+      try {
+        stale.close(4000, "auth timeout");
+      } catch {
+        /* ignore */
+      }
     }
     mode = "http";
     fellBack = true;
@@ -118,9 +129,11 @@ export function connectRemoteTransport(
       }
     });
     sock.addEventListener("close", () => {
+      if (socket === sock) {
+        socket = null;
+      }
       mode = "http";
       ready = false;
-      socket = null;
       clearReadyTimer();
       if (!closedByClient) {
         markFallback("close");

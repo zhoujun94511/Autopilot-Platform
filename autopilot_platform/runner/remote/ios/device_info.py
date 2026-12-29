@@ -122,6 +122,11 @@ def _wda_extras(wda: Any) -> dict[str, Any]:
     extra: dict[str, Any] = {}
     if wda is None:
         return extra
+    backend = str(getattr(wda, "backend_name", "") or "wda")
+    extra["control_backend"] = backend
+    extra["stealth_dim_supported"] = backend == "coredevice"
+    if backend == "coredevice":
+        extra["dimmed"] = bool(getattr(wda, "dimmed", False))
     status = None
     if hasattr(wda, "status"):
         try:
@@ -151,6 +156,12 @@ def _wda_extras(wda: Any) -> dict[str, Any]:
         if isinstance(size, dict):
             width = _int(size.get("width"))
             height = _int(size.get("height"))
+            if width and height:
+                extra["resolution_width"] = width
+                extra["resolution_height"] = height
+        elif isinstance(size, tuple) and len(size) >= 2:
+            width = _int(size[0])
+            height = _int(size[1])
             if width and height:
                 extra["resolution_width"] = width
                 extra["resolution_height"] = height

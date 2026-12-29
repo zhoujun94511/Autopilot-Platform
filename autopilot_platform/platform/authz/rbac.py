@@ -11,7 +11,7 @@ from typing import Final
 
 from sqlalchemy.orm import Session
 
-from ..auth import AuthContext, is_platform_admin
+from ..auth import AuthContext, is_platform_admin, pat_scope_allows_target
 from ..core.models import ProjectRow
 
 # ---------------------------------------------------------------------------
@@ -293,6 +293,28 @@ def can(
     if not res or not act:
         return False
 
+    pid = (project_id or "").strip()
+    raw_oid = (org_id or "").strip()
+    oid = (raw_oid or getattr(auth, "org_id", "") or "").strip()
+
+    # PAT 作用域硬约束（即使令牌归属平台 admin 也不得越权访问绑定项目/组织之外的资源）
+    if (getattr(auth, "token_id", "") or "").strip():
+        tok_proj = (getattr(auth, "token_project_id", "") or "").strip()
+        tok_org = (getattr(auth, "token_org_id", "") or "").strip()
+        if tok_proj or tok_org:
+            if res in PROJECT_CONTENT_RESOURCES and act != ACTION_CREATE:
+                if not pat_scope_allows_target(db, auth, project_id=pid, org_id=raw_oid):
+                    return False
+            elif res == RESOURCE_ORG or (res == RESOURCE_PROJECT and act == ACTION_CREATE):
+                if tok_proj:
+                    return False
+                if tok_org and oid != tok_org:
+                    return False
+            elif res == RESOURCE_POOL:
+                pool_oid = raw_oid if pid else oid
+                if not pat_scope_allows_target(db, auth, project_id=pid, org_id=pool_oid):
+                    return False
+
     if is_platform_admin(auth):
         return policy_allows("platform:admin", res, act)
 
@@ -301,9 +323,6 @@ def can(
 
     if auth.kind != "user":
         return False
-
-    pid = (project_id or "").strip()
-    oid = (org_id or getattr(auth, "org_id", "") or "").strip()
 
     # 项目内容：先卡组织硬隔离，再项目角色 / 本组织管理员 / 同组织 ACL
     if res in PROJECT_CONTENT_RESOURCES and act != ACTION_CREATE:
@@ -359,7 +378,7 @@ def can(
             okey = org_role_key(org_member_role(db, auth.user_id, oid))
             if okey and policy_allows(okey, res, act):
                 return True
-        if pid and act == ACTION_READ:
+        if pid and act == ACTION_READ and user_in_project_org(db, auth.user_id, pid):
             pkey = project_role_key(member_role(db, auth.user_id, pid))
             return bool(pkey and policy_allows(pkey, res, act))
         return False

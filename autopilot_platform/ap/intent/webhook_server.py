@@ -29,6 +29,7 @@ from typing import Any, Callable, cast
 from urllib.parse import urlparse
 
 log = logging.getLogger(__name__)
+_DESIGN_EVENT_LOCK = threading.Lock()
 
 
 def _import_session_from_env() -> dict[str, str] | None:
@@ -77,21 +78,22 @@ def handle_design_event(
         return {"ok": False, "error": "missing case"}
 
     from ..mgmt.logical_import import write_logical_cases_as_drafts
-    from .watch import load_seen_ids, save_seen_ids
+    from .watch import load_seen_revisions, save_seen_revisions
 
-    session = _import_session_from_env()
-    paths = write_logical_cases_as_drafts(
-        project_dir,
-        [case],
-        project_id=str(payload.get("project_id") or case.get("project_id") or ""),
-        subdir=subdir,
-        session=session,
-    )
-    cid = str(case.get("logical_case_id") or case.get("id") or "").strip()
-    if cid:
-        seen = load_seen_ids(project_dir)
-        seen.add(cid)
-        save_seen_ids(project_dir, seen)
+    with _DESIGN_EVENT_LOCK:
+        session = _import_session_from_env()
+        paths = write_logical_cases_as_drafts(
+            project_dir,
+            [case],
+            project_id=str(payload.get("project_id") or case.get("project_id") or ""),
+            subdir=subdir,
+            session=session,
+        )
+        cid = str(case.get("logical_case_id") or case.get("id") or "").strip()
+        if cid:
+            seen_revs = load_seen_revisions(project_dir)
+            seen_revs[cid] = str(case.get("revision_id") or "").strip()
+            save_seen_revisions(project_dir, seen_revs)
     if on_imported:
         on_imported(paths)
     return {
@@ -138,7 +140,19 @@ def make_handler(
             if path not in ("/hooks/intent", "/webhook", "/"):
                 self._json(404, {"ok": False, "error": "not found"})
                 return
-            length = int(self.headers.get("Content-Length") or 0)
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(raw_len)
+            except (TypeError, ValueError):
+                self._json(400, {"ok": False, "error": "invalid content-length"})
+                return
+            if length < 0:
+                self._json(400, {"ok": False, "error": "invalid content-length"})
+                return
+            max_bytes = 4 * 1024 * 1024
+            if length > max_bytes:
+                self._json(413, {"ok": False, "error": "payload too large"})
+                return
             body = self.rfile.read(length) if length > 0 else b"{}"
             sig = self.headers.get("X-MC-Signature") or self.headers.get("x-mc-signature") or ""
             if not verify_signature(body, secret, sig, allow_insecure=insecure_ok):

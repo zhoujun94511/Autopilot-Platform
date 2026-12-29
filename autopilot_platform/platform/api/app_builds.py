@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from ..core import api_messages as msg
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 
 from autopilot_platform.core.schemas import AppBuildListPage, AppBuildOut, AppBuildPurgeOut, AppBuildUpdate
@@ -40,10 +42,10 @@ async def api_upload_app_build(
             file, max_bytes=max_mb * 1024 * 1024 if max_mb > 0 else 0
         )
     except UploadTooLarge as exc:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)) from exc
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    try:
+    def _persist() -> AppBuildOut:
         out = ab.save_app_build_file(
             db,
             upload_name=file.filename or "app.bin",
@@ -65,12 +67,15 @@ async def api_upload_app_build(
             detail=out.name,
         )
         return out
+
+    try:
+        return await asyncio.to_thread(_persist)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     finally:
-        temp_path.unlink(missing_ok=True)
+        await asyncio.to_thread(temp_path.unlink, True)
 
 
 @router.get("/app-builds", response_model=AppBuildListPage)
@@ -188,15 +193,16 @@ def api_download_app_build(
 @router.delete(
     "/app-builds/{build_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    responses={202: {"description": "Resource removed, file cleanup pending"}},
     response_model=None,
 )
 def api_delete_app_build(
     build_id: str,
     db: Session = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
-) -> None:
+) -> JSONResponse | None:
     try:
-        ab.delete_app_build(db, build_id, auth=auth)
+        cleaned = ab.delete_app_build(db, build_id, auth=auth)
         audit_svc.write_audit_auth(
             db,
             auth,
@@ -204,6 +210,8 @@ def api_delete_app_build(
             resource_type="app_build",
             resource_id=build_id,
         )
+        if not cleaned:
+            return JSONResponse({"cleanup_pending": True}, status_code=status.HTTP_202_ACCEPTED)
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:

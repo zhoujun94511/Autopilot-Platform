@@ -185,6 +185,16 @@ def assess_logical_case(
             result["risk"] = "medium"
         result["is_suspicious"] = result["risk"] != "low"
 
+    from autopilot_platform.ap.intent.expectations import expectation_coverage
+
+    coverage = expectation_coverage(intent_steps or [], expected)
+    result["expectation_coverage"] = coverage
+    if any(row["status"] == "manual" for row in coverage):
+        result["issues"].append("存在尚未关联执行断言的业务期望")
+        result["flags"].append("manual_expectation")
+        if result["risk"] == "low":
+            result["risk"] = "medium"
+        result["is_suspicious"] = True
     # 人审分桶：auto_approvable | needs_review | reject_suggest
     result["review_bucket"] = review_bucket_for_quality(result)
     return result

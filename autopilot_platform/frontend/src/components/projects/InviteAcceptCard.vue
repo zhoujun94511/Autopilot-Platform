@@ -6,7 +6,7 @@ import {
   registerViaInvite,
   type ProjectInvitePreview,
 } from "../../api/projectInvites";
-import { apiErrorMessage } from "../../api";
+import { api, apiErrorMessage, saveOrgId } from "../../api";
 import { storeToRefs } from "pinia";
 import { useShellStore } from "../../stores/shellStore";
 import { useAuthStore } from "../../stores/auth";
@@ -49,6 +49,26 @@ async function loadPreview() {
   }
 }
 
+async function syncInvitedProjectOrg(projectId: string) {
+  const pid = (projectId || "").trim();
+  if (!pid) return;
+  try {
+    const page = await api<{ items?: Array<{ id: string; org_id?: string }> }>(
+      `/api/v1/projects?q=${encodeURIComponent(pid)}&page_size=200`,
+      { useOrgContext: false },
+    );
+    const proj = (page?.items || []).find((item) => item.id === pid);
+    const targetOrgId = (proj?.org_id || "").trim();
+    if (targetOrgId && targetOrgId !== projectsStore.filterOrgId.trim()) {
+      saveOrgId(targetOrgId);
+      await projectsStore.refreshOrgs();
+      projectsStore.selectOrg(targetOrgId);
+    }
+  } catch {
+    /* ignore lookup failure and fall back to current workspace refresh */
+  }
+}
+
 async function applySession(pair: {
   access_token: string;
   refresh_token?: string;
@@ -58,6 +78,8 @@ async function applySession(pair: {
   clearInviteQuery();
   shell.activeTab = "projects";
   if (preview.value?.project_id) {
+    await syncInvitedProjectOrg(preview.value.project_id);
+    await projectsStore.refreshProjects();
     projectsStore.selectProject(preview.value.project_id);
   }
 }
@@ -71,6 +93,7 @@ async function onAcceptLoggedIn() {
     const out = await acceptInvite(token.value);
     msg.value = `已加入项目 ${out.project_id}（${out.role}）`;
     clearInviteQuery();
+    await syncInvitedProjectOrg(out.project_id);
     await shell.refreshForTab("projects");
     projectsStore.selectProject(out.project_id);
     shell.activeTab = "projects";
@@ -83,8 +106,9 @@ async function onAcceptLoggedIn() {
 
 async function onRegister() {
   if (!token.value) return;
-  if (!regUser.value.trim() || regPass.value.length < 8) {
-    error.value = "请填写用户名，密码至少 8 位（须含字母和数字）";
+  const pwd = regPass.value;
+  if (!regUser.value.trim() || pwd.length < 8 || !/[A-Za-z]/.test(pwd) || !/\d/.test(pwd)) {
+    error.value = "请填写用户名，密码需 ≥8 位（含字母和数字）";
     return;
   }
   busy.value = true;
@@ -132,13 +156,13 @@ onMounted(() => {
           <input v-model="regUser" autocomplete="username" />
         </label>
         <label>
-          密码（≥6 位）
+          密码 · ≥8 位（含字母和数字）
           <input v-model="regPass" type="password" autocomplete="new-password" />
         </label>
         <button type="button" class="primary" :disabled="busy" @click="onRegister">
           注册并加入
         </button>
-        <p class="muted">密码至少 8 位，须同时含字母和数字。</p>
+        <p class="muted">密码要求：≥8 位（含字母和数字）。</p>
       </div>
     </template>
   </div>

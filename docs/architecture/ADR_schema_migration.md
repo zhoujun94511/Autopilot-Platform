@@ -14,12 +14,10 @@
 
 ## 决策（切流后）
 
-1. **空库**：`alembic upgrade head`，再跑 `migrate_schema`（预订索引等数据修复）。  
-2. **已有库**：保持 `create_all` + `migrate_schema`（幂等），然后：  
-   - 无 `alembic_version` → `alembic stamp head`（**禁止**对已有表重跑 baseline DDL）  
-   - 已有版本表 → `alembic upgrade head`（后续 revision）  
-3. **新变更**：优先 `alembic revision`；`SCHEMA_ADDS` 为兼容补列层，非唯一真源。  
-4. alembic 进入主依赖；`.[migrate]` extra 保留兼容。
+1. 空库和有 revision 记录的数据库先执行 `alembic upgrade head`。确认当前 revision 后再执行 `migrate_schema`，处理预订索引和兼容数据修复。
+2. 未加入版本管理的历史库先运行 `create_all` 和 `migrate_schema`，再用 `alembic stamp head` 接管版本，保留原有业务表。
+3. PostgreSQL 启动时，独立连接持有事务级 advisory lock，串行执行 schema 判断、升级、接管和兼容修复。最多等锁 120 秒。超过期限本次启动失败，可待迁移完成后重新启动。SQLite 使用仓库默认的单实例启动方式。
+4. 新字段优先加入 Alembic revision。`SCHEMA_ADDS` 继续服务历史库。Alembic 属于主依赖，`.[migrate]` 保留兼容。
 
 ## 日常改库
 
@@ -30,7 +28,7 @@
   → 测试：init_db 空库 / 旧库缺列 / scratch upgrade+downgrade
 ```
 
-现网首次升级到本切流版本：启动即 `stamp head`（表已存在时），无需手工操作。
+未版本化的现网历史库由应用启动流程自动接管。使用独立 Alembic 命令的部署在服务启动前执行迁移，避免与应用启动迁移重叠。
 
 ## 切流条件
 
@@ -48,6 +46,6 @@
 
 ## 后果
 
-- 空库可版本化建表；旧库零停机 stamp。  
+- 空库按版本建表，历史库完成兼容修复后登记版本。
 - baseline 之后的 DDL 可审计回放。  
 - `SCHEMA_ADDS` 短期仍承担缺列补齐与预订索引修复。

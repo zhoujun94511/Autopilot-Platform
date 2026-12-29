@@ -2,8 +2,7 @@
 
 关键字 id 见 keyword_defs 定义（参考 reverse/docs/manifests/Public_CommonKeyword.json，51 条），行为依据
 reverse/keyword/sources/CommonKeyword.java。
-绝大多数为无外部依赖的纯工具，用 Python 标准库实现；依赖原生/COM/图像比对等
-极少数能力降级为 NotImplementedKeyword 但仍注册。
+Excel 和图像处理在使用时加载对应的 Python 包。
 
 约定：
 - out 参数的「值」即要写入的变量名，函数 return {<形参值>: 结果}。
@@ -26,9 +25,9 @@ import uuid
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from ..registry import keyword, KeywordError, NotImplementedKeyword
+from ..registry import keyword, KeywordError, python_dependency
 from ..context import ExecutionContext
-from ...runtime.paths import join_project, to_native
+from ...runtime.paths import resolve_keyword_file
 
 
 # --------------------------------------------------------------------------- #
@@ -89,12 +88,11 @@ def _compare_num(d1, d2, exp: str) -> bool:
 
 
 def _resolve_proj_path(ctx: ExecutionContext, file_position: str, file_path: str) -> str:
-    """工程/本地定位：工程相对 ctx.variables['__project_path__']（若有），本地按原样。"""
-    fp = to_native(file_path)
+    """工程/本地定位：工程相对 ctx.variables['__project_path__']（若有），本地受沙箱约束。"""
+    base = str(ctx.variables.get("__project_path__", "") or "")
     if file_position == "工程":
-        base = ctx.variables.get("__project_path__", "")
-        return join_project(base, fp) if base else fp
-    return fp
+        return resolve_keyword_file(file_path, base)
+    return resolve_keyword_file(file_path, base, allow_outside_when_local=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -290,9 +288,8 @@ def define_metadata(ctx: ExecutionContext, metadataName="", metadataValue="", **
          out_params=["out"], legacy_impl="CommonKeyword:readFile")
 def read_file(ctx: ExecutionContext, path="", format="UTF-8", out="out", **_kw):
     """读取文本文件全部内容（按行拼接，每行追加换行），存入 out 变量。"""
-    p = to_native(path)
-    base = ctx.variables.get("__project_path__", "")
-    full = join_project(base, p) if base else p
+    base = str(ctx.variables.get("__project_path__", "") or "")
+    full = resolve_keyword_file(str(path or ""), base)
     enc = (format or "UTF-8").replace("UTF-8", "utf-8")
     with open(full, "r", encoding=enc) as f:
         content = "".join(line.rstrip("\n") + "\n" for line in f)
@@ -688,11 +685,8 @@ def create_csv(ctx: ExecutionContext, FilePosition="工程", filePath="",
 # Excel（openpyxl，1 起索引）
 # --------------------------------------------------------------------------- #
 def _excel_load(full):
-    try:
-        # noinspection PyUnresolvedReferences
-        import openpyxl
-    except ImportError:
-        raise NotImplementedKeyword("缺少 openpyxl 依赖，无法操作 Excel")
+    with python_dependency("Excel 单元格操作", "openpyxl", "openpyxl"):
+        import openpyxl  # 延迟：可选 Excel extra
     return openpyxl.load_workbook(full)
 
 
@@ -704,9 +698,12 @@ def excel_edit(ctx: ExecutionContext, filePosition="工程", filePath="", sheetI
     """修改 excel 指定单元格的值并保存（索引 1 起）。"""
     full = _resolve_proj_path(ctx, filePosition, filePath)
     wb = _excel_load(full)
-    ws = wb.worksheets[_to_int(sheetIndex, 1) - 1]
-    ws.cell(row=_to_int(rowIndex, 1), column=_to_int(colIndex, 1), value=value)
-    wb.save(full)
+    try:
+        ws = wb.worksheets[_to_int(sheetIndex, 1) - 1]
+        ws.cell(row=_to_int(rowIndex, 1), column=_to_int(colIndex, 1), value=value)
+        wb.save(full)
+    finally:
+        wb.close()
 
 
 # noinspection PyPep8Naming
@@ -717,9 +714,12 @@ def excel_write(ctx: ExecutionContext, filePosition="工程", filePath="", sheet
     """向 excel 单元格写入值并保存（索引 1 起）。"""
     full = _resolve_proj_path(ctx, filePosition, filePath)
     wb = _excel_load(full)
-    ws = wb.worksheets[_to_int(sheetIndex, 1) - 1]
-    ws.cell(row=_to_int(rowIndex, 1), column=_to_int(colIndex, 1), value=value)
-    wb.save(full)
+    try:
+        ws = wb.worksheets[_to_int(sheetIndex, 1) - 1]
+        ws.cell(row=_to_int(rowIndex, 1), column=_to_int(colIndex, 1), value=value)
+        wb.save(full)
+    finally:
+        wb.close()
 
 
 # noinspection PyPep8Naming
@@ -730,9 +730,12 @@ def excel_read(ctx: ExecutionContext, filePosition="工程", filePath="", sheetI
     """读取 excel 指定单元格的值（索引 1 起）。"""
     full = _resolve_proj_path(ctx, filePosition, filePath)
     wb = _excel_load(full)
-    ws = wb.worksheets[_to_int(sheetIndex, 1) - 1]
-    v = ws.cell(row=_to_int(rowIndex, 1), column=_to_int(colIndex, 1)).value
-    return {value: "" if v is None else str(v)}
+    try:
+        ws = wb.worksheets[_to_int(sheetIndex, 1) - 1]
+        v = ws.cell(row=_to_int(rowIndex, 1), column=_to_int(colIndex, 1)).value
+        return {value: "" if v is None else str(v)}
+    finally:
+        wb.close()
 
 
 # noinspection PyPep8Naming
@@ -743,14 +746,17 @@ def excel_del_row(ctx: ExecutionContext, filePosition="工程", filePath="", she
     """删除 excel 某行：上移整行 或 仅清空该行内容。"""
     full = _resolve_proj_path(ctx, filePosition, filePath)
     wb = _excel_load(full)
-    ws = wb.worksheets[_to_int(sheetIndex, 1) - 1]
-    r = _to_int(rowIndex, 1)
-    if delType == "删除行内容且下行上移":
-        ws.delete_rows(r, 1)
-    else:
-        for c in range(1, ws.max_column + 1):
-            ws.cell(row=r, column=c, value=None)
-    wb.save(full)
+    try:
+        ws = wb.worksheets[_to_int(sheetIndex, 1) - 1]
+        r = _to_int(rowIndex, 1)
+        if delType == "删除行内容且下行上移":
+            ws.delete_rows(r, 1)
+        else:
+            for c in range(1, ws.max_column + 1):
+                ws.cell(row=r, column=c, value=None)
+        wb.save(full)
+    finally:
+        wb.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -765,8 +771,8 @@ def compare_image(ctx: ExecutionContext, imgPath1="", imgPath2="", imgStartX="0"
 
     imgStartX/Y/EndX/Y 指定对比区域(均为0时对比整图)；expectSimilarity 期望相似度百分比[0~100]。
     """
-    # noinspection PyUnresolvedReferences,PyPackageRequirements
-    import cv2
+    with python_dependency("图片相似度比较", "cv2", "opencv-python-headless"):
+        import cv2
 
     a = cv2.imread(imgPath1)
     b = cv2.imread(imgPath2)

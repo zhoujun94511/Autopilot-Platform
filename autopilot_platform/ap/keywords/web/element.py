@@ -24,6 +24,7 @@ from .driver import (
     locator_to_by,
 )
 from ...model.mapfile import Locator
+from ...runtime.paths import resolve_keyword_file
 
 
 def _is_pw(ctx: ExecutionContext) -> bool:
@@ -60,14 +61,11 @@ def text_input(ctx: ExecutionContext, locator=None, isClear: str = "是",
             el.send_keys(text)
         else:
             # 追加到现有 value（type 默认光标在开头，不能直接敲）
-            try:
-                el.handle.evaluate(
-                    "(el, t) => { el.focus(); el.value = (el.value || '') + t;"
-                    " el.dispatchEvent(new Event('input', {bubbles: true})); }",
-                    str(text),
-                )
-            except _PW_ERRS:
-                el.send_keys(text)
+            el.handle.evaluate(
+                "(el, t) => { el.focus(); el.value = (el.value || '') + t;"
+                " el.dispatchEvent(new Event('input', {bubbles: true})); }",
+                str(text),
+            )
         return
     if _is_yes(isClear):
         el.clear()
@@ -536,8 +534,12 @@ def key_press_with_selenium(ctx: ExecutionContext, locator=None, modifierkey="",
          legacy_impl="WebElementKeyword:uploadFile")
 def upload_file(ctx: ExecutionContext, locator=None, text="", **_kw) -> None:
     """普通 input[type=file] 上传：直接向元素 send_keys 文件路径。"""
-    path = str(text or "")
-    if not path or not os.path.isfile(path):
+    raw_path = str(text or "").strip()
+    if not raw_path:
+        raise KeywordError(f"上传文件不存在: {raw_path!r}")
+    proj = str(ctx.get_var("__project_path__", "") or "")
+    path = resolve_keyword_file(raw_path, proj)
+    if not os.path.isfile(path):
         raise KeywordError(f"上传文件不存在: {path!r}")
     el = find_element(ctx, locator)
     el.send_keys(path)

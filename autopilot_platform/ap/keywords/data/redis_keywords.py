@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..registry import keyword, KeywordError
+from ..registry import keyword, KeywordError, python_dependency
 from ..context import ExecutionContext
+from ...runtime.paths import resolve_keyword_file
 
 
 def _manager(ctx: ExecutionContext) -> dict:
@@ -17,11 +18,8 @@ def _manager(ctx: ExecutionContext) -> dict:
 
 
 def default_redis_factory(ip: str, port: int, password: str, db: int):
-    try:
-        # noinspection PyUnresolvedReferences,PyPackageRequirements
+    with python_dependency("Redis 连接", "redis", "redis"):
         import redis
-    except ImportError as e:  # pragma: no cover
-        raise KeywordError("未安装 redis 库。pip install redis") from e
     return redis.Redis(host=ip, port=port, password=password or None, db=db,
                        decode_responses=True)
 
@@ -279,7 +277,9 @@ def delete_redis_scored_set(ctx: ExecutionContext, alias="", dbIndex="0",
 def delete_redis_key_from_file(ctx: ExecutionContext, alias="", dbIndex="0",
                                filePath="", **_kw) -> None:
     c = _c(ctx, alias, dbIndex)
-    with open(filePath, "r", encoding="utf-8") as f:
+    proj = str(ctx.get_var("__project_path__", "") or "")
+    full = resolve_keyword_file(str(filePath or ""), proj)
+    with open(full, "r", encoding="utf-8") as f:
         keys = [line.strip() for line in f if line.strip()]
     if keys:
         c.delete(*keys)

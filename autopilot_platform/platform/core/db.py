@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import time
 from collections.abc import Generator
 from typing import Optional
 
@@ -9,8 +12,74 @@ from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from .settings import database_url
+from .settings import (
+    database_url,
+    db_max_overflow,
+    db_pool_recycle,
+    db_pool_size,
+    db_pool_timeout,
+)
 from .schema_adds import SCHEMA_ADDS as _SCHEMA_ADDS
+
+log = logging.getLogger("autopilot_platform.platform.db")
+
+
+def _db_slow_query_ms() -> float | None:
+    """读取慢查询阈值（毫秒，默认 500；负值表示关闭）。"""
+    raw = os.environ.get("MC_DB_SLOW_QUERY_MS", "500").strip()
+    if not raw:
+        return 500.0
+    try:
+        val = float(raw)
+    except ValueError:
+        return 500.0
+    return None if val < 0 else val
+
+
+def _attach_slow_query_listeners(engine: Engine) -> None:
+    if not isinstance(engine, Engine):
+        return
+    @event.listens_for(engine, "before_cursor_execute")
+    def _before_cursor_execute(
+        conn, _cursor, _statement, _parameters, _context, _executemany
+    ) -> None:  # noqa: ANN001
+        stack = conn.info.setdefault("_mc_query_start_times", [])
+        stack.append(time.perf_counter())
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def _after_cursor_execute(
+        conn, _cursor, statement, _parameters, _context, _executemany
+    ) -> None:  # noqa: ANN001
+        stack = conn.info.get("_mc_query_start_times")
+        if not stack:
+            return
+        started = stack.pop()
+        threshold_ms = _db_slow_query_ms()
+        if threshold_ms is None:
+            return
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if elapsed_ms >= threshold_ms:
+            try:
+                from .metrics import inc_db_slow_query
+
+                inc_db_slow_query()
+            except Exception:  # noqa: BLE001
+                pass
+            stmt_preview = " ".join(str(statement or "").split())[:200]
+            log.warning(
+                "Slow DB query (%.1fms >= %.1fms): %s",
+                elapsed_ms,
+                threshold_ms,
+                stmt_preview,
+            )
+
+    @event.listens_for(engine, "handle_error")
+    def _handle_cursor_error(exception_context) -> None:  # noqa: ANN001
+        conn = getattr(exception_context, "connection", None)
+        if conn is not None:
+            stack = conn.info.get("_mc_query_start_times")
+            if stack:
+                stack.pop()
 
 
 class Base(DeclarativeBase):
@@ -44,9 +113,14 @@ def get_engine(url: str | None = None) -> Engine:
         if sqlite_memory:
             kwargs["poolclass"] = StaticPool
     else:
-        # PostgreSQL / 其它：断线重连探测
+        # PostgreSQL / 其它：断线重连探测与连接池参数
         kwargs["pool_pre_ping"] = True
+        kwargs["pool_size"] = db_pool_size()
+        kwargs["max_overflow"] = db_max_overflow()
+        kwargs["pool_recycle"] = db_pool_recycle()
+        kwargs["pool_timeout"] = db_pool_timeout()
     engine = create_engine(db_url, connect_args=connect_args, **kwargs)
+    _attach_slow_query_listeners(engine)
 
     if db_url.startswith("sqlite"):
 
@@ -93,6 +167,9 @@ def migrate_schema(engine: Engine) -> list[str]:
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {typ}"))
             cols.add(column)
             applied.append(f"{table}.{column}")
+        if "design_logical_cases.requires_versioned_evidence" in applied:
+            conn.execute(text("UPDATE design_logical_cases SET revision_id = id "
+                              "WHERE revision_id IS NULL OR revision_id = ''"))
         if engine.dialect.name in {"sqlite", "postgresql"} and _table_columns(
             engine, "device_reservations"
         ):
@@ -125,6 +202,14 @@ def migrate_schema(engine: Engine) -> list[str]:
                         ") WHERE reservation_id IS NULL"
                     )
                 )
+        if "schedules.creator_user_id" in applied:
+            conn.execute(text("""UPDATE schedules SET creator_user_id = (
+    SELECT u.id FROM users u WHERE u.username = schedules.created_by
+      AND u.created_at <= schedules.created_at
+) WHERE creator_user_id IS NULL"""))
+            conn.execute(text(
+                "UPDATE schedules SET enabled = false, next_run_at = NULL WHERE creator_user_id IS NULL"
+            ))
         apply_concurrency_indexes(conn)
         applied.extend(_widen_backend_mode_columns(engine, conn))
     return applied
@@ -242,6 +327,42 @@ def apply_concurrency_indexes(conn) -> None:
             "CREATE INDEX IF NOT EXISTS ix_jobs_status_created_at "
             "ON jobs (status, created_at)"
         )
+    art_cols = _cols("artifacts")
+    if "sha256" in art_cols:
+        _exec(
+            "CREATE INDEX IF NOT EXISTS ix_artifacts_sha256 "
+            "ON artifacts (sha256)"
+        )
+    drs_cols = _cols("device_remote_sessions")
+    if "reservation_id" in drs_cols:
+        _exec(
+            "CREATE INDEX IF NOT EXISTS ix_device_remote_sessions_reservation_id "
+            "ON device_remote_sessions (reservation_id)"
+        )
+    if {"id", "device_id", "status"} <= drs_cols and conn.dialect.name in {
+        "sqlite",
+        "postgresql",
+    }:
+        order_col = "created_at DESC, id DESC" if "created_at" in drs_cols else "id DESC"
+        set_closed = (
+            "status = 'closed', closed_at = CURRENT_TIMESTAMP"
+            if "closed_at" in drs_cols
+            else "status = 'closed'"
+        )
+        _exec(
+            f"UPDATE device_remote_sessions SET {set_closed} WHERE id IN ("
+            "SELECT id FROM ("
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY device_id "
+            f"ORDER BY {order_col}) AS rn "
+            "FROM device_remote_sessions "
+            "WHERE status IN ('pending', 'ready', 'connected')"
+            ") ranked WHERE rn > 1)"
+        )
+        _exec(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_device_remote_session_active "
+            "ON device_remote_sessions (device_id) "
+            "WHERE status IN ('pending', 'ready', 'connected')"
+        )
 
 
 def _migrate_sqlite(engine: Engine) -> None:
@@ -286,6 +407,8 @@ def init_db(url: str | None = None) -> None:
 
     db_url = url or database_url()
     apply_schema_cutover(engine, db_url)
+    # Alembic fileConfig 默认 disable_existing_loggers=True，避免静默掉慢查询日志
+    log.disabled = False
     ensure_bootstrap_admin()
 
 
@@ -313,12 +436,16 @@ def reset_engine() -> None:
     _SessionLocal = None
     from ..artifacts.storage import reset_artifact_store
     from ..artifacts.app_build_storage import reset_app_build_store
+    from ..artifacts.report_object_store import reset_report_object_store
 
     reset_artifact_store()
     reset_app_build_store()
+    reset_report_object_store()
     from ..identity.oidc import reset_oidc_cache
+    from ..identity.saml import reset_saml_cache
 
     reset_oidc_cache()
+    reset_saml_cache()
     from ..ops.runtime_config import reload_runtime_config
 
     reload_runtime_config()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,8 +19,21 @@ from autopilot_platform.core.schemas import (
 
 from ..core import api_messages as msg
 from ..auth import AuthContext
-from ..core.models import OrganizationMemberRow, OrganizationRow, UserRow, db_get, new_id
-from .projects import is_platform_admin
+from ..core.models import (
+    AppBuildRow,
+    ArtifactRow,
+    JobRow,
+    OrganizationMemberRow,
+    OrganizationRow,
+    ProjectMemberRow,
+    ProjectRow,
+    ResourceAclRow,
+    ScheduleRow,
+    UserRow,
+    db_get,
+    new_id,
+)
+from .projects import _lock_project_membership, is_platform_admin
 from ..core.list_page import slice_page
 from ..services.shared.pagination import paginate
 
@@ -295,6 +308,8 @@ def add_org_member(
     if role not in ("owner", "admin", "member"):
         raise ValueError(msg.ORG_ROLE_INVALID)
     assert_can_add_org_member(db, auth, oid, target_role=role)
+    _lock_org_membership(db, oid)
+    assert_can_add_org_member(db, auth, oid, target_role=role)
     actor = None if is_platform_admin(auth) else org_member_role(db, auth.user_id, oid)
     existing = db.scalars(
         select(OrganizationMemberRow).where(
@@ -309,6 +324,7 @@ def add_org_member(
             return OrganizationMemberOut(
                 user_id=user.id, username=user.username, role=existing.role, org_id=oid
             )
+        _assert_org_member_role_change(db, auth, existing, role)
         existing.role = role
         db.commit()
         return OrganizationMemberOut(
@@ -326,6 +342,9 @@ def add_org_member(
         db.commit()
     except IntegrityError:
         db.rollback()
+        _lock_org_membership(db, oid)
+        assert_can_add_org_member(db, auth, oid, target_role=role)
+        actor = None if is_platform_admin(auth) else org_member_role(db, auth.user_id, oid)
         existing = db.scalars(
             select(OrganizationMemberRow).where(
                 OrganizationMemberRow.org_id == oid,
@@ -340,6 +359,7 @@ def add_org_member(
             return OrganizationMemberOut(
                 user_id=user.id, username=user.username, role=existing.role, org_id=oid
             )
+        _assert_org_member_role_change(db, auth, existing, role)
         existing.role = role
         db.commit()
     return OrganizationMemberOut(
@@ -347,8 +367,35 @@ def add_org_member(
     )
 
 
+def _lock_org_membership(db: Session, org_id: str) -> None:
+    db.execute(
+        update(OrganizationRow).where(OrganizationRow.id == org_id)
+        .values(id=OrganizationRow.id).execution_options(synchronize_session=False)
+    )
+
+
+def _assert_org_member_role_change(
+    db: Session, auth: AuthContext, member: OrganizationMemberRow, role: str | None
+) -> None:
+    if member.role != "owner" or role == "owner":
+        return
+    oid = member.org_id
+    if not is_platform_admin(auth) and org_member_role(db, auth.user_id, oid) != "owner":
+        raise PermissionError(msg.ORG_OWNER_ADMIN_REQUIRED)
+    owners = db.scalar(
+        select(func.count()).select_from(OrganizationMemberRow).where(
+            OrganizationMemberRow.org_id == oid,
+            OrganizationMemberRow.role == "owner",
+        )
+    )
+    if (owners or 0) <= 1:
+        raise ValueError(msg.ORG_CANNOT_REMOVE_LAST_OWNER)
+
+
 def remove_org_member(db: Session, org_id: str, user_id: str, auth: AuthContext) -> None:
     oid = (org_id or "").strip()
+    assert_can_manage_org(db, auth, oid)
+    _lock_org_membership(db, oid)
     assert_can_manage_org(db, auth, oid)
     member = db.scalars(
         select(OrganizationMemberRow).where(
@@ -358,26 +405,66 @@ def remove_org_member(db: Session, org_id: str, user_id: str, auth: AuthContext)
     ).first()
     if member is None:
         raise LookupError(msg.ORG_MEMBER_NOT_FOUND)
-    if member.role == "owner":
-        if (getattr(auth, "role", "") or "") != "admin":
-            caller = db.scalars(
-                select(OrganizationMemberRow).where(
-                    OrganizationMemberRow.org_id == oid,
-                    OrganizationMemberRow.user_id == auth.user_id,
-                )
-            ).first()
-            if caller is None or caller.role != "owner":
-                raise PermissionError(msg.ORG_OWNER_ADMIN_REQUIRED)
-        owners = len(
+    _assert_org_member_role_change(db, auth, member, None)
+
+    org_project_ids = list(
+        db.scalars(select(ProjectRow.id).where(ProjectRow.org_id == oid)).all()
+    )
+    for pid in sorted(org_project_ids):
+        _lock_project_membership(db, str(pid))
+
+    if org_project_ids:
+        owned_project_ids = list(
             db.scalars(
-                select(OrganizationMemberRow).where(
-                    OrganizationMemberRow.org_id == oid,
-                    OrganizationMemberRow.role == "owner",
+                select(ProjectMemberRow.project_id).where(
+                    ProjectMemberRow.user_id == user_id,
+                    ProjectMemberRow.role == "owner",
+                    ProjectMemberRow.project_id.in_(org_project_ids),
                 )
             ).all()
         )
-        if owners <= 1:
-            raise ValueError(msg.ORG_CANNOT_REMOVE_LAST_OWNER)
+        for pid in owned_project_ids:
+            remaining_active_owners = db.scalar(
+                select(func.count())
+                .select_from(ProjectMemberRow)
+                .join(
+                    OrganizationMemberRow,
+                    (OrganizationMemberRow.user_id == ProjectMemberRow.user_id)
+                    & (OrganizationMemberRow.org_id == oid),
+                )
+                .join(UserRow, UserRow.id == ProjectMemberRow.user_id)
+                .where(
+                    ProjectMemberRow.project_id == pid,
+                    ProjectMemberRow.role == "owner",
+                    ProjectMemberRow.user_id != user_id,
+                    UserRow.disabled.is_(False),
+                )
+            )
+            if (remaining_active_owners or 0) < 1:
+                raise ValueError(msg.PROJECT_CANNOT_REMOVE_LAST_OWNER)
+
+        db.execute(
+            delete(ProjectMemberRow).where(
+                ProjectMemberRow.user_id == user_id,
+                ProjectMemberRow.project_id.in_(org_project_ids),
+            )
+        )
+        for rtype, model in (
+            ("artifact", ArtifactRow),
+            ("job", JobRow),
+            ("schedule", ScheduleRow),
+            ("app_build", AppBuildRow),
+        ):
+            db.execute(
+                delete(ResourceAclRow).where(
+                    ResourceAclRow.user_id == user_id,
+                    ResourceAclRow.resource_type == rtype,
+                    ResourceAclRow.resource_id.in_(
+                        select(model.id).where(model.project_id.in_(org_project_ids))
+                    ),
+                )
+            )
+
     db.delete(member)
     db.commit()
 

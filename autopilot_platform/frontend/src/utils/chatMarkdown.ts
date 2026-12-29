@@ -20,7 +20,7 @@ export function renderChatMarkdown(src: string): string {
   const raw = String(src || "");
   if (!raw.trim()) return "";
 
-  // 代码块（保留原文，整体 escape）
+  // 代码块（保留原文，整体 escape；置于独立块占位并在最后还原，防止行内格式/列表/分段破坏代码）
   const blocks: string[] = [];
   let text = raw.replace(/```([\w-]*)\n?([\s\S]*?)```/g, (_m, lang: string, code: string) => {
     const i = blocks.length;
@@ -28,13 +28,10 @@ export function renderChatMarkdown(src: string): string {
     blocks.push(
       `<pre class="md-code"><code class="language-${langLabel}">${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`,
     );
-    return `\u0000BLOCK${i}\u0000`;
+    return `\n\n\u0000BLOCK${i}\u0000\n\n`;
   });
 
   text = escapeHtml(text);
-
-  // 还原代码块占位
-  text = text.replace(/\u0000BLOCK(\d+)\u0000/g, (_m, idx: string) => blocks[Number(idx)] || "");
 
   // 行内代码
   text = text.replace(/`([^`\n]+)`/g, (_m, code: string) => `<code class="md-inline">${code}</code>`);
@@ -83,9 +80,14 @@ export function renderChatMarkdown(src: string): string {
   const parts = text.split(/\n{2,}/).map((p) => {
     const trimmed = p.trim();
     if (!trimmed) return "";
+    if (/^\u0000BLOCK\d+\u0000$/.test(trimmed)) return trimmed;
     if (/^<(?:h[1-6]|ul|ol|pre|blockquote)/.test(trimmed)) return trimmed;
     return `<p>${trimmed.replace(/\n/g, "<br>")}</p>`;
   });
 
-  return parts.filter(Boolean).join("\n");
+  // 在所有行内语法与分段完成后还原代码块占位
+  return parts
+    .filter(Boolean)
+    .join("\n")
+    .replace(/\u0000BLOCK(\d+)\u0000/g, (_m, idx: string) => blocks[Number(idx)] || "");
 }

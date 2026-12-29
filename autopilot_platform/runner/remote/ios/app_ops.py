@@ -4,17 +4,70 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import subprocess
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from autopilot_platform.ap.mobile.ios_bootstrap import resolve_go_ios
 
 ReplyFn = Callable[[dict[str, Any]], None]
+_MAX_TRANSFER_BYTES = 1024 * 1024 * 1024
+_IOS_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _guard = threading.RLock()
-_installs: dict[str, tuple[Any, str, int, int]] = {}
+
+
+def require_ios_bundle_id(bundle_id: str) -> str:
+    value = str(bundle_id or "").strip()
+    if not value or value.startswith("-") or not _IOS_BUNDLE_ID_RE.fullmatch(value):
+        raise ValueError(f"非法 iOS bundle_id: {value[:80]!r}")
+    return value
+
+
+@dataclass(slots=True)
+class IosInstallTransfer:
+    transfer_id: str
+    fp: Any
+    local_path: str
+    sequence: int = 0
+    total: int = 0
+    received: int = 0
+    session_id: str = ""
+
+    def __getitem__(self, index: int) -> Any:
+        return (self.fp, self.local_path, self.sequence, self.total)[index]
+
+    def close(self) -> None:
+        if self.fp is not None:
+            try:
+                self.fp.close()
+            except OSError:
+                pass
+
+    def cleanup(self) -> None:
+        self.close()
+        if self.local_path:
+            try:
+                os.unlink(self.local_path)
+            except OSError:
+                pass
+
+
+_installs: dict[str, IosInstallTransfer] = {}
+
+
+def _install_key(session_id: str, transfer_id: str) -> str:
+    return f"{session_id}:{transfer_id}" if session_id else transfer_id
+
+
+def _win_no_window_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        return {"creationflags": int(flag)}
+    return {}
 
 
 def _run(udid: str, args: list[str], timeout: int = 300) -> str:
@@ -28,6 +81,7 @@ def _run(udid: str, args: list[str], timeout: int = 300) -> str:
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        **_win_no_window_kwargs(),
     )
     output = (completed.stdout or completed.stderr or "").strip()
     if completed.returncode != 0:
@@ -75,52 +129,78 @@ def list_apps(
 
 
 def uninstall(udid: str, bundle_id: str) -> dict[str, Any]:
-    _run(udid, ["uninstall", bundle_id], 120)
-    return {"ok": True, "action": "uninstall", "package": bundle_id}
+    clean = require_ios_bundle_id(bundle_id)
+    _run(udid, ["uninstall", clean], 120)
+    return {"ok": True, "action": "uninstall", "package": clean}
 
 
 def launch(wda: Any, bundle_id: str) -> dict[str, Any]:
-    wda.launch_app(bundle_id)
-    return {"ok": True, "action": "launch", "package": bundle_id}
+    clean = require_ios_bundle_id(bundle_id)
+    wda.launch_app(clean)
+    return {"ok": True, "action": "launch", "package": clean}
 
 
 def stop(wda: Any, bundle_id: str) -> dict[str, Any]:
-    wda.terminate_app(bundle_id)
-    return {"ok": True, "action": "stop", "package": bundle_id}
+    clean = require_ios_bundle_id(bundle_id)
+    wda.terminate_app(clean)
+    return {"ok": True, "action": "stop", "package": clean}
 
 
-def begin_install(event: dict[str, Any], reply: ReplyFn) -> None:
+def begin_install(
+    event: dict[str, Any], reply: ReplyFn, *, session_id: str = ""
+) -> None:
     transfer_id = str(event.get("id") or "")
     name = os.path.basename(str(event.get("name") or ""))
     total = int(event.get("size") or 0)
     if not transfer_id or not name.lower().endswith(".ipa"):
         raise ValueError("iOS 安装仅接受 IPA")
-    tmp = tempfile.NamedTemporaryFile(
-        prefix="autopilot_ios_install_",
-        suffix=".ipa",
-        delete=False,
-        mode="wb",
-    )
+    if total < 0 or total > _MAX_TRANSFER_BYTES:
+        raise ValueError("文件大小超过远控传输上限")
+    key = _install_key(session_id, transfer_id)
     with _guard:
-        _installs[transfer_id] = (tmp, tmp.name, 0, total)
+        if key in _installs:
+            raise ValueError("重复 install transfer id")
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="autopilot_ios_install_",
+            suffix=".ipa",
+            delete=False,
+            mode="wb",
+        )
+        _installs[key] = IosInstallTransfer(
+            transfer_id=transfer_id,
+            fp=tmp,
+            local_path=tmp.name,
+            sequence=0,
+            total=total,
+            received=0,
+            session_id=session_id,
+        )
     reply({"t": "app.install.ready", "id": transfer_id})
 
 
-def install_chunk(event: dict[str, Any], reply: ReplyFn) -> None:
+def install_chunk(
+    event: dict[str, Any], reply: ReplyFn, *, session_id: str = ""
+) -> None:
     transfer_id = str(event.get("id") or "")
+    key = _install_key(session_id, transfer_id)
     with _guard:
-        state = _installs.get(transfer_id)
+        state = _installs.get(key)
         if state is None:
             raise LookupError("未知 install transfer")
-        tmp, path, sequence, total = state
         got = int(event.get("seq", -1))
-        if got != sequence:
-            raise ValueError(f"分块乱序 seq={got}, expected={sequence}")
+        if got != state.sequence:
+            raise ValueError(f"分块乱序 seq={got}, expected={state.sequence}")
         data = base64.b64decode(str(event.get("data") or ""), validate=False)
-        tmp.write(data)
-        tmp.flush()
-        received = int(tmp.tell())
-        _installs[transfer_id] = (tmp, path, sequence + 1, total)
+        next_received = state.received + len(data)
+        if next_received > _MAX_TRANSFER_BYTES:
+            raise ValueError("文件大小超过远控传输上限")
+        if state.total > 0 and next_received > state.total:
+            raise ValueError("收到的数据超过声明大小")
+        state.fp.write(data)
+        state.fp.flush()
+        state.received = next_received
+        state.sequence += 1
+        received, total = state.received, state.total
     reply(
         {
             "t": "app.install.progress",
@@ -131,52 +211,53 @@ def install_chunk(event: dict[str, Any], reply: ReplyFn) -> None:
     )
 
 
-def end_install(udid: str, event: dict[str, Any], reply: ReplyFn) -> None:
+def end_install(
+    udid: str,
+    event: dict[str, Any],
+    reply: ReplyFn,
+    *,
+    session_id: str = "",
+) -> None:
     transfer_id = str(event.get("id") or "")
+    key = _install_key(session_id, transfer_id)
     with _guard:
-        state = _installs.pop(transfer_id, None)
+        state = _installs.pop(key, None)
     if state is None:
         raise LookupError("未知 install transfer")
-    tmp, path, _sequence, total = state
-    tmp.close()
+    state.close()
     try:
-        if total and Path(path).stat().st_size != total:
+        if state.total and Path(state.local_path).stat().st_size != state.total:
             raise ValueError("IPA 文件不完整")
-        _run(udid, ["install", f"--path={path}"], 600)
+        _run(udid, ["install", f"--path={state.local_path}"], 600)
         reply({"t": "app.install.done", "id": transfer_id, "ok": True})
     finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        state.cleanup()
 
 
-def cancel_install(event: dict[str, Any], reply: ReplyFn) -> None:
+def cancel_install(
+    event: dict[str, Any], reply: ReplyFn, *, session_id: str = ""
+) -> None:
     transfer_id = str(event.get("id") or "")
+    key = _install_key(session_id, transfer_id)
     with _guard:
-        state = _installs.pop(transfer_id, None)
-    if state:
-        tmp, path, _sequence, _total = state
-        tmp.close()
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        state = _installs.pop(key, None)
+    if state is not None:
+        state.cleanup()
     reply({"t": "app.install.cancelled", "id": transfer_id})
 
 
-def cleanup_pending_installs() -> None:
+def cleanup_pending_installs(session_id: str = "") -> None:
     """远控会话结束时清掉未完成的 IPA 分块临时文件。"""
     with _guard:
-        pending = list(_installs.items())
-        _installs.clear()
-    for _transfer_id, state in pending:
-        tmp, path, _sequence, _total = state
-        try:
-            tmp.close()
-        except OSError:
-            pass
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        if not session_id:
+            pending = list(_installs.values())
+            _installs.clear()
+        else:
+            keys = [
+                key
+                for key, item in _installs.items()
+                if item.session_id == session_id
+            ]
+            pending = [_installs.pop(key) for key in keys]
+    for state in pending:
+        state.cleanup()

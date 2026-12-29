@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from typing import Any
 
-from ..registry import keyword, KeywordError
+from ..registry import keyword, KeywordError, python_dependency
 from ..context import ExecutionContext
+from ...runtime.paths import resolve_keyword_file
 
 
 class _SqliteConn:
@@ -37,15 +39,9 @@ class _SqliteConn:
 
 class _SqlAlchemyConn:
     def __init__(self, url: str, username: str = "", password: str = "") -> None:
-        try:
-            # noinspection PyUnresolvedReferences,PyPackageRequirements
+        with python_dependency("外部数据库连接", "sqlalchemy", "SQLAlchemy"):
             from sqlalchemy import create_engine, text
-            # noinspection PyUnresolvedReferences,PyPackageRequirements
             from sqlalchemy.engine import make_url
-        except ImportError as e:  # pragma: no cover
-            raise KeywordError(
-                "未安装 SQLAlchemy，无法连接非 sqlite 数据库。pip install SQLAlchemy"
-            ) from e
         # 把单独传入的用户名/口令并入连接 URL（驱动无关，由 SQLAlchemy URL 处理）
         u = make_url(url)
         if username:
@@ -66,7 +62,10 @@ class _SqlAlchemyConn:
         self.conn.commit()
 
     def close(self) -> None:
-        self.conn.close()
+        try:
+            self.conn.close()
+        finally:
+            self.engine.dispose()
 
 
 def _manager(ctx: ExecutionContext) -> dict:
@@ -84,7 +83,11 @@ def database_open(ctx: ExecutionContext, alias="", type="sqlite", url="",
                   username="", password="", **_kw) -> None:
     t = (type or "sqlite").lower()
     if t == "sqlite":
-        conn: Any = _SqliteConn(url or ":memory:")
+        db_url = str(url or "").strip() or ":memory:"
+        if db_url != ":memory:" and not db_url.startswith("file::memory:"):
+            proj = str(ctx.get_var("__project_path__", "") or "")
+            db_url = resolve_keyword_file(db_url, proj)
+        conn: Any = _SqliteConn(db_url)
     else:
         conn = _SqlAlchemyConn(url, username, password)
     _manager(ctx)[alias or ""] = conn
@@ -110,7 +113,6 @@ def database_query(ctx: ExecutionContext, alias="", sql="", data_set="",
         wait_s = 0
     rows = conn.query(sql)
     if not rows and wait_s > 0:
-        import time
         deadline = time.monotonic() + wait_s
         while not rows and time.monotonic() < deadline:
             time.sleep(1)
@@ -198,7 +200,9 @@ def _as_bool(v) -> bool:
 @keyword("database_non_query_FromFile", name="批量执行SQL", category="Public",
          legacy_impl="DatabaseKeyword:executeNonResultSqlFromFile")
 def database_non_query_from_file(ctx: ExecutionContext, alias="", path="", **_kw) -> None:
-    with open(path, "r", encoding="utf-8") as f:
+    proj = str(ctx.get_var("__project_path__", "") or "")
+    full = resolve_keyword_file(str(path or ""), proj)
+    with open(full, "r", encoding="utf-8") as f:
         sql = f.read()
     _conn(ctx, alias).execute(sql)
 

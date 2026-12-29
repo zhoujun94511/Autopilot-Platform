@@ -189,6 +189,64 @@ _FILE_CATEGORY = {
 DEFAULT_EXCLUDE: set[str] = set()
 
 
+def _synthesize_plugin_keyword_meta(kid: str, kwdef: object) -> KeywordMeta:
+    """为 pip 安装的动态插件关键字合成 IDE 目录元数据（无需手写 XML）。"""
+    import inspect
+
+    func = getattr(kwdef, "func", None)
+    out_set = set(getattr(kwdef, "out_params", None) or ())
+    params: list[ParamMeta] = []
+    if callable(func):
+        try:
+            sig = inspect.signature(func)
+            for pname, p in sig.parameters.items():
+                if pname in ("ctx", "_ctx", "_inplace_out_var"):
+                    continue
+                if p.kind in (
+                    inspect.Parameter.VAR_POSITIONAL,
+                    inspect.Parameter.VAR_KEYWORD,
+                ):
+                    continue
+                has_default = p.default is not inspect.Parameter.empty
+                default_str = "" if (not has_default or p.default is None) else str(p.default)
+                params.append(
+                    ParamMeta(
+                        param_id=pname,
+                        name=pname,
+                        default=default_str,
+                        required=not has_default,
+                        is_output=pname in out_set,
+                    )
+                )
+        except (TypeError, ValueError):
+            pass
+    raw_doc = (inspect.getdoc(func) or "").strip() if callable(func) else ""
+    doc = raw_doc.splitlines()[0].strip() if raw_doc else ""
+    display_name = str(getattr(kwdef, "name", "") or "").strip() or kid
+    risk = str(getattr(kwdef, "risk_level", "") or "").strip()
+    return KeywordMeta(
+        keyword_id=kid,
+        name=display_name,
+        comment=doc,
+        implement=f"plugin:{kid}",
+        category="Plugin",
+        group_path=["插件扩展"],
+        params=params,
+        risk_level=risk,
+    )
+
+
+def _is_builtin_keyword(kwdef: object) -> bool:
+    func = getattr(kwdef, "func", None)
+    mod = str(getattr(func, "__module__", "") or "")
+    return (
+        mod == "autopilot"
+        or mod.startswith("autopilot.")
+        or mod == "autopilot_platform.ap"
+        or mod.startswith("autopilot_platform.ap.")
+    )
+
+
 def load_catalog(
     config_dir: Optional[str] = None,
     exclude_categories: Optional[set[str]] = None,
@@ -210,16 +268,25 @@ def load_catalog(
         for group in root.findall("group"):
             _walk_group(group, catalog, category, [])
     # 已实现并注册的关键字，即便历史 implement 类名属"不支持"族，也视为支持(不灰显)——
-    # 补齐某保留占位的实现后，它会自动脱离灰显。
+    # 补齐某保留占位的实现后，它会自动脱离灰显；第三方插件关键字则自动合成 Plugin 元数据。
     # noinspection PyBroadException
     try:
-        import autopilot_platform.ap.keywords  # noqa: F401  触发关键字注册（幂等）
-        from autopilot_platform.ap.keywords.registry import REGISTRY, apply_risk_levels
+        import importlib
+
+        root_pkg = (__package__ or "autopilot.metadata").rsplit(".", 1)[0]
+        importlib.import_module(f"{root_pkg}.keywords")
+        reg_mod = importlib.import_module(f"{root_pkg}.keywords.registry")
+        REGISTRY = reg_mod.REGISTRY
+        apply_risk_levels = reg_mod.apply_risk_levels
 
         for m in catalog.by_id.values():
             if m.unsupported and m.keyword_id in REGISTRY:
                 m.unsupported = False
                 m.unsupported_reason = ""
+        if "Plugin" not in exclude:
+            for kid, kwdef in REGISTRY.items():
+                if kid not in catalog.by_id and not _is_builtin_keyword(kwdef):
+                    catalog.add(_synthesize_plugin_keyword_meta(kid, kwdef))
         apply_risk_levels(
             {m.keyword_id: m.risk_level for m in catalog.by_id.values() if m.risk_level}
         )

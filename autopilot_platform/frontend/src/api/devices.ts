@@ -72,6 +72,15 @@ export async function fetchAllDevices(projectId?: string): Promise<Device[]> {
   return all;
 }
 
+/** Resolve a manually entered UDID even when the picker's cached pages omit it. */
+export async function findProjectDevice(projectId: string, udid: string): Promise<Device | undefined> {
+  for (let page = 1; ; page++) {
+    const result = await listDevicesPage(projectId, { q: udid, page, pageSize: PAGE_SIZE });
+    const match = result.items.find((device) => device.udid === udid);
+    if (match || !result.items.length || page * result.page_size >= result.total) return match;
+  }
+}
+
 export async function fetchDeviceBoard(
   projectId?: string,
   opts?: DeviceListFilters,

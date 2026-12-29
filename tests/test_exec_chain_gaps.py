@@ -299,12 +299,8 @@ def test_job_warns_when_app_build_project_differs(client: TestClient, tmp_path):
             "platform": "android",
         },
     )
-    assert r.status_code == 200, r.text
-    job = r.json()
-    assert job["app_build_id"] == bid
-    assert job["status"] == "pending"
-    warns = job.get("warnings") or []
-    assert any("p-share-app" in str(w) and "p-share-job" in str(w) for w in warns)
+    assert r.status_code == 403, r.text
+    assert "不能跨项目" in r.text
 
 
 def test_execute_job_result_json_write_failure_fails_job(tmp_path, monkeypatch):

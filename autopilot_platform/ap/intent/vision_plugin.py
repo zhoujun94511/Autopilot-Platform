@@ -89,6 +89,50 @@ _UNSUPPORTED_IMAGE_MARKERS = (
     "expected text",
 )
 
+_SENSITIVE_TARGET_RE = re.compile(
+    r"密码|口令|密钥|验证码|passwd|password|secret|token|otp|"
+    r"api[_-]?key|apikey|access[_-]?key|bearer|authorization|cookie",
+    re.IGNORECASE,
+)
+_INTRINSIC_SECRET_PATTERNS = (
+    re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{6,})", re.IGNORECASE),
+    re.compile(r"\b((?:sk|rk|pk|ak|ghp|gho|github_pat|xox[baprs])-[A-Za-z0-9_-]{8,})\b"),
+    re.compile(r"\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,})\b"),
+)
+
+
+def _scrub_intrinsic_secrets(text: str) -> str:
+    out = text or ""
+    for pat in _INTRINSIC_SECRET_PATTERNS:
+        out = pat.sub(lambda m: m.group(0).replace(m.group(1), "***"), out)
+    return out
+
+
+def _mask_vision_sensitive(
+    *,
+    action: str,
+    target: str,
+    value: str,
+    elements_json: str,
+) -> tuple[str, str]:
+    """在发送给 Vision Prompt 前遮罩敏感值（密码/Token/API Key），防凭据外泄。"""
+    raw_val = value or ""
+    safe_val = raw_val
+    safe_el = _scrub_intrinsic_secrets(elements_json or "[]")
+    is_sensitive = bool(
+        raw_val
+        and (
+            _SENSITIVE_TARGET_RE.search(target or "")
+            or _SENSITIVE_TARGET_RE.search(action or "")
+            or any(pat.search(raw_val) for pat in _INTRINSIC_SECRET_PATTERNS)
+        )
+    )
+    if is_sensitive:
+        safe_val = "***"
+        if len(raw_val) >= 3:
+            safe_el = safe_el.replace(raw_val, "***")
+    return safe_val, safe_el
+
 
 def text_parts_only(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """去掉 image_url / image 块，仅保留文本。"""
@@ -365,13 +409,19 @@ def build_vision_payload(
     if text_has_embedded_image(elements_json):
         log.warning("vision: DOM JSON contained embedded image; stripped")
         elements_json = strip_embedded_images_from_text(elements_json)
+    safe_value, safe_elements_json = _mask_vision_sensitive(
+        action=action or "custom",
+        target=target or "",
+        value=value or "",
+        elements_json=elements_json,
+    )
     prompt = _VISION_PROMPT.format(
         context_hint=context_hint,
         action=action or "custom",
         target=target or "",
-        value=value or "",
+        value=safe_value,
         platform=plat,
-        elements_json=elements_json,
+        elements_json=safe_elements_json,
     )
     if text_has_embedded_image(prompt):
         log.warning("vision: text prompt contained embedded image; stripped")
@@ -426,46 +476,73 @@ def _post_vision_chat(
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
     import httpx
 
-    from .config import vision_reasoning_effort, vision_temperature, vision_verbosity
+    from .config import (
+        ai_provider_env,
+        vision_reasoning_effort,
+        vision_temperature,
+        vision_verbosity,
+    )
     from .provider_profile import (
+        ANTHROPIC_API_VERSION,
+        anthropic_messages_url,
         apply_max_output_tokens,
         apply_reasoning_to_body,
         apply_verbosity_to_body,
         detect_provider,
+        extract_anthropic_text,
+        is_native_anthropic_endpoint,
+        openai_content_to_anthropic,
         should_omit_temperature,
     )
     from .usage import empty_usage, extract_usage, record_vision_usage
 
     model = vision_model()
     base = vision_base_url()
-    provider = detect_provider("", model, base)
-    url = f"{base.rstrip('/')}/chat/completions"
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": [{"role": "user", "content": content}],
-    }
-    apply_max_output_tokens(body, model, 800)
-    apply_reasoning_to_body(
-        body,
-        provider=provider,
-        model=model,
-        effort=vision_reasoning_effort(),
-        base_url=base,
-    )
-    apply_verbosity_to_body(
-        body,
-        provider=provider,
-        model=model,
-        verbosity=vision_verbosity(),
-        base_url=base,
-    )
-    thinking_on = body.get("thinking") == {"type": "enabled"}
-    if not should_omit_temperature(provider, model, thinking_enabled=bool(thinking_on)):
-        body["temperature"] = vision_temperature()
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-    }
+    prov_hint = ai_provider_env()
+    provider = detect_provider(prov_hint, model, base)
+    use_anthropic = is_native_anthropic_endpoint(prov_hint, model, base)
+    if use_anthropic:
+        url = anthropic_messages_url(base)
+        body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": 800,
+            "messages": [{"role": "user", "content": openai_content_to_anthropic(content)}],
+        }
+        if not should_omit_temperature("anthropic", model):
+            body["temperature"] = vision_temperature()
+        headers = {
+            "x-api-key": key,
+            "anthropic-version": ANTHROPIC_API_VERSION,
+            "Content-Type": "application/json",
+        }
+    else:
+        url = f"{base.rstrip('/')}/chat/completions"
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": content}],
+        }
+        apply_max_output_tokens(body, model, 800)
+        apply_reasoning_to_body(
+            body,
+            provider=provider,
+            model=model,
+            effort=vision_reasoning_effort(),
+            base_url=base,
+        )
+        apply_verbosity_to_body(
+            body,
+            provider=provider,
+            model=model,
+            verbosity=vision_verbosity(),
+            base_url=base,
+        )
+        thinking_on = body.get("thinking") == {"type": "enabled"}
+        if not should_omit_temperature(provider, model, thinking_enabled=bool(thinking_on)):
+            body["temperature"] = vision_temperature()
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        }
     with httpx.Client(timeout=vision_timeout_sec()) as client:
         resp = client.post(url, headers=headers, json=body)
         if resp.status_code >= 400:
@@ -480,8 +557,11 @@ def _post_vision_chat(
     except (TypeError, ValueError, KeyError, OSError):
         usage = empty_usage()
     try:
-        text = str(data["choices"][0]["message"]["content"] or "")
-    except (KeyError, IndexError, TypeError) as exc:
+        if use_anthropic:
+            text = extract_anthropic_text(data)
+        else:
+            text = str(data["choices"][0]["message"]["content"] or "")
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise ValueError(f"vision 响应结构异常: {data!r}") from exc
     return text, data, usage
 

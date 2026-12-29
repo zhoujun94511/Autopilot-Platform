@@ -377,8 +377,13 @@ def http_post_mock(_ctx, url="", interface="", req_cookie="", header="", request
     if redirect_url and resp.history:
         out[redirect_url] = str(resp.url)
     if mock_info:
-        out[mock_info] = get_mock_server().received.get(urlparse(url).path, "")
+        out[mock_info] = get_mock_server(_ctx).get_received(urlparse(url).path, "")
     return out
+
+
+def _ctx_project_root(ctx) -> str:
+    val = ctx.get_var("__project_path__", "") if hasattr(ctx, "get_var") else ""
+    return str(val or getattr(ctx, "project_path", None) or os.getcwd())
 
 
 @keyword("http_get_download", name="HTTP_GET下载请求", category="Http",
@@ -387,6 +392,8 @@ def http_post_mock(_ctx, url="", interface="", req_cookie="", header="", request
 def http_get_download(ctx, url="", req_cookie="", header="",
                       resp_code="", resp_header="", resp_cookie="", file_selector="本地",
                       file_path="", download_file_path="", **_kw) -> dict:
+    from ...runtime.paths import assert_contained_path
+
     headers = _parse_mapping(header)
     cookies = _cookies(req_cookie)
     with httpx.Client(follow_redirects=True, timeout=20.0) as cli:
@@ -394,10 +401,13 @@ def http_get_download(ctx, url="", req_cookie="", header="",
     filename = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "download"
     base = to_native(file_path)
     if file_selector == "工程":
-        proj = getattr(ctx, "project_path", None) or os.getcwd()
+        proj = _ctx_project_root(ctx)
         base = join_project(proj, base) if base else to_native(proj)
+        assert_contained_path(base, raw_path=file_path, project_dir=proj)
     elif not base:
         raise KeywordError("本地下载路径 file_path 不能为空。")
+    else:
+        assert_contained_path(base, raw_path=file_path)
     os.makedirs(base, exist_ok=True)
     full = os.path.join(base, filename)
     with open(full, "wb") as f:
@@ -431,9 +441,12 @@ def http_post_multipart(ctx, http_method="POST", url="", req_cookie="", header="
     headers = _parse_mapping(header)
     cookies = _cookies(req_cookie)
     if filePath:
+        from ...runtime.paths import assert_contained_path
+
         rel = to_native(filePath)
-        proj = getattr(ctx, "project_path", None) or os.getcwd()
+        proj = _ctx_project_root(ctx)
         path = join_project(proj, rel)
+        assert_contained_path(path, raw_path=filePath, project_dir=proj)
         ext = path.rsplit(".", 1)[-1].lower() if "." in os.path.basename(path) else ""
         ct = _CT.get(ext)
         with open(path, "rb") as f:
@@ -526,7 +539,7 @@ def http_set_mock(ctx, serviceCode="", operation="", caseIdAppend="", httpBody="
     路由 = /serviceCode/operation；响应体 = httpBody。
     mock 服务基址写入变量 mock_base_url，桩完整地址写入 mock_last_url，供后续请求引用。
     """
-    srv = get_mock_server()
+    srv = get_mock_server(ctx)
     parts = [p.strip("/") for p in (serviceCode, operation) if p and p.strip("/")]
     route = "/" + "/".join(parts) if parts else "/mock"
     url = srv.set_stub(route, 200, httpBody or "")
@@ -539,7 +552,7 @@ def http_set_mock(ctx, serviceCode="", operation="", caseIdAppend="", httpBody="
          out_params=[], legacy_impl="HttpKeyword:cleanMock")
 def http_clean_mock(_ctx, **_kw) -> dict:
     """清空内置 Mock Server 的全部桩与记录（中性实现）。"""
-    get_mock_server().clear()
+    get_mock_server(_ctx).clear()
     return {}
 
 
@@ -550,7 +563,7 @@ def http_clean_mock(_ctx, **_kw) -> dict:
 def http_start_mock_stub_server(ctx: ExecutionContext, port="", type="", exception="",
                                 mode="normal", connectTimeout="", timeOut="", **_kw) -> None:
     """启动内置中性 Mock 桩服务；基址写入变量 mock_base_url。mode 记录桩行为模式。"""
-    srv = get_mock_server()
+    srv = get_mock_server(ctx)
     srv.start()
     srv.mode = mode or "normal"
     ctx.set_var("mock_base_url", srv.base_url())
@@ -562,7 +575,7 @@ def http_start_mock_stub_server(ctx: ExecutionContext, port="", type="", excepti
          legacy_impl="MockKeyword:stopMockStubServer")
 def http_stop_mock_stub_server(_ctx: ExecutionContext, port="", type="", **_kw) -> None:
     """停止内置 Mock 桩服务。"""
-    get_mock_server().stop()
+    get_mock_server(_ctx).stop()
 
 
 # noinspection PyPep8Naming,PyUnusedLocal
@@ -570,7 +583,7 @@ def http_stop_mock_stub_server(_ctx: ExecutionContext, port="", type="", **_kw) 
          legacy_impl="MockKeyword:setMockMode")
 def http_set_mock_mode(_ctx: ExecutionContext, port="", mode="normal", **_kw) -> None:
     """设置 Mock 桩服务模式(normal/exception/timeout…)。"""
-    get_mock_server().mode = mode or "normal"
+    get_mock_server(_ctx).mode = mode or "normal"
 
 
 # noinspection PyPep8Naming,PyUnusedLocal
@@ -578,7 +591,7 @@ def http_set_mock_mode(_ctx: ExecutionContext, port="", mode="normal", **_kw) ->
          out_params=["mode"], legacy_impl="MockKeyword:getMockMode")
 def http_get_mock_mode(_ctx: ExecutionContext, port="", mode="", **_kw) -> dict:
     """读取当前 Mock 桩服务模式，写入输出变量。"""
-    return {mode: get_mock_server().mode}
+    return {mode: get_mock_server(_ctx).mode}
 
 
 # ---- Hessian 报文字段（参考实现本质是 k=v 文本解析，非真 Hessian 序列化）----

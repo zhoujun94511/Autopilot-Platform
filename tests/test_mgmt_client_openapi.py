@@ -32,7 +32,13 @@ def _load_openapi() -> dict:
 
     tmp = Path(tempfile.mkdtemp()) / "o.json"
     subprocess.run(
-        [sys.executable, str(ROOT / "tools" / "export_openapi.py"), "--out", str(tmp)],
+        [
+            sys.executable,
+            str(ROOT / "tools" / "export_openapi.py"),
+            "--out",
+            str(tmp),
+            "--no-contract",
+        ],
         cwd=str(ROOT),
         check=True,
     )

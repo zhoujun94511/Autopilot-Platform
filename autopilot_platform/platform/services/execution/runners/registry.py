@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import secrets
+from datetime import datetime, timezone
 from typing import cast
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -36,6 +37,7 @@ from ....core.list_page import slice_page
 from ...remote.reservations import expire_reservations
 from ...shared import is_online, runner_to_out
 from ..devices.scheduling import reconcile_multi_runner_udids
+from ..job_claims import cancellation_lease_cutoff, lock_runner_for_execution
 
 
 def register_runner(
@@ -74,26 +76,54 @@ def register_runner(
     return runner_to_out(row)
 
 
-def heartbeat(db: Session, body: HeartbeatIn) -> RunnerOut:
-    """刷新已登记节点的设备列表。未登记不建节点，避免把本机设备心跳成平台共享。"""
-
-    row = db_get(db, RunnerRow, body.runner_id)
-    if row is None:
-        raise LookupError("runner not registered")
-    now = utcnow()
-    # Job transitions lock job rows before touching device rows.
-    if body.active_job_ids:
+def _renew_reported_job_leases(db: Session, body: HeartbeatIn, now: datetime) -> None:
+    claims = body.active_job_claims
+    reported_ids = set(body.active_job_ids or []) | set(claims or {})
+    # Claim and reconciliation lock jobs before devices. Process job IDs in stable order.
+    for job_id in sorted(reported_ids):
+        if claims is not None and job_id in claims:
+            try:
+                generation = datetime.fromisoformat(claims[job_id].replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if generation.tzinfo is not None:
+                generation = generation.astimezone(timezone.utc)
+            match_claim = (JobRow.claimed_at == generation,)
+        elif claims is not None:
+            # An explicit generation map permits ID-only renewal for migrated rows
+            # whose original claim predated the introduction of claimed_at.
+            match_claim = (JobRow.claimed_at.is_(None),)
+        else:
+            match_claim = ()
         db.execute(
             update(JobRow)
             .where(
-                JobRow.id.in_(body.active_job_ids),
-                JobRow.runner_id == row.runner_id,
-                JobRow.status.in_((JobStatus.CLAIMED.value, JobStatus.RUNNING.value)),
+                JobRow.id == job_id,
+                JobRow.runner_id == body.runner_id,
+                *match_claim,
                 JobRow.updated_at < now,
+                or_(
+                    JobRow.status.in_((JobStatus.CLAIMED.value, JobStatus.RUNNING.value)),
+                    and_(
+                        JobRow.status == JobStatus.CANCELLED.value,
+                        JobRow.cancel_ack_at.is_(None),
+                        JobRow.updated_at > cancellation_lease_cutoff(now),
+                    ),
+                ),
             )
             .values(updated_at=now)
+            .execution_options(synchronize_session=False)
         )
-    expire_reservations(db, commit=False)
+
+
+def heartbeat(db: Session, body: HeartbeatIn) -> RunnerOut:
+    """刷新已登记节点的设备列表。未登记不建节点，避免把本机设备心跳成平台共享。"""
+    row = lock_runner_for_execution(db, body.runner_id)
+    if row is None:
+        raise LookupError("runner not registered")
+    now = utcnow()
+    _renew_reported_job_leases(db, body, now)
+    expire_reservations(db, runner_id=body.runner_id, commit=False)
     row.last_heartbeat_at = now
 
     caps = list(body.capabilities or [])
@@ -140,7 +170,8 @@ def heartbeat(db: Session, body: HeartbeatIn) -> RunnerOut:
     # 先 flush，使本心跳新建的 DeviceRow 参与多 Runner 冲突查询
     db.flush()
     reconcile_multi_runner_udids(db, runner_id=row.runner_id, seen_udids=seen, now=now)
-    if body.active_job_ids is not None and JOB_LEASE_HEARTBEAT_CAPABILITY not in row.capabilities:
+    if ((body.active_job_ids is not None or body.active_job_claims is not None)
+            and JOB_LEASE_HEARTBEAT_CAPABILITY not in row.capabilities):
         row.capabilities = [*row.capabilities, JOB_LEASE_HEARTBEAT_CAPABILITY]
 
     db.commit()
@@ -149,6 +180,7 @@ def heartbeat(db: Session, body: HeartbeatIn) -> RunnerOut:
 
 
 def _device_info_from_inventory(raw: dict) -> DeviceInfo:
+    raw_health = raw.get("health")
     return DeviceInfo(
         udid=str(raw.get("udid") or ""),
         platform=str(raw.get("platform") or ""),
@@ -159,6 +191,7 @@ def _device_info_from_inventory(raw: dict) -> DeviceInfo:
         state=str(raw.get("state") or "ready") or "ready",
         backends=list(raw.get("backends") or []),
         health_note=str(raw.get("health_note") or ""),
+        health=dict(raw_health) if isinstance(raw_health, dict) else {},
     )
 
 
@@ -190,6 +223,11 @@ def _upsert_device_rows(
         state = (getattr(reported, "state", None) or "ready").strip() or "ready"
         os_version = (getattr(reported, "os_version", None) or "").strip()
         health_note = (getattr(reported, "health_note", None) or "").strip()
+        raw_health = getattr(reported, "health", None)
+        health_json = json.dumps(
+            dict(raw_health) if isinstance(raw_health, dict) else {},
+            ensure_ascii=False,
+        )
         device_row: DeviceRow | None = existing.get(uid)
         if device_row is None:
             created = DeviceRow(
@@ -203,6 +241,7 @@ def _upsert_device_rows(
                 state=state,
                 backends_json=backends_json,
                 health_note=health_note,
+                health_json=health_json,
                 labels_json=labels_json,
                 busy_job_id=None,
                 updated_at=now,
@@ -228,7 +267,9 @@ def _upsert_device_rows(
         device_row.os_version = os_version
         device_row.state = state
         device_row.backends_json = backends_json
-        device_row.health_note = health_note
+        if health_note or not device_row.admin_disabled:
+            device_row.health_note = health_note
+        device_row.health_json = health_json
         device_row.labels_json = labels_json
         device_row.updated_at = now
         # busy_job_id 由 claim/cancel/complete 维护，心跳不得清空
@@ -405,7 +446,7 @@ def update_device_selection(
     """持久化显式 allowlist，并立即从 TR 池删除被取消且未占用的设备。"""
 
     expire_reservations(db)
-    row = db_get(db, RunnerRow, runner_id)
+    row = lock_runner_for_execution(db, runner_id)
     if row is None:
         raise LookupError(msg.RUNNER_NOT_FOUND.format(runner_id=runner_id))
     requested = list(dict.fromkeys(str(x).strip() for x in udids if str(x).strip()))
@@ -591,7 +632,7 @@ def deregister_runner(db: Session, runner_id: str) -> dict:
     - 存在占用中设备（busy_job_id）→ ValueError，需先释放占用 / 等任务结束
     - 在线节点也可注销。心跳不会重建节点。
     """
-    row = db_get(db, RunnerRow, runner_id)
+    row = lock_runner_for_execution(db, runner_id)
     if row is None:
         raise LookupError(msg.RUNNER_NOT_FOUND.format(runner_id=runner_id))
     devices = list(row.devices or [])
@@ -601,6 +642,15 @@ def deregister_runner(db: Session, runner_id: str) -> dict:
     now = utcnow()
     was_online = is_online(row.last_heartbeat_at, now=now)
     devices_removed = len(devices)
+    if devices:
+        from ..devices.scheduling import release_device_reservations_and_remote_sessions
+
+        release_device_reservations_and_remote_sessions(
+            db,
+            [d.id for d in devices],
+            reason="runner_deregistered",
+            now=now,
+        )
     db.delete(row)
     db.commit()
     return {

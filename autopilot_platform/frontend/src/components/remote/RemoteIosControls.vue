@@ -21,7 +21,12 @@ const a11y = reactive<Record<string, boolean | null>>({
 });
 const a11yBusy = ref("");
 const text = ref("");
+const passcode = ref("");
+const controlBackend = ref("");
+const stealthDimSupported = ref(false);
+const dimmed = ref(false);
 const alertPresent = ref(false);
+const alertSupported = ref(true);
 const alertText = ref("");
 const alertChecked = ref(false);
 const shot = ref("");
@@ -29,11 +34,17 @@ const error = ref("");
 const busy = ref("");
 
 watch(remoteCommandReady, (ready) => {
-  if (ready) void refreshA11y();
+  if (ready) {
+    void refreshA11y();
+    void refreshBackendCapabilities();
+  }
 });
 
 onMounted(() => {
-  if (remoteCommandReady.value) void refreshA11y();
+  if (remoteCommandReady.value) {
+    void refreshA11y();
+    void refreshBackendCapabilities();
+  }
 });
 
 function labelOf(feature: string): string {
@@ -43,6 +54,19 @@ function labelOf(feature: string): string {
 async function call(command: Record<string, unknown>, timeoutMs = 20_000) {
   error.value = "";
   return sendRemoteCommand(command, timeoutMs);
+}
+
+async function refreshBackendCapabilities() {
+  if (!remoteCommandReady.value) return;
+  try {
+    const result = await call({ t: "stream.stats" }, 8_000);
+    const backend = String(result.control_backend || "").trim();
+    if (backend) controlBackend.value = backend;
+    stealthDimSupported.value = Boolean(result.stealth_dim_supported);
+    dimmed.value = Boolean(result.dimmed);
+  } catch {
+    /* 兼容旧执行节点未返回 control_backend 的场景 */
+  }
 }
 
 async function refreshA11y() {
@@ -78,10 +102,66 @@ async function toggleA11y(feature: string) {
   }
 }
 
+async function doLock() {
+  busy.value = "lock";
+  try {
+    await call({ t: "lock" });
+    dimmed.value = false;
+    notify("已发送锁屏", "success");
+  } catch (exc) {
+    reportError(exc);
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function doWakeUnlock() {
+  busy.value = "unlock";
+  try {
+    const result = await call({ t: "device.wake_unlock", passcode: passcode.value }, 25_000);
+    dimmed.value = false;
+    if (result.rate_limited) {
+      notify("唤醒频率受限，请稍候再试", "warn");
+    } else {
+      notify(passcode.value ? "已唤醒并输入密码" : "已发送唤醒解锁", "success");
+    }
+  } catch (exc) {
+    reportError(exc);
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function doPinch(scale: number) {
+  busy.value = scale > 1 ? "pinchIn" : "pinchOut";
+  try {
+    await call({ t: "device.pinch", scale });
+  } catch (exc) {
+    reportError(exc);
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function toggleStealthDim() {
+  busy.value = "dim";
+  try {
+    const result = await call({ t: "device.stealth_dim" });
+    dimmed.value = Boolean(result.dimmed);
+    notify(dimmed.value ? "已开启真机省电调暗" : "已恢复真机屏幕背光", "success");
+  } catch (exc) {
+    reportError(exc);
+  } finally {
+    busy.value = "";
+  }
+}
+
 async function checkAlert() {
   busy.value = "alert";
   try {
     const result = await call({ t: "alert.get" });
+    if (result.backend) controlBackend.value = String(result.backend);
+    alertSupported.value = result.supported !== false;
     alertPresent.value = Boolean(result.present);
     alertText.value = String(result.text || "");
     alertChecked.value = true;
@@ -154,9 +234,75 @@ function downloadShot() {
 
 <template>
   <section class="remote-tool-panel remote-ios-controls">
-    <header>
+    <header class="ios-controls-header">
       <h3>控制</h3>
+      <span v-if="controlBackend" class="ios-backend-badge">
+        {{ controlBackend === "coredevice" ? "CoreDevice HID" : "WDA" }}
+      </span>
     </header>
+
+    <label class="muted">设备快捷操作</label>
+    <div class="remote-tool-actions">
+      <button
+        type="button"
+        class="small"
+        :disabled="readonly || Boolean(busy) || !remoteCommandReady"
+        @click="doLock"
+      >
+        {{ busy === "lock" ? "锁屏中…" : "锁屏" }}
+      </button>
+      <button
+        type="button"
+        class="small"
+        :disabled="readonly || Boolean(busy) || !remoteCommandReady"
+        @click="doWakeUnlock"
+      >
+        {{ busy === "unlock" ? "唤醒中…" : "唤醒解锁" }}
+      </button>
+      <button
+        type="button"
+        class="small"
+        :disabled="readonly || Boolean(busy) || !remoteCommandReady"
+        title="双指放大（也可在画面上按住 Ctrl 滚动滚轮）"
+        @click="doPinch(1.45)"
+      >
+        放大 +
+      </button>
+      <button
+        type="button"
+        class="small"
+        :disabled="readonly || Boolean(busy) || !remoteCommandReady"
+        title="双指缩小（也可在画面上按住 Ctrl 滚动滚轮）"
+        @click="doPinch(0.7)"
+      >
+        缩小 −
+      </button>
+      <button
+        v-if="stealthDimSupported || controlBackend === 'coredevice'"
+        type="button"
+        class="small"
+        :class="{ primary: dimmed }"
+        :disabled="readonly || Boolean(busy) || !remoteCommandReady"
+        title="调低真机物理背光以省电防窥，远控画面仍保持正常亮度"
+        @click="toggleStealthDim"
+      >
+        {{ busy === "dim" ? "调节中…" : dimmed ? "省电调暗 · 开" : "省电调暗" }}
+      </button>
+    </div>
+    <div
+      v-if="controlBackend === 'coredevice'"
+      class="remote-tool-actions"
+    >
+      <input
+        v-model="passcode"
+        type="password"
+        autocomplete="off"
+        placeholder="可选：锁屏密码（点击唤醒解锁时输入）"
+        :disabled="readonly || Boolean(busy)"
+        @keyup.enter="doWakeUnlock"
+      />
+    </div>
+
     <label class="muted">无障碍</label>
     <div class="remote-tool-actions">
       <button
@@ -201,7 +347,10 @@ function downloadShot() {
         关闭
       </button>
     </div>
-    <p v-if="alertPresent" class="muted">{{ alertText || "有系统弹窗" }}</p>
+    <p v-if="!alertSupported && alertChecked" class="muted">
+      免 WDA 原生 HID 模式下请直接在画面点击系统弹窗
+    </p>
+    <p v-else-if="alertPresent" class="muted">{{ alertText || "有系统弹窗" }}</p>
     <p v-else-if="alertChecked" class="muted">当前没有系统弹窗</p>
 
     <label class="muted">文本输入</label>
@@ -269,6 +418,22 @@ function downloadShot() {
 </template>
 
 <style scoped>
+.ios-controls-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ios-backend-badge {
+  font-size: 0.72rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--line-soft);
+  background: var(--surface-soft);
+  color: var(--muted);
+}
+
 .ios-shot {
   width: 100%;
   max-height: 16rem;
@@ -278,7 +443,8 @@ function downloadShot() {
   background: var(--surface-soft);
 }
 
-.remote-ios-controls input[type="text"] {
+.remote-ios-controls input[type="text"],
+.remote-ios-controls input[type="password"] {
   flex: 1;
   min-width: 0;
 }

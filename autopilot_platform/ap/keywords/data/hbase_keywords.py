@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..registry import keyword, KeywordError
+from ..registry import keyword, KeywordError, python_dependency
 from ..context import ExecutionContext
 
 
@@ -17,11 +17,8 @@ def _manager(ctx: ExecutionContext) -> dict:
 # noinspection PyPep8Naming,PyUnusedLocal
 def default_hbase_factory(quorum: str, clientPort: str, hadoopUser: str,
                           hadoopGroup: str):
-    try:
-        # noinspection PyUnresolvedReferences,PyPackageRequirements
+    with python_dependency("HBase 连接", "happybase", "happybase"):
         import happybase
-    except ImportError as e:  # pragma: no cover
-        raise KeywordError("未安装 happybase，pip install happybase") from e
     return happybase.Connection(host=quorum, port=int(clientPort))
 
 

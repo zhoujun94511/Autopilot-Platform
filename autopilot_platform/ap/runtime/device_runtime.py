@@ -10,7 +10,7 @@ import os
 import threading
 from dataclasses import dataclass
 
-from .port_allocator import PortAllocator, PortSet
+from .port_allocator import PortAllocator, PortSet, is_port_free
 
 
 def _max_slots() -> int:
@@ -40,6 +40,27 @@ class IsolatedRuntime:
         return plat.startswith("android") or plat.startswith("ios")
 
 
+def _is_reusable_appium(port: int, timeout: float = 0.3) -> bool:
+    """检查默认端口（如 4723）上是否已有存活的 Appium 服务可供复用。"""
+    import json
+    import urllib.error
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for path in ("/status", "/wd/hub/status"):
+        url = f"http://127.0.0.1:{int(port)}{path}"
+        try:
+            with opener.open(url, timeout=timeout) as resp:
+                if getattr(resp, "status", 0) != 200:
+                    continue
+                body = json.loads(resp.read(4096).decode("utf-8", errors="ignore"))
+                if isinstance(body, dict) and isinstance(body.get("value"), dict):
+                    return True
+        except (urllib.error.URLError, OSError, ValueError, TypeError):
+            continue
+    return False
+
+
 class DeviceRuntimeRegistry:
     """UDID → 端口粘滞表 + 引用计数。"""
 
@@ -62,7 +83,7 @@ class DeviceRuntimeRegistry:
                 if existing.platform != plat and plat in {"android", "ios"}:
                     return IsolatedRuntime(udid=uid, platform=plat, ports=existing.ports)
                 return existing
-            slot, recycle_port = self._alloc_slot_unlocked(uid)
+            slot, recycle_port = self._alloc_slot_unlocked(uid, plat)
             ports = PortAllocator.ports_for_slot(slot)
             rt = IsolatedRuntime(udid=uid, platform=plat, ports=ports)
             self._by_udid[uid] = rt
@@ -98,11 +119,33 @@ class DeviceRuntimeRegistry:
             self._refs.clear()
             self._slot_owner.clear()
 
-    def _alloc_slot_unlocked(self, uid: str) -> tuple[int, int | None]:
+    def _alloc_slot_unlocked(
+        self, uid: str, platform: str = "android"
+    ) -> tuple[int, int | None]:
         max_slots = _max_slots()
+        plat = (platform or "").strip().lower() or "android"
+        first_unowned: int | None = None
         for slot in range(max_slots):
             if slot not in self._slot_owner:
-                return slot, None
+                if first_unowned is None:
+                    first_unowned = slot
+                ps = PortAllocator.ports_for_slot(slot)
+                if plat.startswith("ios"):
+                    # slot 0 的默认 go-ios tunnel 端口（28100）可复用，不因已监听而跳过 slot 0。
+                    aux_ports: tuple[int, ...] = (
+                        (ps.wda_port, ps.mjpeg_port)
+                        if slot == 0
+                        else (ps.wda_port, ps.mjpeg_port, ps.tunnel_port)
+                    )
+                else:
+                    aux_ports = (ps.system_port,)
+                appium_ok = is_port_free(ps.appium_port) or (
+                    slot == 0 and _is_reusable_appium(ps.appium_port)
+                )
+                if appium_ok and all(is_port_free(p) for p in aux_ports):
+                    return slot, None
+        if first_unowned is not None:
+            return first_unowned, None
         # release() 在 ref=0 时会 pop _refs，粘滞项只留在 _by_udid / _slot_owner。
         idle = [
             u for u in self._by_udid

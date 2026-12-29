@@ -57,6 +57,7 @@ const notice = ref("");
 const selectedNavId = ref("overview");
 const config = ref<OpsConfigResponse | null>(null);
 const draft = reactive<Record<string, string>>({});
+const clearedSecrets = reactive<Record<string, boolean>>({});
 const baseline = ref<Record<string, string>>({});
 const importInput = ref<HTMLInputElement | null>(null);
 const configMenu = ref<HTMLDetailsElement | null>(null);
@@ -145,7 +146,25 @@ const currentModelOptions = computed(() => {
 const providerSelectOptions = computed(() => fieldOptions("AP_AI_PROVIDER", aiProviders.value));
 
 function isDirtyKey(key: string): boolean {
+  if (clearedSecrets[key]) return true;
   return String(draft[key] ?? "") !== String(baseline.value[key] ?? "");
+}
+
+function isSecretConfigured(key: string): boolean {
+  return Boolean(config.value?.secret_configured?.[key]);
+}
+
+function toggleClearSecret(key: string) {
+  if (clearedSecrets[key]) {
+    delete clearedSecrets[key];
+  } else {
+    draft[key] = "";
+    clearedSecrets[key] = true;
+  }
+}
+
+function onSecretInput(key: string) {
+  if (draft[key]) delete clearedSecrets[key];
 }
 
 const dirtyCount = computed(() => {
@@ -229,6 +248,9 @@ function applyValues(values: Record<string, string>) {
   skipProviderSync.value = true;
   for (const k of Object.keys(draft)) {
     delete draft[k];
+  }
+  for (const k of Object.keys(clearedSecrets)) {
+    delete clearedSecrets[k];
   }
   Object.assign(draft, next);
   baseline.value = { ...next };
@@ -332,11 +354,15 @@ async function onSave() {
   error.value = "";
   notice.value = "";
   try {
-    const payload: Record<string, string> = {};
+    const payload: Record<string, string | null> = {};
     const secrets = new Set(secretKeys.value);
     const mask = secretMask.value;
     for (const key of Object.keys(draft)) {
       if (!isDirtyKey(key)) continue;
+      if (secrets.has(key) && clearedSecrets[key]) {
+        payload[key] = null;
+        continue;
+      }
       const val = draft[key] ?? "";
       if (secrets.has(key) && (val === "" || val === mask)) continue;
       payload[key] = val;
@@ -363,6 +389,7 @@ function onReloadNav() {
   skipProviderSync.value = true;
   for (const k of selectedKeys.value) {
     draft[k] = baseline.value[k] ?? "";
+    delete clearedSecrets[k];
   }
   if (selectedKeys.value.includes("AP_AI_BASE_URL")) onBaseUrlInput();
   queueMicrotask(() => { skipProviderSync.value = false; });
@@ -660,16 +687,33 @@ onActivated(() => {
                     <span>{{ isToggleOn(key) ? "已启用" : "已关闭" }}</span>
                   </span>
 
-                  <input
-                    v-else-if="fieldKind(key, secretKeys) === 'password'"
-                    v-model="draft[key]"
-                    type="password"
-                    class="cc-control"
-                    :placeholder="
-                      config?.secret_configured?.[key] ? `${secretMask}（留空保持）` : '未配置'
-                    "
-                    autocomplete="new-password"
-                  />
+                  <span v-else-if="fieldKind(key, secretKeys) === 'password'" class="cc-secret-row">
+                    <input
+                      v-model="draft[key]"
+                      type="password"
+                      class="cc-control"
+                      :disabled="Boolean(clearedSecrets[key])"
+                      :placeholder="
+                        clearedSecrets[key]
+                          ? '保存后将清空密钥'
+                          : isSecretConfigured(key)
+                            ? `${secretMask}（留空保持）`
+                            : '未配置'
+                      "
+                      autocomplete="new-password"
+                      @input="onSecretInput(key)"
+                    />
+                    <button
+                      v-if="isSecretConfigured(key)"
+                      type="button"
+                      class="small"
+                      :class="{ danger: !clearedSecrets[key] }"
+                      :disabled="configBusy"
+                      @click="toggleClearSecret(key)"
+                    >
+                      {{ clearedSecrets[key] ? "撤销清空" : "清空密钥" }}
+                    </button>
+                  </span>
 
                   <input
                     v-else-if="fieldKind(key, secretKeys) === 'number'"
@@ -787,6 +831,17 @@ onActivated(() => {
 .cc-toggle-row input {
   width: auto;
   margin: 0;
+}
+
+.cc-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.cc-secret-row .cc-control {
+  flex: 1;
+  min-width: 0;
 }
 
 .cc-loading {

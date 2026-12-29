@@ -67,12 +67,26 @@ def vision_max_calls_per_case() -> int:
 _VISION_KEY_ENVS = (
     "AUTOPILOT_VISION_API_KEY",
     "AP_AI_API_KEY",
+    "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "DEEPSEEK_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "DASHSCOPE_API_KEY",
+    "QWEN_API_KEY",
 )
+
+_PROVIDER_KEY_ENVS: dict[str, tuple[str, ...]] = {
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "qwen": ("DASHSCOPE_API_KEY", "QWEN_API_KEY"),
+}
+
+
+def ai_provider_env() -> str:
+    return (_env("AUTOPILOT_VISION_PROVIDER") or _env("AP_AI_PROVIDER")).strip().lower()
 
 
 def vision_local_key_allowed() -> bool:
@@ -109,28 +123,233 @@ def vision_api_key_configured() -> bool:
     return any(_env(name) for name in _VISION_KEY_ENVS)
 
 
-def vision_api_key() -> str:
-    if not vision_local_key_allowed():
+_PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
+    "anthropic": "https://api.anthropic.com",
+    "openai": DEFAULT_VISION_BASE_URL,
+    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "deepseek": "https://api.deepseek.com",
+}
+
+_PROVIDER_DEFAULT_MODELS: dict[str, str] = {
+    "anthropic": "claude-sonnet-5-5",
+    "openai": DEFAULT_VISION_MODEL,
+    "deepseek": "deepseek-chat",
+    "qwen": "qwen-plus",
+    "gemini": "gemini-2.5-flash",
+}
+
+
+def provider_key_envs(provider: str) -> tuple[str, ...]:
+    return _PROVIDER_KEY_ENVS.get((provider or "").strip().lower(), ())
+
+
+def provider_default_model(provider: str) -> str:
+    return _PROVIDER_DEFAULT_MODELS.get(
+        (provider or "").strip().lower(), DEFAULT_VISION_MODEL
+    )
+
+
+def provider_base_url(provider: str) -> str:
+    prov = (provider or "").strip().lower()
+    if prov == "anthropic":
+        return (
+            _env("ANTHROPIC_BASE_URL") or _PROVIDER_DEFAULT_BASE_URLS["anthropic"]
+        ).rstrip("/")
+    if prov == "openai":
+        return (
+            _env("OPENAI_BASE_URL") or _PROVIDER_DEFAULT_BASE_URLS["openai"]
+        ).rstrip("/")
+    if prov == "qwen":
+        return (
+            _env("QWEN_BASE_URL")
+            or _env("DASHSCOPE_BASE_URL")
+            or _PROVIDER_DEFAULT_BASE_URLS["qwen"]
+        ).rstrip("/")
+    if prov == "gemini":
+        return (
+            _env("GEMINI_BASE_URL") or _PROVIDER_DEFAULT_BASE_URLS["gemini"]
+        ).rstrip("/")
+    if prov == "deepseek":
+        return (
+            _env("DEEPSEEK_BASE_URL") or _PROVIDER_DEFAULT_BASE_URLS["deepseek"]
+        ).rstrip("/")
+    return (_env("OPENAI_BASE_URL") or DEFAULT_VISION_BASE_URL).rstrip("/")
+
+
+def _provider_from_url(url: str) -> str:
+    u = (url or "").strip().lower()
+    if not u:
         return ""
-    for key in _VISION_KEY_ENVS:
-        val = _env(key)
-        if val:
-            return val
+    if "anthropic" in u:
+        return "anthropic"
+    if "deepseek" in u:
+        return "deepseek"
+    if "dashscope" in u:
+        return "qwen"
+    if "generativelanguage.googleapis" in u:
+        return "gemini"
+    if "11434" in u:
+        return "ollama"
+    return "openai"
+
+
+def _provider_from_model(model: str) -> str:
+    m = (model or "").strip().lower()
+    if not m:
+        return ""
+    if m.startswith("claude-"):
+        return "anthropic"
+    if m.startswith("deepseek"):
+        return "deepseek"
+    if m.startswith("qwen"):
+        return "qwen"
+    if m.startswith("gemini"):
+        return "gemini"
+    if m.startswith(("gpt-", "o1", "o3", "o4")):
+        return "openai"
     return ""
 
 
+def _explicit_model_provider() -> str:
+    """从显式模型环境变量推断厂商（不读取默认兜底型号）。"""
+    if ap_model := _env("AP_AI_MODEL"):
+        return _provider_from_model(ap_model)
+    for prov, env_names in (
+        ("anthropic", ("ANTHROPIC_MODEL",)),
+        ("openai", ("OPENAI_MODEL",)),
+        ("qwen", ("QWEN_MODEL", "DASHSCOPE_MODEL")),
+        ("gemini", ("GEMINI_MODEL",)),
+        ("deepseek", ("DEEPSEEK_MODEL",)),
+    ):
+        for env_name in env_names:
+            val = _env(env_name)
+            if val:
+                return _provider_from_model(val) or prov
+    return ""
+
+
+def resolve_provider(explicit_provider: str = "", model: str = "") -> str:
+    """统一厂商解析优先级：显式 Provider > 显式 Base URL > 显式 Model > 可用 Key。"""
+    exp = (explicit_provider or "").strip().lower()
+    if exp:
+        return exp
+
+    direct_url = _env("AUTOPILOT_VISION_BASE_URL") or _env("AP_AI_BASE_URL")
+    if direct_url:
+        return _provider_from_url(direct_url)
+
+    # 显式 OPENAI_BASE_URL（如自建/聚合网关）且未指定其他 AP_AI_PROVIDER 时，走 openai 网关
+    if _env("OPENAI_BASE_URL"):
+        return "openai"
+    for prov, env_names in (
+        ("anthropic", ("ANTHROPIC_BASE_URL",)),
+        ("qwen", ("QWEN_BASE_URL", "DASHSCOPE_BASE_URL")),
+        ("gemini", ("GEMINI_BASE_URL",)),
+        ("deepseek", ("DEEPSEEK_BASE_URL",)),
+    ):
+        for env_name in env_names:
+            if _env(env_name):
+                return prov
+
+    if model:
+        mp = _provider_from_model(model)
+        if mp:
+            return mp
+
+    mp = _explicit_model_provider()
+    if mp:
+        return mp
+
+    if _env("OPENAI_API_KEY"):
+        return "openai"
+    if _env("ANTHROPIC_API_KEY"):
+        return "anthropic"
+    if _env("DEEPSEEK_API_KEY"):
+        return "deepseek"
+    if _env("DASHSCOPE_API_KEY") or _env("QWEN_API_KEY"):
+        return "qwen"
+    if _env("GEMINI_API_KEY") or _env("GOOGLE_API_KEY"):
+        return "gemini"
+    return "openai"
+
+
+def custom_gateway_fallback_key(prov: str) -> str:
+    """严格自定义网关 Key 回退：绝不把其他厂商的密钥发往第三方未知网关。
+
+    仅当：
+    1. 未配置 AP_AI_BASE_URL / AUTOPILOT_VISION_BASE_URL，
+    2. AP_AI_PROVIDER 为自定义 OpenAI 兼容厂商名（如 openrouter，不在内置表内），
+    3. 且显式配置了非 api.openai.com 的 OPENAI_BASE_URL 时，
+    才回退使用 OPENAI_API_KEY。
+    其余所有自定义网关须使用 AP_AI_API_KEY / AUTOPILOT_VISION_API_KEY 或显式指定厂商的密钥。
+    """
+    if _env("AUTOPILOT_VISION_BASE_URL") or _env("AP_AI_BASE_URL"):
+        return ""
+    openai_url = _env("OPENAI_BASE_URL")
+    if (
+        prov not in _PROVIDER_KEY_ENVS
+        and openai_url
+        and "api.openai.com" not in openai_url.lower()
+    ):
+        return _env("OPENAI_API_KEY")
+    return ""
+
+
+def vision_api_key() -> str:
+    if not vision_local_key_allowed():
+        return ""
+    for direct in ("AUTOPILOT_VISION_API_KEY", "AP_AI_API_KEY"):
+        val = _env(direct)
+        if val:
+            return val
+    prov = resolve_provider(ai_provider_env())
+    for pkey in _PROVIDER_KEY_ENVS.get(prov, ()):
+        val = _env(pkey)
+        if val:
+            return val
+    return custom_gateway_fallback_key(prov)
+
+
 def vision_base_url() -> str:
-    return (
-        _env("AUTOPILOT_VISION_BASE_URL")
-        or _env("AP_AI_BASE_URL")
-        or _env("DEEPSEEK_BASE_URL")
-        or DEFAULT_VISION_BASE_URL
-    ).rstrip("/")
+    explicit = _env("AUTOPILOT_VISION_BASE_URL") or _env("AP_AI_BASE_URL")
+    if explicit:
+        return explicit.rstrip("/")
+    prov = resolve_provider(ai_provider_env())
+    return provider_base_url(prov)
 
 
 def chat_model() -> str:
     """编写/规划/文本定位 LLM 型号（纯文本；不做 DeepSeek vision 回落）。"""
-    return _env("AP_AI_MODEL") or _env("DEEPSEEK_MODEL") or DEFAULT_VISION_MODEL
+    if _env("AP_AI_MODEL"):
+        return _env("AP_AI_MODEL")
+    prov = ai_provider_env()
+    if prov:
+        if prov == "anthropic":
+            return _env("ANTHROPIC_MODEL") or _PROVIDER_DEFAULT_MODELS["anthropic"]
+        if prov == "openai":
+            return _env("OPENAI_MODEL") or _PROVIDER_DEFAULT_MODELS["openai"]
+        if prov == "qwen":
+            return (
+                _env("QWEN_MODEL")
+                or _env("DASHSCOPE_MODEL")
+                or _PROVIDER_DEFAULT_MODELS["qwen"]
+            )
+        if prov == "gemini":
+            return _env("GEMINI_MODEL") or _PROVIDER_DEFAULT_MODELS["gemini"]
+        if prov == "deepseek":
+            return _env("DEEPSEEK_MODEL") or _PROVIDER_DEFAULT_MODELS["deepseek"]
+    for model_env in (
+        "ANTHROPIC_MODEL",
+        "OPENAI_MODEL",
+        "QWEN_MODEL",
+        "DASHSCOPE_MODEL",
+        "GEMINI_MODEL",
+        "DEEPSEEK_MODEL",
+    ):
+        if val := _env(model_env):
+            return val
+    return provider_default_model(resolve_provider())
 
 
 def _resolve_vision_model_for_images(mid: str, url: str) -> str:

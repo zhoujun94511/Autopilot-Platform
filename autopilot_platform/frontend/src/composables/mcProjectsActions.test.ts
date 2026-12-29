@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ref } from "vue";
+import { beginAuthSession, loadOrgId } from "../api";
 import { fetchAllOrgs, type Organization } from "../api/orgs";
 import { fetchAllProjects, type Project } from "../api/projects";
-import { bindProjectsDeps, refreshOrgs, refreshProjects, selectOrg, selectProject } from "./mcProjectsActions";
-import { filterOrgId, filterProjectId, orgs, projects } from "./mcProjectsState";
+import { bindProjectsDeps, refreshOrgs, refreshProjects, resetWorkspace, selectOrg, selectProject } from "./mcProjectsActions";
+import { filterOrgId, filterProjectId, orgs, persistWorkspace, projects } from "./mcProjectsState";
 
 vi.mock("../api/orgs", () => ({ fetchAllOrgs: vi.fn() }));
 vi.mock("../api/projects", () => ({ fetchAllProjects: vi.fn() }));
@@ -16,6 +17,7 @@ describe("organization and project selection", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     localStorage.clear();
+    resetWorkspace();
     bindProjectsDeps({
       user: ref({ id: "user", username: "user", role: "operator" }),
       activeTab: ref("jobs"),
@@ -56,5 +58,27 @@ describe("organization and project selection", () => {
     expect(filterOrgId.value).toBe("alpha");
     expect(filterProjectId.value).toBe(alpha.id);
     expect(projects.value).toEqual([alpha]);
+  });
+
+  it("restores a saved organization only after validating it for the signed-in account", async () => {
+    persistWorkspace("user");
+    localStorage.setItem("mc_filter_org_id", "other-account-org");
+    resetWorkspace("user");
+    expect(orgs.value).toEqual([]);
+    expect(projects.value).toEqual([]);
+    expect(loadOrgId()).toBe("");
+    vi.mocked(fetchAllOrgs).mockResolvedValueOnce([{ id: "alpha" } as Organization]);
+    vi.mocked(fetchAllProjects).mockResolvedValueOnce([alpha]);
+    await refreshOrgs();
+    await refreshProjects();
+    expect(loadOrgId()).toBe("alpha");
+    expect(filterProjectId.value).toBe(alpha.id);
+
+    beginAuthSession();
+    resetWorkspace("user");
+    vi.mocked(fetchAllOrgs).mockResolvedValueOnce([{ id: "beta" } as Organization]);
+    await refreshOrgs();
+    expect(loadOrgId()).toBe("");
+    expect(filterProjectId.value).toBe("");
   });
 });

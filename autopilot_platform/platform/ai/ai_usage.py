@@ -35,12 +35,125 @@ _ZERO = {
     "cached_tokens": 0,
     "cache_miss_tokens": 0,
     "cache_write_tokens": 0,
+    "cost_usd_micros": 0,
     "calls": 0,
 }
 _day_totals: dict[str, int] = dict(_ZERO)
 _day_by_project: dict[str, dict[str, int]] = {}
 _day_by_org: dict[str, dict[str, int]] = {}
 _loaded_from_disk = False
+
+# USD per 1M tokens（可由 AP_AI_MODEL_PRICING_JSON 覆盖/扩展）
+_MODEL_PRICING_PER_1M: dict[str, dict[str, float]] = {
+    # OpenAI
+    "gpt-4o": {"input": 2.50, "output": 10.00, "cached": 1.25},
+    "gpt-4o-mini": {"input": 0.15, "output": 0.60, "cached": 0.075},
+    "gpt-4.1": {"input": 2.00, "output": 8.00, "cached": 0.50},
+    "gpt-4.1-mini": {"input": 0.40, "output": 1.60, "cached": 0.10},
+    "gpt-4.1-nano": {"input": 0.10, "output": 0.40, "cached": 0.025},
+    "o3": {"input": 2.00, "output": 8.00, "cached": 0.50},
+    "o3-mini": {"input": 1.10, "output": 4.40, "cached": 0.55},
+    "o4-mini": {"input": 1.10, "output": 4.40, "cached": 0.275},
+    # Anthropic
+    "claude-3-5-sonnet": {"input": 3.00, "output": 15.00, "cached": 0.30},
+    "claude-3-5-haiku": {"input": 0.80, "output": 4.00, "cached": 0.08},
+    "claude-3-7-sonnet": {"input": 3.00, "output": 15.00, "cached": 0.30},
+    "claude-sonnet-4": {"input": 3.00, "output": 15.00, "cached": 0.30},
+    "claude-opus-4": {"input": 15.00, "output": 75.00, "cached": 1.50},
+    "claude-haiku-4": {"input": 0.80, "output": 4.00, "cached": 0.08},
+    # DeepSeek
+    "deepseek-chat": {"input": 0.27, "output": 1.10, "cached": 0.07},
+    "deepseek-reasoner": {"input": 0.55, "output": 2.19, "cached": 0.14},
+    # Gemini
+    "gemini-2.5-pro": {"input": 1.25, "output": 10.00, "cached": 0.3125},
+    "gemini-2.5-flash": {"input": 0.15, "output": 0.60, "cached": 0.0375},
+    "gemini-2.0-flash": {"input": 0.10, "output": 0.40, "cached": 0.025},
+    "gemini-1.5-pro": {"input": 1.25, "output": 5.00, "cached": 0.3125},
+    "gemini-1.5-flash": {"input": 0.075, "output": 0.30, "cached": 0.01875},
+}
+
+
+def _effective_model_pricing() -> dict[str, dict[str, float]]:
+    table: dict[str, dict[str, float]] = {k: dict(v) for k, v in _MODEL_PRICING_PER_1M.items()}
+    raw = (os.environ.get("AP_AI_MODEL_PRICING_JSON") or "").strip()
+    if not raw:
+        return table
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return table
+    if not isinstance(parsed, dict):
+        return table
+    for k, v in parsed.items():
+        if not isinstance(v, dict):
+            continue
+        key = str(k or "").strip().lower()
+        if not key:
+            continue
+        rates: dict[str, float] = {}
+        for field in ("input", "output", "cached"):
+            if field in v:
+                try:
+                    rates[field] = max(0.0, float(v[field]))
+                except (TypeError, ValueError):
+                    pass
+        if rates:
+            merged = dict(table.get(key) or {})
+            merged.update(rates)
+            table[key] = merged
+    return table
+
+
+def estimate_cost_usd(model: str, usage: dict[str, Any] | None) -> float:
+    """按模型单价估算本次调用 USD 成本（未知模型返回 0.0）。"""
+    model_l = (model or "").strip().lower()
+    if not model_l:
+        return 0.0
+    table = _effective_model_pricing()
+    candidates = [model_l]
+    if "/" in model_l:
+        candidates.append(model_l.split("/", 1)[1])
+
+    rates: dict[str, float] | None = None
+    for cand in candidates:
+        if cand in table:
+            rates = table[cand]
+            break
+    if rates is None:
+        best_prefix = ""
+        for cand in candidates:
+            for key in table:
+                if cand.startswith(key) and len(key) > len(best_prefix):
+                    best_prefix = key
+                    rates = table[key]
+    if rates is None:
+        return 0.0
+
+    u = normalize_usage(usage)
+    prompt = u["prompt_tokens"]
+    cached = min(u["cached_tokens"], prompt)
+    uncached_prompt = max(0, prompt - cached)
+    completion = u["completion_tokens"]
+    in_rate = float(rates.get("input", 0.0) or 0.0)
+    out_rate = float(rates.get("output", 0.0) or 0.0)
+    cached_rate = float(rates.get("cached", in_rate) or 0.0)
+    cost = (
+        uncached_prompt * in_rate
+        + cached * cached_rate
+        + completion * out_rate
+    ) / 1_000_000.0
+    return round(max(0.0, cost), 8)
+
+
+def _cost_to_micros(cost_usd: float) -> int:
+    try:
+        return max(0, int(round(float(cost_usd) * 1_000_000.0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _micros_to_usd(micros: int) -> float:
+    return round(max(0, int(micros or 0)) / 1_000_000.0, 6)
 
 _USAGE_KEYS = (
     "prompt_tokens",
@@ -121,7 +234,8 @@ def extract_usage(payload: Any) -> dict[str, int]:
 
 def _extract_from_usage_object(raw: dict[str, Any]) -> dict[str, int]:
     # OpenAI 兼容 + Anthropic 别名
-    prompt = _as_non_negative_int(raw.get("prompt_tokens") or raw.get("input_tokens"))
+    is_anthropic_usage = "input_tokens" in raw and "prompt_tokens" not in raw
+    base_input = _as_non_negative_int(raw.get("prompt_tokens") or raw.get("input_tokens"))
     completion = _as_non_negative_int(
         raw.get("completion_tokens") or raw.get("output_tokens")
     )
@@ -138,9 +252,18 @@ def _extract_from_usage_object(raw: dict[str, Any]) -> dict[str, int]:
     cache_miss = _as_non_negative_int(raw.get("prompt_cache_miss_tokens"))
 
     # Anthropic：cache_read_input_tokens / cache_creation_input_tokens
+    # Anthropic input_tokens 仅统计未命中缓存部分，总输入需加上 cache_read + cache_creation
+    anth_cache_read = _as_non_negative_int(raw.get("cache_read_input_tokens"))
+    anth_cache_write = _as_non_negative_int(raw.get("cache_creation_input_tokens"))
     if raw.get("cache_read_input_tokens") is not None:
-        cached = max(cached, _as_non_negative_int(raw.get("cache_read_input_tokens")))
-    cache_write = _as_non_negative_int(raw.get("cache_creation_input_tokens"))
+        cached = max(cached, anth_cache_read)
+    cache_write = anth_cache_write
+
+    prompt = (
+        base_input + anth_cache_read + anth_cache_write
+        if is_anthropic_usage
+        else base_input
+    )
 
     # 少数网关顶层 cached_tokens
     if not cached:
@@ -150,7 +273,9 @@ def _extract_from_usage_object(raw: dict[str, Any]) -> dict[str, int]:
     if not cache_miss:
         cache_miss = _as_non_negative_int(raw.get("cache_miss_tokens"))
 
-    if total <= 0 and (prompt or completion):
+    if is_anthropic_usage:
+        total = max(total, prompt + completion)
+    elif total <= 0 and (prompt or completion):
         total = prompt + completion
 
     return {
@@ -265,14 +390,145 @@ def _row_usage(row: dict[str, Any]) -> dict[str, int]:
     return normalize_usage(raw if isinstance(raw, dict) else None)
 
 
-def _add_into(bucket: dict[str, dict[str, int]], key: str, u: dict[str, int]) -> None:
+def _add_into(
+    bucket: dict[str, dict[str, int]],
+    key: str,
+    u: dict[str, int],
+    *,
+    cost_micros: int = 0,
+) -> None:
     kid = (key or "").strip()
     if not kid:
         return
     slot = bucket.setdefault(kid, dict(_ZERO))
     for k in _USAGE_KEYS:
         slot[k] += u[k]
+    slot["cost_usd_micros"] += max(0, int(cost_micros))
     slot["calls"] += 1
+
+
+def _persist_db_usage(
+    day: str,
+    u: dict[str, int],
+    cost_micros: int,
+    *,
+    project_id: str,
+    org_id: str,
+) -> bool:
+    """多 Worker 共享日累计：写入 AiUsageDailyRow；DB 未初始化时静默返回 False。"""
+    try:
+        from sqlalchemy import update
+        from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+        from ..core.db import session_factory
+        from ..core.models import AiUsageDailyRow, utcnow
+    except ImportError:
+        return False
+    sf = session_factory()
+    if sf is None:
+        return False
+    buckets: list[tuple[str, str, str]] = [(f"{day}:global:", "global", "")]
+    if project_id:
+        buckets.append((f"{day}:project:{project_id}", "project", project_id))
+    if org_id:
+        buckets.append((f"{day}:org:{org_id}", "org", org_id))
+    now = utcnow()
+    try:
+        with sf() as db:
+            for bucket_key, scope_type, scope_id in buckets:
+                stmt = (
+                    update(AiUsageDailyRow)
+                    .where(AiUsageDailyRow.bucket_key == bucket_key)
+                    .values(
+                        prompt_tokens=AiUsageDailyRow.prompt_tokens + u["prompt_tokens"],
+                        completion_tokens=(
+                            AiUsageDailyRow.completion_tokens + u["completion_tokens"]
+                        ),
+                        total_tokens=AiUsageDailyRow.total_tokens + u["total_tokens"],
+                        cached_tokens=AiUsageDailyRow.cached_tokens + u["cached_tokens"],
+                        cost_usd_micros=AiUsageDailyRow.cost_usd_micros + cost_micros,
+                        calls=AiUsageDailyRow.calls + 1,
+                        updated_at=now,
+                    )
+                )
+                res = db.execute(stmt)
+                if int(getattr(res, "rowcount", 0) or 0) > 0:
+                    continue
+                try:
+                    with db.begin_nested():
+                        db.add(
+                            AiUsageDailyRow(
+                                bucket_key=bucket_key,
+                                day=day,
+                                scope_type=scope_type,
+                                scope_id=scope_id,
+                                prompt_tokens=u["prompt_tokens"],
+                                completion_tokens=u["completion_tokens"],
+                                total_tokens=u["total_tokens"],
+                                cached_tokens=u["cached_tokens"],
+                                cost_usd_micros=cost_micros,
+                                calls=1,
+                                updated_at=now,
+                            )
+                        )
+                        db.flush()
+                except IntegrityError:
+                    db.execute(stmt)
+            db.commit()
+        return True
+    except (SQLAlchemyError, OSError, RuntimeError, ValueError) as exc:
+        log.debug("persist ai_usage_daily failed: %s", exc)
+        return False
+
+
+def _load_day_from_db(
+    day: str,
+) -> tuple[dict[str, int], dict[str, dict[str, int]], dict[str, dict[str, int]]] | None:
+    """从 AiUsageDailyRow 读取当日跨 Worker 汇总；无 DB 或当日无记录返回 None。"""
+    try:
+        from sqlalchemy import select
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from ..core.db import session_factory
+        from ..core.models import AiUsageDailyRow
+    except ImportError:
+        return None
+    sf = session_factory()
+    if sf is None:
+        return None
+    try:
+        with sf() as db:
+            rows = list(
+                db.scalars(
+                    select(AiUsageDailyRow).where(AiUsageDailyRow.day == day)
+                ).all()
+            )
+    except (SQLAlchemyError, OSError, RuntimeError, ValueError) as exc:
+        log.debug("load ai_usage_daily failed: %s", exc)
+        return None
+    if not rows:
+        return None
+    totals = dict(_ZERO)
+    by_project: dict[str, dict[str, int]] = {}
+    by_org: dict[str, dict[str, int]] = {}
+    for row in rows:
+        slot = {
+            "prompt_tokens": int(row.prompt_tokens or 0),
+            "completion_tokens": int(row.completion_tokens or 0),
+            "total_tokens": int(row.total_tokens or 0),
+            "cached_tokens": int(row.cached_tokens or 0),
+            "cache_miss_tokens": 0,
+            "cache_write_tokens": 0,
+            "cost_usd_micros": int(row.cost_usd_micros or 0),
+            "calls": int(row.calls or 0),
+        }
+        if row.scope_type == "global":
+            totals = slot
+        elif row.scope_type == "project" and row.scope_id:
+            by_project[str(row.scope_id)] = slot
+        elif row.scope_type == "org" and row.scope_id:
+            by_org[str(row.scope_id)] = slot
+    return totals, by_project, by_org
 
 
 def _ensure_day_loaded() -> None:
@@ -297,11 +553,30 @@ def _ensure_day_loaded() -> None:
                 if not isinstance(row, dict):
                     continue
                 u = _row_usage(row)
+                raw_cost = row.get("cost_usd")
+                cost_micros = (
+                    _cost_to_micros(float(raw_cost))
+                    if raw_cost is not None
+                    else _cost_to_micros(
+                        estimate_cost_usd(str(row.get("model") or ""), u)
+                    )
+                )
                 for key in _USAGE_KEYS:
                     totals[key] += u[key]
+                totals["cost_usd_micros"] += cost_micros
                 totals["calls"] += 1
-                _add_into(by_project, str(row.get("project_id") or ""), u)
-                _add_into(by_org, str(row.get("org_id") or ""), u)
+                _add_into(
+                    by_project,
+                    str(row.get("project_id") or ""),
+                    u,
+                    cost_micros=cost_micros,
+                )
+                _add_into(
+                    by_org,
+                    str(row.get("org_id") or ""),
+                    u,
+                    cost_micros=cost_micros,
+                )
         except OSError as exc:
             log.debug("load usage jsonl failed: %s", exc)
     _day_key = today
@@ -371,6 +646,22 @@ def check_budget_before_call(
         used_global = int(_day_totals.get("total_tokens") or 0)
         used_project = int((_day_by_project.get(pid) or {}).get("total_tokens") or 0) if pid else 0
         used_org = int((_day_by_org.get(oid) or {}).get("total_tokens") or 0) if oid else 0
+        day = _day_key or _today()
+
+    db_data = _load_day_from_db(day)
+    if db_data is not None:
+        db_totals, db_by_project, db_by_org = db_data
+        used_global = max(used_global, int(db_totals.get("total_tokens") or 0))
+        if pid:
+            used_project = max(
+                used_project,
+                int((db_by_project.get(pid) or {}).get("total_tokens") or 0),
+            )
+        if oid:
+            used_org = max(
+                used_org,
+                int((db_by_org.get(oid) or {}).get("total_tokens") or 0),
+            )
 
     if 0 < global_budget <= used_global:
         _raise_or_warn(
@@ -397,8 +688,8 @@ def record_usage(
     provider: str = "",
     project_id: str | None = None,
     org_id: str | None = None,
-) -> dict[str, int]:
-    """记录一次调用用量；返回规范化 usage。"""
+) -> dict[str, Any]:
+    """记录一次调用用量与 USD 估算成本；返回规范化 usage（含 cost_usd）。"""
     u = normalize_usage(usage)
     scope = get_ai_billing_scope()
     pid = (project_id if project_id is not None else scope.get("project_id") or "").strip()
@@ -412,6 +703,10 @@ def record_usage(
     except (ImportError, AttributeError, TypeError, RuntimeError, ValueError):
         pass
 
+    cost_usd = estimate_cost_usd(model, u)
+    cost_micros = _cost_to_micros(cost_usd)
+    today = _today()
+
     event = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "source": (source or "chat").strip() or "chat",
@@ -420,22 +715,26 @@ def record_usage(
         "project_id": pid,
         "org_id": oid,
         "usage": u,
+        "cost_usd": cost_usd,
     }
     with _lock:
         _ensure_day_loaded()
         for key in _USAGE_KEYS:
             _day_totals[key] += u[key]
+        _day_totals["cost_usd_micros"] += cost_micros
         _day_totals["calls"] += 1
-        _add_into(_day_by_project, pid, u)
-        _add_into(_day_by_org, oid, u)
+        _add_into(_day_by_project, pid, u, cost_micros=cost_micros)
+        _add_into(_day_by_org, oid, u, cost_micros=cost_micros)
         day_snapshot = dict(_day_totals)
         project_snapshot = dict(_day_by_project.get(pid) or _ZERO) if pid else {}
         org_snapshot = dict(_day_by_org.get(oid) or _ZERO) if oid else {}
         try:
-            with _jsonl_path().open("a", encoding="utf-8") as fh:
+            with _jsonl_path(today).open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(event, ensure_ascii=False) + "\n")
         except OSError as exc:
             log.debug("append usage jsonl failed: %s", exc)
+
+    _persist_db_usage(today, u, cost_micros, project_id=pid, org_id=oid)
 
     if u["total_tokens"] or u["prompt_tokens"] or u["completion_tokens"] or u["cached_tokens"]:
         log.info(
@@ -491,11 +790,13 @@ def record_usage(
             log.error("%s", msg)
         else:
             log.warning("%s", msg)
-    return u
+    result: dict[str, Any] = dict(u)
+    result["cost_usd"] = cost_usd
+    return result
 
 
 def usage_summary(*, project_id: str = "", top_projects: int = 8) -> dict[str, Any]:
-    """供 design_stats / ops 读取。"""
+    """供 design_stats / ops 读取（优先合并 DB 跨 Worker 日统计）。"""
     pid = (project_id or "").strip()
     with _lock:
         _ensure_day_loaded()
@@ -503,6 +804,18 @@ def usage_summary(*, project_id: str = "", top_projects: int = 8) -> dict[str, A
         day = _day_key or _today()
         by_project = {k: dict(v) for k, v in _day_by_project.items()}
         by_org = {k: dict(v) for k, v in _day_by_org.items()}
+
+    db_data = _load_day_from_db(day)
+    if db_data is not None:
+        db_totals, db_by_project, db_by_org = db_data
+        # 保留本机 cache_miss/cache_write 细分，其余跨 Worker 指标以 DB 为准
+        merged_totals = dict(db_totals)
+        merged_totals["cache_miss_tokens"] = totals["cache_miss_tokens"]
+        merged_totals["cache_write_tokens"] = totals["cache_write_tokens"]
+        totals = merged_totals
+        by_project = db_by_project
+        by_org = db_by_org
+
     budget = daily_token_budget()
     p_budget = project_daily_token_budget()
     o_budget = org_daily_token_budget()
@@ -511,12 +824,23 @@ def usage_summary(*, project_id: str = "", top_projects: int = 8) -> dict[str, A
     hit_rate = round(cached / prompt, 4) if prompt > 0 else None
     project_rows = sorted(
         (
-            {"project_id": k, "total_tokens": int(v.get("total_tokens") or 0), "calls": int(v.get("calls") or 0)}
+            {
+                "project_id": k,
+                "total_tokens": int(v.get("total_tokens") or 0),
+                "calls": int(v.get("calls") or 0),
+                "cost_usd": _micros_to_usd(int(v.get("cost_usd_micros") or 0)),
+            }
             for k, v in by_project.items()
         ),
         key=lambda x: -int(x["total_tokens"]),
     )[: max(0, int(top_projects))]
-    project_used = int((by_project.get(pid) or {}).get("total_tokens") or 0) if pid else None
+    project_slot = by_project.get(pid) if pid else None
+    project_used = int((project_slot or {}).get("total_tokens") or 0) if pid else None
+    project_cost = (
+        _micros_to_usd(int((project_slot or {}).get("cost_usd_micros") or 0))
+        if pid
+        else None
+    )
     return {
         "day": day,
         "prompt_tokens": prompt,
@@ -526,6 +850,7 @@ def usage_summary(*, project_id: str = "", top_projects: int = 8) -> dict[str, A
         "cache_miss_tokens": totals["cache_miss_tokens"],
         "cache_write_tokens": totals["cache_write_tokens"],
         "cache_hit_rate": hit_rate,
+        "cost_usd": _micros_to_usd(int(totals.get("cost_usd_micros") or 0)),
         "calls": totals["calls"],
         "daily_budget": budget,
         "budget_remaining": (budget - totals["total_tokens"]) if budget > 0 else None,
@@ -533,6 +858,7 @@ def usage_summary(*, project_id: str = "", top_projects: int = 8) -> dict[str, A
         "org_daily_budget": o_budget,
         "project_id": pid,
         "project_total_tokens": project_used,
+        "project_cost_usd": project_cost,
         "project_budget_remaining": (
             (p_budget - project_used) if pid and p_budget > 0 and project_used is not None else None
         ),
@@ -541,9 +867,12 @@ def usage_summary(*, project_id: str = "", top_projects: int = 8) -> dict[str, A
         "enforce": enforce_token_budget(),
         "config_warnings": budget_config_warnings(),
         "note": (
-            "进程内+JSONL 日累计（含缓存命中与项目/组织分账）；非厂商账单。"
+            "DB+进程内+JSONL 日累计（含缓存命中、USD 成本与项目/组织分账）；非厂商账单。"
             "AP_AI_DAILY_TOKEN_BUDGET / AP_AI_PROJECT_DAILY_TOKEN_BUDGET / "
             "AP_AI_ORG_DAILY_TOKEN_BUDGET + AP_AI_ENFORCE_TOKEN_BUDGET。"
         ),
         "jsonl": str(_jsonl_path(day)),
     }
+
+
+today_summary = usage_summary

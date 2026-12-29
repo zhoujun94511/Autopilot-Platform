@@ -98,7 +98,7 @@ def detect_provider(provider: str | None, model: str | None = None, base_url: st
         return "gemini"
     if "11434" in url:
         return "ollama"
-    if "openai.com" in url or mid.startswith("gpt-") or mid.startswith("o1") or mid.startswith("o3"):
+    if "openai.com" in url or mid.startswith(("gpt-", "o1", "o3", "o4")):
         return "openai"
     return pid or "openai"
 
@@ -119,9 +119,7 @@ def model_accepts_images(provider: str, model: str, *, base_url: str = "") -> bo
         return any(x in m for x in ("llava", "vision", "vl"))
     if p == "qwen":
         return "vl" in m or "vision" in m or "omni" in m
-    if p == "gemini":
-        return True
-    if p == "anthropic":
+    if p in {"gemini", "anthropic"}:
         return True
     if p == "openai":
         if "gpt-5" in m and "chat" in m:
@@ -246,9 +244,7 @@ def uses_max_completion_tokens(model: str) -> bool:
     m = (model or "").strip().lower()
     if not m:
         return False
-    if "gpt-5" in m:
-        return True
-    if m.startswith(("o1", "o3", "o4")):
+    if "gpt-5" in m or m.startswith(("o1", "o3", "o4")):
         return True
     return False
 
@@ -274,6 +270,7 @@ def should_omit_temperature(
     """是否省略 temperature。
 
     - gpt-5 系：多数只接受默认 temperature
+    - Anthropic Claude 5.x：拒绝 temperature 等采样参数
     - Gemini 3 / 2.5：官方建议勿改 temperature
     - DeepSeek thinking 开启：官方称 temperature 无效，请求中省略以免误导
     """
@@ -281,10 +278,96 @@ def should_omit_temperature(
     p = detect_provider(provider, model)
     if thinking_enabled and p == "deepseek":
         return True
-    if "gpt-5" in m:
+    if "gpt-5" in m or m.startswith(("o1", "o3", "o4")):
         return True
+    if p == "anthropic" or m.startswith("claude-"):
+        return m.startswith(("claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-5"))
     if p == "gemini" and ("gemini-3" in m or "gemini-2.5" in m):
         return True
-    if p == "anthropic" and "claude-" in m:
-        return False
     return False
+
+
+ANTHROPIC_API_VERSION = "2023-06-01"
+
+
+def is_native_anthropic_endpoint(
+    provider: str | None,
+    model: str | None = None,
+    base_url: str | None = None,
+) -> bool:
+    """是否应走 Anthropic 原生 Messages API (/v1/messages + x-api-key)。"""
+    pid = (provider or "").strip().lower()
+    url = (base_url or "").strip().lower()
+    mid = (model or "").strip().lower()
+    if pid == "anthropic":
+        return True
+    if "api.anthropic.com" in url or url.endswith("/v1/messages"):
+        return True
+    if pid and pid != "anthropic":
+        return False
+    if mid.startswith("claude-") and not any(
+        gw in url for gw in ("openrouter", "openai.com", "deepseek", "dashscope", "googleapis")
+    ):
+        return "anthropic" in url or not url
+    return False
+
+
+def anthropic_messages_url(base_url: str) -> str:
+    b = (base_url or "https://api.anthropic.com").strip().rstrip("/")
+    if b.endswith("/v1/messages") or b.endswith("/messages"):
+        return b
+    if b.endswith("/v1"):
+        return f"{b}/messages"
+    return f"{b}/v1/messages"
+
+
+def openai_content_to_anthropic(content: Any) -> Any:
+    """把 OpenAI user content（str 或 text/image_url 列表）转为 Anthropic content 块。"""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content or "")
+    blocks: list[dict[str, Any]] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        ptype = str(part.get("type") or "")
+        if ptype == "text":
+            blocks.append({"type": "text", "text": str(part.get("text") or "")})
+        elif ptype == "image_url":
+            img = part.get("image_url")
+            url = str(img.get("url") if isinstance(img, dict) else img or "").strip()
+            if url.startswith("data:") and ";base64," in url:
+                header, b64 = url.split(";base64,", 1)
+                media_type = header[5:] or "image/png"
+                blocks.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": b64.strip(),
+                        },
+                    }
+                )
+            elif url.startswith(("http://", "https://")):
+                blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+        elif ptype == "image" and isinstance(part.get("source"), dict):
+            blocks.append(part)
+    return blocks or ""
+
+
+def extract_anthropic_text(data: dict[str, Any]) -> str:
+    """从 Anthropic Messages JSON 响应提取合并文本。"""
+    raw = data.get("content")
+    if isinstance(raw, str):
+        return raw
+    if not isinstance(raw, list):
+        raise ValueError(f"Anthropic 响应缺少 content 列表: {data!r}")
+    parts: list[str] = []
+    for block in raw:
+        if isinstance(block, dict) and block.get("type") == "text":
+            txt = block.get("text")
+            if isinstance(txt, str) and txt:
+                parts.append(txt)
+    return "".join(parts)

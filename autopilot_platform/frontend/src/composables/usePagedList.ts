@@ -1,4 +1,14 @@
-import { computed, onScopeDispose, ref, watch, type Ref, type WatchSource } from "vue";
+import {
+  computed,
+  getCurrentInstance,
+  onActivated,
+  onDeactivated,
+  onScopeDispose,
+  ref,
+  watch,
+  type Ref,
+  type WatchSource,
+} from "vue";
 import { apiErrorMessage } from "../api";
 import {
   DEFAULT_PAGE_SIZE,
@@ -39,6 +49,22 @@ export function usePagedList<T>(options: UsePagedListOptions<T>) {
   const error = ref("");
   const refreshing = computed(() => loading.value && hasLoaded.value);
   let requestId = 0;
+  let isDeactivated = false;
+  let dirtyOnActivate = false;
+
+  if (getCurrentInstance()) {
+    onDeactivated(() => {
+      isDeactivated = true;
+    });
+    onActivated(() => {
+      const shouldReload = dirtyOnActivate;
+      isDeactivated = false;
+      dirtyOnActivate = false;
+      if (shouldReload) {
+        void reload(true);
+      }
+    });
+  }
 
   function rememberUniverse(nextTotal: number) {
     if (!options.isUnfiltered) return;
@@ -105,6 +131,12 @@ export function usePagedList<T>(options: UsePagedListOptions<T>) {
       total.value = 0;
       hasLoaded.value = false;
       universeEmpty.value = false;
+      if (isDeactivated) {
+        requestId += 1;
+        loading.value = false;
+        dirtyOnActivate = true;
+        return;
+      }
       void reload(true);
     });
   }
@@ -114,6 +146,10 @@ export function usePagedList<T>(options: UsePagedListOptions<T>) {
   if (options.filterSources?.length) {
     watch(options.filterSources, () => {
       if (skipEmptyFilterReload()) return;
+      if (isDeactivated) {
+        dirtyOnActivate = true;
+        return;
+      }
       void reload(true);
     });
   }

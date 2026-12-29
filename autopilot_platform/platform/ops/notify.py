@@ -131,20 +131,89 @@ def _post_async(
     threading.Thread(target=_run, daemon=True, name=f"mc-{kind}").start()
 
 
+def _resolve_project_org_id(sess: Any, project_id: str, org_id: str) -> str:
+    clean_org = (org_id or "").strip()
+    clean_proj = (project_id or "").strip()
+    if clean_org or not clean_proj:
+        return clean_org
+    try:
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from ..core.models import ProjectRow, db_get
+
+        proj = db_get(sess, ProjectRow, clean_proj)
+        if proj is not None:
+            return str(getattr(proj, "org_id", None) or "").strip()
+    except (*_BEST_EFFORT_ERRS, SQLAlchemyError):
+        pass
+    return ""
+
+
 def notify_job_event(
     event: str,
     job: dict[str, Any],
     *,
     report: dict[str, Any] | None = None,
     override_url: str = "",
+    db: Any = None,
 ) -> None:
-    """异步 POST；URL 优先 override，其次 MC_WEBHOOK_URL。"""
-    url = (override_url or webhook_url() or "").strip()
-    if not url:
-        return
+    """持久化入队（Outbox + 项目/组织订阅）；仅在 Outbox 不可用时降级旧异步 POST。"""
     payload: dict[str, Any] = {"event": event, "job": job}
     if report is not None:
         payload["report"] = report
+    url = (override_url or webhook_url() or "").strip()
+    job_id = str(job.get("id") or "")
+    project_id = str(job.get("project_id") or "")
+    org_id = str(job.get("org_id") or "")
+
+    if db is not None:
+        try:
+            from sqlalchemy.exc import SQLAlchemyError
+
+            from .webhook_outbox import enqueue_webhook_deliveries
+
+            resolved_org = _resolve_project_org_id(db, project_id, org_id)
+            enqueue_webhook_deliveries(
+                db,
+                event=event,
+                payload=payload,
+                job_id=job_id,
+                project_id=project_id,
+                org_id=resolved_org,
+                extra_url=url,
+                extra_secret=webhook_secret(),
+            )
+            return
+        except (*_BEST_EFFORT_ERRS, SQLAlchemyError) as exc:
+            logger.warning("webhook outbox enqueue failed: %s", exc)
+
+    enqueued_via_outbox = False
+    try:
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from ..core.db import session_factory
+        from .webhook_outbox import enqueue_webhook_deliveries
+
+        factory = session_factory()
+        if factory is not None:
+            with factory() as sess:
+                resolved_org = _resolve_project_org_id(sess, project_id, org_id)
+                enqueue_webhook_deliveries(
+                    sess,
+                    event=event,
+                    payload=payload,
+                    job_id=job_id,
+                    project_id=project_id,
+                    org_id=resolved_org,
+                    extra_url=url,
+                    extra_secret=webhook_secret(),
+                )
+                enqueued_via_outbox = True
+    except (*_BEST_EFFORT_ERRS, SQLAlchemyError) as exc:
+        logger.debug("webhook outbox background enqueue skipped: %s", exc)
+
+    if enqueued_via_outbox or not url:
+        return
     _post_async(url, payload, secret=webhook_secret(), kind="webhook")
 
 

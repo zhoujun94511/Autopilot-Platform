@@ -34,8 +34,13 @@ from ..auth import (
 )
 from ..core.db import get_session
 from ..core.list_page import normalize_page_params
-from ..core.models import ProjectRow, RunnerRow, db_get
-from ..core.settings import allow_managed_runner, managed_runner_deny_message
+from ..core.models import OrganizationRow, ProjectRow, RunnerRow, db_get
+from ..core.settings import (
+    allow_managed_runner,
+    managed_runner_deny_message,
+    managed_runner_id,
+    platform_base_url,
+)
 from ..tenancy.organizations import org_member_role
 from ..tenancy.projects import is_platform_admin
 from ..ops import audit as audit_svc
@@ -238,19 +243,39 @@ def api_provision_runner(
     auth: AuthContext = Depends(require_auth),
 ) -> RunnerProvisionOut:
     """预配远程节点并一次性返回 scoped Token 与启动命令。"""
+    if (body.runner_id or "").strip() == managed_runner_id():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"节点 ID {managed_runner_id()} 为平台托管节点保留，不可用于远程预配",
+        )
     oid = (body.org_id or auth.org_id or "").strip()
     if not is_platform_admin(auth):
-        if not oid or org_member_role(db, auth.user_id, oid) not in {"owner", "admin"}:
+        if (
+            auth.kind != "user"
+            or not oid
+            or org_member_role(db, auth.user_id, oid) not in {"owner", "admin"}
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="仅平台管理员或组织 owner/admin 可创建远程节点",
             )
+    if oid and db_get(db, OrganizationRow, oid) is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"组织不存在：{oid}",
+        )
     for project_id in body.project_ids:
         project = db_get(db, ProjectRow, project_id)
         if project is None:
             raise HTTPException(status_code=400, detail=f"项目不存在：{project_id}")
         project_org = (project.org_id or "").strip()
-        if oid and project_org and project_org != oid:
+        if not is_platform_admin(auth):
+            if project_org != oid:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"项目 {project_id} 不属于组织 {oid}",
+                )
+        elif oid and project_org and project_org != oid:
             raise HTTPException(
                 status_code=400,
                 detail=f"项目 {project_id} 不属于组织 {oid}",
@@ -267,21 +292,39 @@ def api_provision_runner(
         row.project_ids = list(body.project_ids)
         db.add(row)
         db.commit()
-    elif (row.org_id or "").strip() not in {"", oid} and not is_platform_admin(auth):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Runner ID 已属于其他组织",
-        )
+    elif not is_platform_admin(auth):
+        existing_org = (row.org_id or "").strip()
+        existing_source = (row.registration_source or "platform").strip().lower()
+        existing_owner = (row.owner_user_id or "").strip()
+        if (
+            existing_org != oid
+            or existing_source in {"ide", "managed"}
+            or bool(existing_owner)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Runner ID 已属于其他组织或受保护节点",
+            )
     rid, raw, out_oid, pids = services.issue_runner_token(
         db,
         body.runner_id,
         org_id=oid,
         project_ids=body.project_ids,
     )
-    server = str(request.base_url).rstrip("/")
+    _ = request
+    server = platform_base_url().rstrip("/")
     command = (
         "python -m autopilot_platform.runner "
         f"--server {server} --token-env MC_RUNNER_TOKEN --runner-id {rid}"
+    )
+    audit_svc.write_audit_auth(
+        db,
+        auth,
+        action="runner.provision",
+        resource_type="runner",
+        resource_id=rid,
+        org_id=out_oid,
+        detail=f"org_id={out_oid} projects={len(pids)}",
     )
     return RunnerProvisionOut(
         runner_id=rid,
@@ -355,6 +398,7 @@ def api_deregister_runner(
             raise LookupError(f"runner not found: {runner_id}")
         if not can_user_manage_runner(db, auth, row):
             raise PermissionError("无权管理该 Runner")
+        runner_org_id = (row.org_id or "").strip()
         out = services.deregister_runner(db, runner_id)
         audit_svc.write_audit_auth(
             db,
@@ -362,6 +406,7 @@ def api_deregister_runner(
             action="runner.deregister",
             resource_type="runner",
             resource_id=runner_id,
+            org_id=runner_org_id,
             detail=f"devices_removed={out.get('devices_removed')}",
         )
         return out

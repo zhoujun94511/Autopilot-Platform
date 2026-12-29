@@ -5,9 +5,19 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from . import accessibility, app_ops, control_ops, device_info, file_ops
+from .core_device_session import CoreDeviceError, CoreDeviceErrorCode
 from .input_dispatch import press_wda_button
 
 ReplyFn = Callable[[dict[str, Any]], None]
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
 
 
 def dispatch(
@@ -16,6 +26,9 @@ def dispatch(
     event: dict[str, Any],
     reply: ReplyFn,
     stream_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    *,
+    session_id: str = "",
+    fallback_wda: Any = None,
 ) -> None:
     command = str(event.get("t") or event.get("name") or "")
     request_id = str(event.get("request_id") or "")
@@ -39,7 +52,6 @@ def dispatch(
             "volumeup",
             "volumedown",
         ):
-            # 对齐 Flask IOSControlService.button：离散按键，失败只回 error，不拆会话。
             name = (
                 str(event.get("name") or "")
                 if command == "press_button"
@@ -63,19 +75,28 @@ def dispatch(
                 }
             )
         elif command == "alert.get":
-            respond({"t": "alert.result", **control_ops.get_alert(wda)})
+            respond(
+                {
+                    "t": "alert.result",
+                    **control_ops.get_alert(wda, fallback_wda=fallback_wda),
+                }
+            )
         elif command == "alert.accept":
             respond(
                 {
                     "t": "alert.ack",
-                    **control_ops.alert_action(wda, "accept"),
+                    **control_ops.alert_action(
+                        wda, "accept", fallback_wda=fallback_wda
+                    ),
                 }
             )
         elif command == "alert.dismiss":
             respond(
                 {
                     "t": "alert.ack",
-                    **control_ops.alert_action(wda, "dismiss"),
+                    **control_ops.alert_action(
+                        wda, "dismiss", fallback_wda=fallback_wda
+                    ),
                 }
             )
         elif command == "input.text":
@@ -89,7 +110,48 @@ def dispatch(
             respond(
                 {
                     "t": "input.ack",
-                    **control_ops.input_key(wda, str(event.get("key") or event.get("name") or "")),
+                    **control_ops.input_key(
+                        wda, str(event.get("key") or event.get("name") or "")
+                    ),
+                }
+            )
+        elif command in ("device.pinch", "input.pinch"):
+            respond(
+                {
+                    "t": f"{command}.result",
+                    **control_ops.pinch(
+                        wda,
+                        x=_opt_float(event.get("x")),
+                        y=_opt_float(event.get("y")),
+                        scale=float(event.get("scale") or 1.5),
+                        duration=float(event.get("duration") or 0.35),
+                        display_w=float(
+                            event.get("display_w")
+                            or event.get("display_width")
+                            or 0
+                        ),
+                        display_h=float(
+                            event.get("display_h")
+                            or event.get("display_height")
+                            or 0
+                        ),
+                    ),
+                }
+            )
+        elif command == "device.stealth_dim":
+            respond(
+                {
+                    "t": "device.stealth_dim.result",
+                    **control_ops.stealth_dim(wda, event.get("enable")),
+                }
+            )
+        elif command == "device.wake_unlock":
+            respond(
+                {
+                    "t": "device.wake_unlock.result",
+                    **control_ops.wake_unlock(
+                        wda, str(event.get("passcode") or "")
+                    ),
                 }
             )
         elif command == "device.screenshot":
@@ -135,13 +197,13 @@ def dispatch(
                 )
             respond({"t": "file.pull.done", "id": transfer_id})
         elif command == "file.push":
-            file_ops.begin_upload(event, respond)
+            file_ops.begin_upload(event, respond, session_id=session_id)
         elif command == "file.chunk":
-            file_ops.upload_chunk(event, respond)
+            file_ops.upload_chunk(event, respond, session_id=session_id)
         elif command == "file.end":
-            file_ops.end_upload(udid, event, respond)
+            file_ops.end_upload(udid, event, respond, session_id=session_id)
         elif command == "file.cancel":
-            file_ops.cancel_upload(event, respond)
+            file_ops.cancel_upload(event, respond, session_id=session_id)
         elif command == "file.mkdir":
             respond(
                 {
@@ -223,13 +285,13 @@ def dispatch(
                 }
             )
         elif command == "app.install.begin":
-            app_ops.begin_install(event, respond)
+            app_ops.begin_install(event, respond, session_id=session_id)
         elif command == "app.install.chunk":
-            app_ops.install_chunk(event, respond)
+            app_ops.install_chunk(event, respond, session_id=session_id)
         elif command == "app.install.end":
-            app_ops.end_install(udid, event, respond)
+            app_ops.end_install(udid, event, respond, session_id=session_id)
         elif command == "app.install.cancel":
-            app_ops.cancel_install(event, respond)
+            app_ops.cancel_install(event, respond, session_id=session_id)
         elif command == "app.export":
             respond(
                 {
@@ -254,6 +316,20 @@ def dispatch(
                     "error": f"不支持的 iOS 命令：{command}",
                 }
             )
+    except CoreDeviceError as exc:
+        code_map = {
+            CoreDeviceErrorCode.FEATURE_DISABLED: "not_supported",
+            CoreDeviceErrorCode.BAD_REQUEST: "bad_request",
+        }
+        respond(
+            {
+                "t": "error",
+                "for": command,
+                "error_code": code_map.get(exc.code, "coredevice_error"),
+                "coredevice_code": exc.code,
+                "error": exc.message,
+            }
+        )
     except PermissionError as exc:
         respond(
             {

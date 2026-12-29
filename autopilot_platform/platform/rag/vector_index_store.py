@@ -31,8 +31,14 @@ def save_index(project_id: str, data: dict[str, Any]) -> Path:
 
 
 def invalidate_project_index(project_id: str) -> None:
+    from .index_builder import invalidate_freshness
+
+    invalidate_freshness(project_id)
     sqlite_store.clear_project(project_id)
 
 
 def remove_index_item(project_id: str, item_id: str) -> None:
+    from .index_builder import invalidate_freshness
+
+    invalidate_freshness(project_id)
     sqlite_store.delete_item(project_id, item_id)

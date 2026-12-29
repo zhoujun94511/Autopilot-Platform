@@ -84,6 +84,10 @@ const statusTotals = ref<Record<string, number> | null>(null);
 const statusReadFailed = ref(false);
 const dashboardActive = ref(true);
 let statusReadGeneration = 0;
+let statusReadInFlight = false;
+let lastStatusFetchAt = 0;
+let lastStatusFetchScope = "";
+const STATUS_TOTALS_MIN_INTERVAL_MS = 15_000;
 
 onActivated(() => {
   dashboardActive.value = true;
@@ -91,6 +95,7 @@ onActivated(() => {
 onDeactivated(() => {
   closeLog();
   statusReadGeneration += 1;
+  statusReadInFlight = false;
   dashboardActive.value = false;
 });
 watch(
@@ -98,6 +103,9 @@ watch(
   () => {
     waitingForJobs.value = true;
     statusReadGeneration += 1;
+    statusReadInFlight = false;
+    lastStatusFetchAt = 0;
+    lastStatusFetchScope = "";
     statusTotals.value = null;
     statusReadFailed.value = false;
     closeLog();
@@ -139,9 +147,26 @@ const needsStatusTotals = computed(() =>
 watch(
   [jobsListVersion, needsStatusTotals, dashboardActive],
   async () => {
-    const generation = ++statusReadGeneration;
     if (!dashboardActive.value || waitingForJobs.value || !needsStatusTotals.value) return;
     const projectId = filterProjectId.value.trim() || undefined;
+    const scopeKey = `${filterOrgId.value.trim()}::${projectId || ""}`;
+    const now = Date.now();
+    if (
+      statusReadInFlight &&
+      scopeKey === lastStatusFetchScope
+    ) {
+      return;
+    }
+    if (
+      scopeKey === lastStatusFetchScope &&
+      statusTotals.value !== null &&
+      now - lastStatusFetchAt < STATUS_TOTALS_MIN_INTERVAL_MS
+    ) {
+      return;
+    }
+    const generation = ++statusReadGeneration;
+    statusReadInFlight = true;
+    lastStatusFetchScope = scopeKey;
     statusReadFailed.value = false;
     try {
       const statuses = JOB_STATUS_FILTERS.filter(({ value }) => value);
@@ -151,9 +176,14 @@ watch(
             [value, (await listJobsPage({ projectId, status: value, pageSize: 1 })).total] as const,
         ),
       );
-      if (generation === statusReadGeneration) statusTotals.value = Object.fromEntries(counts);
+      if (generation === statusReadGeneration) {
+        statusTotals.value = Object.fromEntries(counts);
+        lastStatusFetchAt = Date.now();
+      }
     } catch {
       if (generation === statusReadGeneration) statusReadFailed.value = true;
+    } finally {
+      if (generation === statusReadGeneration) statusReadInFlight = false;
     }
   },
   { immediate: true },

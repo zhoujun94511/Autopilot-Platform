@@ -45,7 +45,12 @@ def api_create_org(
         )
         raise HTTPException(status_code=code, detail=str(exc)) from exc
     audit_svc.write_audit_auth(
-        db, auth, action="org.create", resource_type="organization", resource_id=out.id
+        db,
+        auth,
+        action="org.create",
+        resource_type="organization",
+        resource_id=out.id,
+        org_id=out.id,
     )
     return out
 
@@ -100,6 +105,7 @@ def api_patch_org_policies(
         action="org.policies_update",
         resource_type="organization",
         resource_id=org_id,
+        org_id=org_id,
     )
     return out
 
@@ -112,13 +118,23 @@ def api_add_org_member(
     auth: AuthContext = Depends(require_auth),
 ) -> OrganizationMemberOut:
     try:
-        return org_svc.add_org_member(db, org_id, body, auth)
+        out = org_svc.add_org_member(db, org_id, body, auth)
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    audit_svc.write_audit_auth(
+        db,
+        auth,
+        action="org.member_add",
+        resource_type="organization",
+        resource_id=org_id,
+        detail=f"{out.username}:{out.role}",
+        org_id=org_id,
+    )
+    return out
 
 
 @router.get("/orgs/{org_id}/members", response_model=OrganizationMemberListPage)
@@ -174,4 +190,5 @@ def api_remove_org_member(
         resource_type="organization",
         resource_id=org_id,
         detail=user_id,
+        org_id=org_id,
     )

@@ -103,9 +103,11 @@ class HeartbeatIn:
     policy_revision: int = 0
     capabilities: list[str] = field(default_factory=list)
     host_backends: list[str] = field(default_factory=list)
+    active_job_ids: Optional[list[str]] = None
+    active_job_claims: Optional[dict[str, str]] = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "runner_id": self.runner_id,
             "devices": [d.to_dict() for d in self.devices],
             "inventory": [d.to_dict() for d in self.inventory],
@@ -113,6 +115,11 @@ class HeartbeatIn:
             "capabilities": list(self.capabilities),
             "host_backends": list(self.host_backends),
         }
+        if self.active_job_ids is not None:
+            out["active_job_ids"] = list(self.active_job_ids)
+        if self.active_job_claims is not None:
+            out["active_job_claims"] = dict(self.active_job_claims)
+        return out
 
 
 @dataclass

@@ -101,6 +101,7 @@ export async function registerViaInvite(
 ): Promise<InviteRegisterResult> {
   return await api<InviteRegisterResult>(`/api/v1/invites/${encodeURIComponent(token)}/register`, {
     method: "POST",
+    credentials: "include",
     bearer: "",
     token: "",
     body: JSON.stringify({ username, password }),

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from ..core import api_messages as msg
 
 # noinspection PyPackageRequirements
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 # noinspection PyPackageRequirements
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 # noinspection PyPackageRequirements
 from sqlalchemy.orm import Session
 
@@ -68,10 +70,10 @@ async def api_upload_artifact(
             file, max_bytes=max_mb * 1024 * 1024 if max_mb > 0 else 0
         )
     except UploadTooLarge as exc:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)) from exc
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    try:
+    def _persist() -> ArtifactOut:
         out = ua.save_artifact_zip(
             db,
             upload_name=file.filename or "project.zip",
@@ -90,12 +92,15 @@ async def api_upload_artifact(
             detail=out.name,
         )
         return out
+
+    try:
+        return await asyncio.to_thread(_persist)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     finally:
-        temp_path.unlink(missing_ok=True)
+        await asyncio.to_thread(temp_path.unlink, True)
 
 
 @router.get("/artifacts", response_model=ArtifactListPage)
@@ -177,18 +182,21 @@ def api_download_artifact(
 @router.delete(
     "/artifacts/{artifact_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    responses={202: {"description": "Resource removed, file cleanup pending"}},
     response_model=None,
 )
 def api_delete_artifact(
     artifact_id: str,
     db: Session = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
-) -> None:
+) -> JSONResponse | None:
     try:
-        ua.delete_artifact(db, artifact_id, auth=auth)
+        cleaned = ua.delete_artifact(db, artifact_id, auth=auth)
         audit_svc.write_audit_auth(
             db, auth, action="artifact.delete", resource_type="artifact", resource_id=artifact_id
         )
+        if not cleaned:
+            return JSONResponse({"cleanup_pending": True}, status_code=status.HTTP_202_ACCEPTED)
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:

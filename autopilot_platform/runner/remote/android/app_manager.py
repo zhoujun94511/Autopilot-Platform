@@ -6,21 +6,41 @@ import base64
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
 
+from autopilot_platform.core.safe_zip import safe_extractall
+
 # noinspection PyPackageRequirements
 from adbutils import adb  # type: ignore[import-untyped]
 
 _SIGNATURE_MISMATCH = re.compile(
-    r"INSTALL_FAILED_UPDATE_INCOMPATIBLE.*?Existing package\s+"
+    r"INSTALL_FAILED_UPDATE_INCOMPATIBLE.*?(?:Existing\s+)?package\s+"
     r"([A-Za-z_][A-Za-z0-9_.]*)\s+signatures",
     re.IGNORECASE | re.DOTALL,
 )
 _INSTALLABLE_SUFFIXES = {".apk", ".xapk"}
+_ANDROID_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._]*$")
+_XAPK_MAX_UNCOMPRESSED = 1024 * 1024 * 1024
+_MAX_EXPORT_APK_BYTES = 512 * 1024 * 1024
+
+
+def _win_no_window_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        return {"creationflags": int(flag)}
+    return {}
+
+
+def require_android_package(package: str) -> str:
+    value = str(package or "").strip()
+    if not value or not _ANDROID_PKG_RE.fullmatch(value):
+        raise ValueError(f"非法 Android package: {value[:80]!r}")
+    return value
 
 
 def _device(device_id: str) -> Any:
@@ -118,43 +138,45 @@ def list_packages(device_id: str, scope: str = "all") -> dict[str, Any]:
 
 
 def package_info(device_id: str, package: str) -> dict[str, Any]:
-    if not package or "/" in package or " " in package:
-        raise ValueError("非法 package")
-    output = _shell(device_id, f"dumpsys package {shlex.quote(package)}")
+    clean = require_android_package(package)
+    output = _shell(device_id, f"dumpsys package {shlex.quote(clean)}")
     version_name = re.search(r"^\s*versionName=(.+)$", output, re.MULTILINE)
     version_code = re.search(r"^\s*versionCode=(\d+)", output, re.MULTILINE)
     return {
-        "package": package,
+        "package": clean,
         "version_name": version_name.group(1).strip() if version_name else "",
         "version_code": int(version_code.group(1)) if version_code else 0,
     }
 
 
 def uninstall(device_id: str, package: str, keep_data: bool = False) -> dict[str, Any]:
+    clean = require_android_package(package)
     flag = "-k " if keep_data else ""
     output = _shell(
         device_id,
-        f"pm uninstall {flag}{shlex.quote(package)}",
+        f"pm uninstall {flag}{shlex.quote(clean)}",
         120,
     )
     if "Success" not in output:
         raise RuntimeError(output.strip() or "卸载失败")
-    return {"ok": True, "action": "uninstall", "package": package}
+    return {"ok": True, "action": "uninstall", "package": clean}
 
 
 def launch(device_id: str, package: str) -> dict[str, Any]:
+    clean = require_android_package(package)
     output = _shell(
         device_id,
-        f"monkey -p {shlex.quote(package)} -c android.intent.category.LAUNCHER 1",
+        f"monkey -p {shlex.quote(clean)} -c android.intent.category.LAUNCHER 1",
     )
     if "No activities found" in output or "monkey aborted" in output.lower():
         raise RuntimeError(output.strip() or "找不到启动 Activity")
-    return {"ok": True, "action": "launch", "package": package}
+    return {"ok": True, "action": "launch", "package": clean}
 
 
 def stop(device_id: str, package: str) -> dict[str, Any]:
-    _shell(device_id, f"am force-stop {shlex.quote(package)}")
-    return {"ok": True, "action": "stop", "package": package}
+    clean = require_android_package(package)
+    _shell(device_id, f"am force-stop {shlex.quote(clean)}")
+    return {"ok": True, "action": "stop", "package": clean}
 
 
 def is_installable_package(filename: str) -> bool:
@@ -162,11 +184,15 @@ def is_installable_package(filename: str) -> bool:
 
 
 def extract_xapk_apks(xapk_path: str, temp_dir: str) -> list[str]:
-    """解压 XAPK（zip），收集其中全部 .apk 路径（含子目录）。"""
+    """安全解压 XAPK（zip），收集其中全部 .apk 路径（含子目录）。"""
     extract_dir = os.path.join(temp_dir, Path(xapk_path).stem or "xapk")
     os.makedirs(extract_dir, exist_ok=True)
     with zipfile.ZipFile(xapk_path, "r") as archive:
-        archive.extractall(extract_dir)
+        safe_extractall(
+            archive,
+            extract_dir,
+            max_total_uncompressed=_XAPK_MAX_UNCOMPRESSED,
+        )
     apk_paths: list[str] = []
     for root, _dirs, files in os.walk(extract_dir):
         for name in files:
@@ -179,7 +205,21 @@ def extract_xapk_apks(xapk_path: str, temp_dir: str) -> list[str]:
 
 
 def _adb_executable() -> str:
-    return str(adb.adb_path())
+    client_fn = getattr(adb, "adb_path", None)
+    if callable(client_fn):
+        return str(client_fn())
+    try:
+        import adbutils  # type: ignore[import-untyped]
+
+        mod_fn = getattr(adbutils, "adb_path", None)
+        if callable(mod_fn):
+            return str(mod_fn())
+    except ImportError:
+        pass
+    found = shutil.which("adb")
+    if found:
+        return found
+    return "adb"
 
 
 def _install_local_paths(device_id: str, local_paths: list[str]) -> str:
@@ -206,10 +246,13 @@ def _install_local_paths(device_id: str, local_paths: list[str]) -> str:
         encoding="utf-8",
         errors="replace",
         timeout=300,
+        **_win_no_window_kwargs(),
     )
-    output = (completed.stdout or completed.stderr or "").strip()
-    if completed.returncode != 0:
-        raise RuntimeError(output or f"adb 安装失败 exit {completed.returncode}")
+    output = "\n".join(
+        p for p in (completed.stdout, completed.stderr) if p
+    ).strip()
+    if completed.returncode != 0 and not output:
+        return f"adb 安装失败 exit {completed.returncode}"
     return output
 
 
@@ -222,7 +265,12 @@ def _install_result_from_output(
     device_id: str = "",
     retry_paths: list[str] | None = None,
 ) -> dict[str, Any]:
-    if "Success" in output:
+    mismatch = _SIGNATURE_MISMATCH.search(output)
+    if (
+        not mismatch
+        and "Failure [" not in output
+        and any(line.strip() == "Success" for line in output.splitlines())
+    ):
         payload: dict[str, Any] = {
             "ok": True,
             "action": "install",
@@ -291,15 +339,46 @@ def install_local_apk(
 
 
 def export_apk(device_id: str, package: str) -> dict[str, Any]:
-    output = _shell(device_id, f"pm path {shlex.quote(package)}")
+    clean = require_android_package(package)
+    output = _shell(device_id, f"pm path {shlex.quote(clean)}")
     paths = [
         line.split("package:", 1)[1].strip()
         for line in output.splitlines()
         if line.startswith("package:")
     ]
     if not paths:
-        raise FileNotFoundError(package)
-    data = bytes(_device(device_id).sync.read_bytes(paths[0]))
+        raise FileNotFoundError(clean)
+    apk_path = paths[0]
+    sync = _device(device_id).sync
+    stat_fn = getattr(sync, "stat", None)
+    if callable(stat_fn):
+        try:
+            st = stat_fn(apk_path)
+            raw_size = getattr(st, "size", None)
+        except (OSError, RuntimeError, AttributeError):
+            raw_size = None
+        if type(raw_size) is int and raw_size > _MAX_EXPORT_APK_BYTES:
+            raise ValueError(
+                f"APK 大小 ({raw_size} bytes) 超过远控导出上限 {_MAX_EXPORT_APK_BYTES} bytes"
+            )
+
+    iter_fn: Any = getattr(sync, "iter_content", None)
+    if iter_fn is not None and type(sync).__module__.startswith("adbutils"):
+        buf = bytearray()
+        chunks_iter: Any = iter_fn(apk_path)
+        for piece in chunks_iter:
+            buf.extend(piece)
+            if len(buf) > _MAX_EXPORT_APK_BYTES:
+                raise ValueError(
+                    f"APK 大小超过远控导出上限 {_MAX_EXPORT_APK_BYTES} bytes"
+                )
+        data = bytes(buf)
+    else:
+        data = bytes(sync.read_bytes(apk_path))
+        if len(data) > _MAX_EXPORT_APK_BYTES:
+            raise ValueError(
+                f"APK 大小 ({len(data)} bytes) 超过远控导出上限 {_MAX_EXPORT_APK_BYTES} bytes"
+            )
     chunk_size = 48 * 1024
     chunks = [
         base64.b64encode(data[offset : offset + chunk_size]).decode("ascii")
@@ -307,8 +386,8 @@ def export_apk(device_id: str, package: str) -> dict[str, Any]:
     ]
     return {
         "ok": True,
-        "package": package,
-        "filename": f"{package}.apk",
+        "package": clean,
+        "filename": f"{clean}.apk",
         "size": len(data),
         "chunks": chunks,
     }

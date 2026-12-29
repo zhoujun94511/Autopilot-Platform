@@ -15,7 +15,7 @@ from sqlalchemy import select
 # noinspection PyPackageRequirements
 from sqlalchemy.orm import Session
 
-from .core.db import get_session
+from .core.db import get_session, session_factory
 from .core.models import ProjectRow, RunnerRow, UserRow, db_get
 from .core.security import decode_access_token
 from .core.settings import (
@@ -41,6 +41,11 @@ class AuthContext:
     org_id: str = ""  # 当前组织上下文（X-Org-Id）或 Runner 绑定 org
     # Runner 作用域：空元组=不限制；非空则 claim 仅允许这些 project_id
     project_ids: tuple[str, ...] = ()
+    # Scoped CI/CD PAT 元数据（非 PAT 请求保持空）
+    token_id: str = ""
+    token_project_id: str = ""
+    token_org_id: str = ""
+    token_scopes: tuple[str, ...] = ()
 
 
 def is_platform_admin(auth: AuthContext) -> bool:
@@ -69,6 +74,112 @@ def _token_match(provided: str | None, expected: str) -> bool:
     if not provided or not expected:
         return False
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def auth_from_pat(raw_token: str, db: Session) -> AuthContext:
+    """校验 ``ap_pat_`` 个人访问令牌并返回携带作用域约束的 AuthContext。"""
+    from .services.identity.api_tokens import verify_pat_token
+
+    verified = verify_pat_token(db, raw_token)
+    if verified is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=msg.AUTH_INVALID_TOKEN,
+        )
+    row, user, scopes = verified
+    tok_proj = (row.project_id or "").strip()
+    tok_org = (row.org_id or "").strip()
+    return AuthContext(
+        kind="user",
+        username=str(user.username),
+        user_id=str(user.id),
+        role=str(user.role or "operator"),
+        org_id=tok_org,
+        project_ids=(tok_proj,) if tok_proj else (),
+        token_id=str(row.id),
+        token_project_id=tok_proj,
+        token_org_id=tok_org,
+        token_scopes=scopes,
+    )
+
+
+def pat_scope_allows_target(
+    db: Session,
+    auth: AuthContext,
+    *,
+    project_id: str = "",
+    org_id: str = "",
+) -> bool:
+    """Enforce PAT token_project_id / token_org_id boundary (even for admin PATs)."""
+    if not (getattr(auth, "token_id", "") or "").strip():
+        return True
+    tok_proj = (getattr(auth, "token_project_id", "") or "").strip()
+    tok_org = (getattr(auth, "token_org_id", "") or "").strip()
+    pid = (project_id or "").strip()
+    oid = (org_id or "").strip()
+
+    if tok_proj:
+        if not pid or pid != tok_proj:
+            return False
+    if tok_org:
+        if oid and oid != tok_org:
+            return False
+        if pid:
+            prow = db_get(db, ProjectRow, pid)
+            proj_org = (getattr(prow, "org_id", None) or "").strip() if prow else ""
+            if not proj_org or proj_org != tok_org:
+                return False
+        elif not oid:
+            return False
+    return True
+
+
+def _enforce_pat_request_scope(request: Request, ctx: AuthContext, req_org_id: str) -> None:
+    """校验 PAT 的 org_id / project_id / scopes 约束（默认拒绝未映射路径及令牌管理接口）。"""
+    from .services.identity.api_tokens import required_scope_for_request, scope_allows
+
+    raw_path = (request.url.path or "").strip()
+    norm_path = raw_path
+    if norm_path.startswith("/api/v1/"):
+        norm_path = norm_path[len("/api/v1") :]
+    elif norm_path == "/api/v1":
+        norm_path = "/"
+    if norm_path == "/tokens" or norm_path.startswith("/tokens/"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="PAT 令牌禁止管理个人访问令牌",
+        )
+
+    if ctx.token_org_id:
+        if req_org_id and req_org_id != ctx.token_org_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="PAT 令牌组织作用域不匹配",
+            )
+        ctx.org_id = ctx.token_org_id
+
+    if ctx.token_project_id:
+        req_proj = (
+            request.query_params.get("project_id")
+            or str(request.path_params.get("project_id") or "")
+        ).strip()
+        if req_proj and req_proj != ctx.token_project_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="PAT 令牌项目作用域不匹配",
+            )
+
+    req_scope = required_scope_for_request(request.method, raw_path)
+    if req_scope is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="PAT 令牌不允许访问该接口",
+        )
+    if not scope_allows(ctx.token_scopes, req_scope):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"PAT 令牌缺少所需权限范围: {req_scope}",
+        )
 
 
 def auth_from_jwt(token: str, db: Session) -> AuthContext:
@@ -105,8 +216,39 @@ def auth_from_jwt(token: str, db: Session) -> AuthContext:
     )
 
 
+def _resolve_live_user(uid: str, db: Session | None = None) -> UserRow:
+    """校验用户仍存在且未禁用，返回最新 UserRow（含实时 role）。"""
+    clean_uid = (uid or "").strip()
+    if not clean_uid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=msg.AUTH_USER_DISABLED,
+        )
+    if isinstance(db, Session):
+        user = db_get(db, UserRow, clean_uid)
+    else:
+        factory = session_factory()
+        if factory is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=msg.AUTH_USER_DISABLED,
+            )
+        sess = factory()
+        try:
+            user = db_get(sess, UserRow, clean_uid)
+        finally:
+            sess.close()
+    if user is None or user.disabled:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=msg.AUTH_USER_DISABLED,
+        )
+    return user
+
+
 def require_stream_auth(
     access_token: Annotated[str, Query(min_length=1)],
+    db: Session = Depends(get_session),
 ) -> AuthContext:
     """仅接受短时日志流令牌（EventSource 用 Query，勿传普通 access JWT）。
 
@@ -123,20 +265,23 @@ def require_stream_auth(
     purpose = str(payload.get("purpose") or "")
     job_id = str(payload.get("job_id") or "").strip()
     session_id = str(payload.get("session_id") or "").strip()
+    uid = str(payload.get("sub") or "").strip()
     if typ == "job_log_stream" and purpose == "job_log_stream" and job_id:
+        user = _resolve_live_user(uid, db if isinstance(db, Session) else None)
         return AuthContext(
             kind="user",
-            username=str(payload.get("username") or ""),
-            user_id=str(payload.get("sub") or ""),
-            role=str(payload.get("role") or "operator"),
+            username=str(user.username),
+            user_id=str(user.id),
+            role=str(user.role or "operator"),
             stream_job_id=job_id,
         )
     if typ == "device_log_stream" and purpose == "device_log_stream" and session_id:
+        user = _resolve_live_user(uid, db if isinstance(db, Session) else None)
         return AuthContext(
             kind="user",
-            username=str(payload.get("username") or ""),
-            user_id=str(payload.get("sub") or ""),
-            role=str(payload.get("role") or "operator"),
+            username=str(user.username),
+            user_id=str(user.id),
+            role=str(user.role or "operator"),
             stream_session_id=session_id,
         )
     raise HTTPException(
@@ -145,7 +290,11 @@ def require_stream_auth(
     )
 
 
-def auth_from_device_remote_token(token: str, session_id: str) -> AuthContext:
+def auth_from_device_remote_token(
+    token: str,
+    session_id: str,
+    db: Session | None = None,
+) -> AuthContext:
     """校验绑定单一远控会话的短时票，供 WebSocket handshake 使用。"""
     try:
         payload = decode_access_token((token or "").strip())
@@ -163,11 +312,13 @@ def auth_from_device_remote_token(token: str, session_id: str) -> AuthContext:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=msg.AUTH_INVALID_TOKEN,
         )
+    uid = str(payload.get("sub") or "").strip()
+    user = _resolve_live_user(uid, db)
     return AuthContext(
         kind="user",
-        username=str(payload.get("username") or ""),
-        user_id=str(payload.get("sub") or ""),
-        role=str(payload.get("role") or "operator"),
+        username=str(user.username),
+        user_id=str(user.id),
+        role=str(user.role or "operator"),
     )
 
 
@@ -242,12 +393,29 @@ def require_auth(
             )
 
     if authorization and authorization.lower().startswith("bearer "):
-        jwt_raw = authorization[7:].strip()
-        ctx = auth_from_jwt(jwt_raw, db)
+        bearer_raw = authorization[7:].strip()
+        if bearer_raw.startswith("ap_pat_"):
+            ctx = auth_from_pat(bearer_raw, db)
+            oid = (x_org_id or "").strip()
+            _enforce_pat_request_scope(request, ctx, oid)
+            if oid and not ctx.token_org_id:
+                from .tenancy.organizations import assert_can_access_org
+
+                if not is_platform_admin(ctx):
+                    try:
+                        assert_can_access_org(db, ctx, oid)
+                    except PermissionError as exc:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
+                        ) from exc
+                ctx.org_id = oid
+            return ctx
+
+        ctx = auth_from_jwt(bearer_raw, db)
         oid = (x_org_id or "").strip()
         if not oid:
             try:
-                payload = decode_access_token(jwt_raw)
+                payload = decode_access_token(bearer_raw)
                 oid = str(payload.get("org_id") or "").strip()
             except (PyJWTError, ValueError, TypeError, KeyError):
                 oid = ""
@@ -268,7 +436,7 @@ def require_auth(
     # 仅 /logs/stream 接受短时票；禁止把普通用户 JWT 放进任意 API 的 Query。
     path = (request.url.path or "").rstrip("/")
     if access_token and path.endswith("/logs/stream"):
-        return require_stream_auth(access_token.strip())
+        return require_stream_auth(access_token.strip(), db)
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -276,8 +444,21 @@ def require_auth(
     )
 
 
+def _assert_unscoped_for_global_admin(auth: AuthContext) -> None:
+    if auth.token_id and (
+        auth.token_project_id
+        or auth.token_org_id
+        or "*" not in (auth.token_scopes or ())
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="受限 PAT 无权访问全局管理接口",
+        )
+
+
 def require_admin(auth: AuthContext = Depends(require_auth)) -> AuthContext:
     if is_platform_admin(auth):
+        _assert_unscoped_for_global_admin(auth)
         return auth
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg.AUTH_ADMIN_REQUIRED)
 
@@ -296,6 +477,7 @@ def require_runner(auth: AuthContext = Depends(require_auth)) -> AuthContext:
 def require_ops_admin(auth: AuthContext = Depends(require_auth)) -> AuthContext:
     """运维配置写权限。当前等同 platform admin；见 ``is_ops_admin`` 扩展点。"""
     if is_ops_admin(auth):
+        _assert_unscoped_for_global_admin(auth)
         return auth
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg.AUTH_ADMIN_REQUIRED)
 

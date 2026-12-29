@@ -1,0 +1,29 @@
+[Unit]
+Description=AutoPilot Platform API & Web Server
+Documentation=https://github.com/autopilot-platform
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=autopilot
+Group=autopilot
+WorkingDirectory=/opt/autopilot-platform
+EnvironmentFile=/etc/autopilot-platform/platform.env
+ExecStart=/opt/autopilot-platform/.venv/bin/uvicorn autopilot_platform.platform.app:create_app --factory --host 127.0.0.1 --port 8000 --proxy-headers
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+TimeoutStopSec=30
+KillMode=mixed
+LimitNOFILE=65536
+
+# Systemd sandboxing & privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/autopilot-platform /var/log/autopilot-platform
+
+[Install]
+WantedBy=multi-user.target

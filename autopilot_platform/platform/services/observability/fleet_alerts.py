@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import time
 from typing import Any
 
@@ -166,8 +168,166 @@ def check_device_pool_empty_alerts(db: Session) -> bool:
     return True
 
 
+def _device_alert_temp_c() -> float:
+    raw = os.environ.get("MC_DEVICE_ALERT_TEMP_C", "").strip()
+    if not raw:
+        return 42.0
+    try:
+        return float(raw)
+    except ValueError:
+        return 42.0
+
+
+def _device_alert_battery_pct() -> float:
+    raw = os.environ.get("MC_DEVICE_ALERT_BATTERY_PCT", "").strip()
+    if not raw:
+        return 15.0
+    try:
+        return float(raw)
+    except ValueError:
+        return 15.0
+
+
+def _device_auto_quarantine_enabled() -> bool:
+    raw = os.environ.get("MC_DEVICE_AUTO_QUARANTINE", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _parse_device_health(device: DeviceRow) -> dict[str, Any]:
+    raw = getattr(device, "health_json", None) or "{}"
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def check_device_health_alerts(db: Session) -> dict[str, list[str]]:
+    """巡检在线设备 health_json：高温 / 低电量告警与可选空闲设备自动隔离。"""
+    now = utcnow()
+    mono = time.monotonic()
+    cooldown = max(60, int(runner_offline_cooldown_sec()))
+    temp_limit = _device_alert_temp_c()
+    battery_limit = _device_alert_battery_pct()
+    auto_quarantine = _device_auto_quarantine_enabled()
+
+    rows = list(
+        db.scalars(select(DeviceRow).options(selectinload(DeviceRow.runner))).all()
+    )
+    overheating_alerts: list[dict[str, Any]] = []
+    low_battery_alerts: list[dict[str, Any]] = []
+    quarantined_ids: list[str] = []
+    dirty = False
+
+    for device in rows:
+        runner = device.runner
+        if runner is None or not is_online(runner.last_heartbeat_at, now=now):
+            continue
+        health = _parse_device_health(device)
+        if not health:
+            continue
+
+        reasons: list[str] = []
+        dev_key = str(device.id or device.udid or "")
+
+        raw_temp = health.get("battery_temp_c")
+        if raw_temp is not None:
+            try:
+                temp_c = float(raw_temp)
+            except (TypeError, ValueError):
+                temp_c = None
+            if temp_c is not None and temp_c > temp_limit:
+                reasons.append(f"overheating ({temp_c:.1f}°C > {temp_limit:.1f}°C)")
+                alert_key = f"devices.overheating:{dev_key}"
+                if mono - _last_alert_mono.get(alert_key, 0.0) >= cooldown:
+                    _last_alert_mono[alert_key] = mono
+                    overheating_alerts.append(
+                        {
+                            "device_id": device.id,
+                            "udid": device.udid,
+                            "runner_id": device.runner_id,
+                            "battery_temp_c": temp_c,
+                            "threshold_c": temp_limit,
+                        }
+                    )
+
+        raw_lvl = health.get("battery_level")
+        if raw_lvl is not None:
+            try:
+                lvl = float(raw_lvl)
+            except (TypeError, ValueError):
+                lvl = None
+            if lvl is not None and lvl < battery_limit:
+                reasons.append(f"low battery ({int(lvl)}% < {int(battery_limit)}%)")
+                alert_key = f"devices.low_battery:{dev_key}"
+                if mono - _last_alert_mono.get(alert_key, 0.0) >= cooldown:
+                    _last_alert_mono[alert_key] = mono
+                    low_battery_alerts.append(
+                        {
+                            "device_id": device.id,
+                            "udid": device.udid,
+                            "runner_id": device.runner_id,
+                            "battery_level": lvl,
+                            "threshold_pct": battery_limit,
+                        }
+                    )
+
+        if auto_quarantine and reasons:
+            is_busy = bool((device.busy_job_id or "").strip())
+            if not is_busy and not device.admin_disabled:
+                device.admin_disabled = True
+                device.health_note = f"auto-quarantined: {'; '.join(reasons)}"
+                quarantined_ids.append(str(device.udid or device.id))
+                dirty = True
+
+    if dirty:
+        db.commit()
+
+    webhook = alert_webhook_url()
+    if webhook and overheating_alerts:
+        try:
+            from ...ops.notify import notify_alert
+
+            udids = [str(item["udid"]) for item in overheating_alerts]
+            notify_alert(
+                "devices.overheating",
+                summary=f"{len(overheating_alerts)} 台设备高温告警: {', '.join(udids[:5])}",
+                detail={"devices": overheating_alerts[:20], "count": len(overheating_alerts)},
+            )
+        except BEST_EFFORT_ERRS as exc:
+            logger.warning("device overheating alert failed: %s", exc)
+
+    if webhook and low_battery_alerts:
+        try:
+            from ...ops.notify import notify_alert
+
+            udids = [str(item["udid"]) for item in low_battery_alerts]
+            notify_alert(
+                "devices.low_battery",
+                summary=f"{len(low_battery_alerts)} 台设备低电量告警: {', '.join(udids[:5])}",
+                detail={"devices": low_battery_alerts[:20], "count": len(low_battery_alerts)},
+            )
+        except BEST_EFFORT_ERRS as exc:
+            logger.warning("device low battery alert failed: %s", exc)
+
+    return {
+        "overheating": [str(item["udid"]) for item in overheating_alerts],
+        "low_battery": [str(item["udid"]) for item in low_battery_alerts],
+        "quarantined": quarantined_ids,
+    }
+
+
 def tick_fleet_alerts(db: Session) -> dict[str, Any]:
-    """scheduler 单次调用：Runner 离线 + 设备池清空。"""
+    """scheduler 单次调用：Runner 离线 + 设备池清空 + 设备健康巡检。"""
     offline_ids = check_runner_offline_alerts(db)
     empty = check_device_pool_empty_alerts(db)
-    return {"runner_offline": offline_ids, "device_pool_empty": empty}
+    health = check_device_health_alerts(db)
+    return {
+        "runner_offline": offline_ids,
+        "device_pool_empty": empty,
+        "device_overheating": health["overheating"],
+        "device_low_battery": health["low_battery"],
+        "device_quarantined": health["quarantined"],
+    }

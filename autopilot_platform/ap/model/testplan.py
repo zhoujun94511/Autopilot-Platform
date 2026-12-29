@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 
 @dataclass
 class TestPlan:
+    __test__ = False  # Product model imported by test modules.
+
     name: str = ""
     dataconfig: str = ""        # 关联的数据配置文件名
     fault_times: int = 0        # 失败重试次数

@@ -8,9 +8,11 @@ TestSuite 按目录结构组织成员；这里提供两种入口：
 
 from __future__ import annotations
 
+import copy
 import os
 import time
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlparse
 
 from .executor import Executor, RunResult, FaultStrategy
@@ -43,7 +45,7 @@ class SuiteResult:
         counts = self.case_counts()
         if self.cancelled or (counts["cancelled"] and not counts["failed"]):
             return "cancelled"
-        return "failed" if counts["failed"] else "succeeded"
+        return "failed" if not counts["total"] or counts["failed"] else "succeeded"
 
     def step_counts(self) -> dict[str, int]:
         agg: dict[str, int] = {}
@@ -68,14 +70,39 @@ def load_case(path: str) -> TestCase:
     return _load_case(path)
 
 
+def _dedup_yaml_preferred(paths: list[str], legacy_ext: str, yaml_exts: tuple[str, ...]) -> list[str]:
+    yaml_stems = set()
+    for p in paths:
+        low = p.lower()
+        for yext in yaml_exts:
+            if low.endswith(yext):
+                yaml_stems.add(os.path.normcase(p[: len(p) - len(yext)]))
+                break
+    out: list[str] = []
+    for p in paths:
+        low = p.lower()
+        if low.endswith(legacy_ext):
+            stem = os.path.normcase(p[: len(p) - len(legacy_ext)])
+            if stem in yaml_stems:
+                continue
+        out.append(p)
+    return out
+
+
 def discover_cases(directory: str) -> list[str]:
-    """递归发现目录下的用例文件（.tc / .tc.yaml）。"""
+    """递归发现目录下的用例文件（.tc / .tc.yaml），跳过隐藏/缓存目录并在同目录同名时优先 .tc.yaml。"""
+    from ..runtime.paths import _SKIP_WALK_DIRS
+
     found: list[str] = []
-    for root, _dirs, files in os.walk(directory):
+    for root, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in _SKIP_WALK_DIRS and not d.startswith(".")]
         for f in files:
-            if f.endswith(".tc") or f.endswith(".tc.yaml") or f.endswith(".tc.yml"):
+            if f.startswith("."):
+                continue
+            low = f.lower()
+            if low.endswith((".tc", ".tc.yaml", ".tc.yml")):
                 found.append(os.path.join(root, f))
-    return sorted(found)
+    return _dedup_yaml_preferred(sorted(found), ".tc", (".tc.yaml", ".tc.yml"))
 
 
 def _safe_under_root(root: str, rel: str) -> str:
@@ -85,10 +112,16 @@ def _safe_under_root(root: str, rel: str) -> str:
     return safe_path_under_project(root, rel)
 
 
-def load_entry_cases(project_dir: str, entry_paths: list[str]) -> list[TestCase]:
-    """按相对路径加载用例/套件/计划（计划会展开成员）。"""
+def load_entry_cases_with_plan_options(
+    project_dir: str,
+    entry_paths: list[str],
+    base_vars: dict | None = None,
+) -> tuple[list[TestCase], dict, int]:
+    """按相对路径加载用例/套件/计划，同时合并 .tp/.tp.yaml 的 dataconfig 与最大 fault_times。"""
     root = os.path.abspath(project_dir)
     cases: list[TestCase] = []
+    merged_vars = dict(base_vars or {})
+    plan_fault_times = 0
     for rel in entry_paths or []:
         path = _safe_under_root(root, rel)
         if not os.path.isfile(path):
@@ -98,12 +131,14 @@ def load_entry_cases(project_dir: str, entry_paths: list[str]) -> list[TestCase]
             tc = _load_case(path)
             if not getattr(tc, "source_path", ""):
                 tc.source_path = path
-            cases.append(tc)
+            if getattr(tc, "is_execute", True):
+                cases.append(tc)
         elif low.endswith((".ts", ".ts.yaml", ".ts.yml")):
             tc = _load_suite_as_case(path)
             if not getattr(tc, "source_path", ""):
                 tc.source_path = path
-            cases.append(tc)
+            if getattr(tc, "is_execute", True):
+                cases.append(tc)
         elif low.endswith((".tp", ".tp.yaml", ".tp.yml")):
             if low.endswith((".tp.yaml", ".tp.yml")):
                 tp = serializer.load(path)
@@ -113,19 +148,34 @@ def load_entry_cases(project_dir: str, entry_paths: list[str]) -> list[TestCase]
                 raise TypeError(f"不是测试计划: {rel}")
             if not getattr(tp, "source_path", ""):
                 tp.source_path = path
+            if tp.dataconfig:
+                merged_vars = _merge_dataconfig_vars(root, tp.dataconfig, merged_vars)
+            plan_fault_times = max(plan_fault_times, int(tp.fault_times or 0))
             cases.extend(expand_testplan_members(tp, root))
         else:
             raise ValueError(f"unsupported entry type: {rel}")
+    return cases, merged_vars, plan_fault_times
+
+
+def load_entry_cases(project_dir: str, entry_paths: list[str]) -> list[TestCase]:
+    """按相对路径加载用例/套件/计划（计划会展开成员）。"""
+    cases, _vars, _ft = load_entry_cases_with_plan_options(project_dir, entry_paths)
     return cases
 
 
 def discover_maps(directory: str) -> list[str]:
+    from ..runtime.paths import _SKIP_WALK_DIRS
+
     found: list[str] = []
-    for root, _dirs, files in os.walk(directory):
+    for root, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in _SKIP_WALK_DIRS and not d.startswith(".")]
         for f in files:
-            if f.endswith(".map") or f.endswith(".map.yaml") or f.endswith(".map.yml"):
+            if f.startswith("."):
+                continue
+            low = f.lower()
+            if low.endswith((".map", ".map.yaml", ".map.yml")):
                 found.append(os.path.join(root, f))
-    return sorted(found)
+    return _dedup_yaml_preferred(sorted(found), ".map", (".map.yaml", ".map.yml"))
 
 
 def _load_map(path: str) -> MapFile:
@@ -185,6 +235,17 @@ def _infer_case_platform(tc: TestCase) -> str:
     return next(iter(found)) if len(found) == 1 else ""
 
 
+def _copy_base_vars(base_vars: dict) -> dict:
+    """按用例深拷贝 base_vars，避免可变容器串台；不可拷贝对象退回原引用。"""
+    out: dict = {}
+    for k, v in base_vars.items():
+        try:
+            out[k] = copy.deepcopy(v)
+        except Exception:  # noqa: BLE001
+            out[k] = v
+    return out
+
+
 def _apply_case_device_vars(ctx: ExecutionContext, tc: TestCase,
                             base_vars: dict | None) -> None:
     platform = _case_platform(tc, base_vars)
@@ -224,15 +285,18 @@ def run_cases(testcases: list[TestCase], name: str = "Suite",
                 suite.cancelled = True
                 break
         rr = None
+        attempt_history: list[dict[str, Any]] = []
+        attempt_idx = 0
         for attempt in range(retries + 1):
             if attempt > 0 and cancel_event is not None and cancel_event.is_set():
                 suite.cancelled = True
                 break
+            attempt_idx = attempt
             ctx = ExecutionContext()
             if on_context is not None:
                 on_context(ctx)
             if base_vars:
-                ctx.variables.update(base_vars)
+                ctx.variables.update(_copy_base_vars(base_vars))
                 _apply_case_device_vars(ctx, tc, base_vars)
             for mf in (maps or []):
                 ctx.register_map(mf)
@@ -243,8 +307,16 @@ def run_cases(testcases: list[TestCase], name: str = "Suite",
             finally:
                 # noinspection PyBroadException
                 try:
-                    from ..keywords.mobile.driver import get_manager  # 延迟：可选 Appium 会话清理
-                    get_manager(ctx).close()
+                    mobile_mgr = getattr(ctx, "appium", None)
+                    if mobile_mgr is not None:
+                        mobile_mgr.close()
+                except Exception:
+                    pass
+                # noinspection PyBroadException
+                try:
+                    mock_srv = getattr(ctx, "mock_server", None)
+                    if mock_srv is not None:
+                        mock_srv.stop()
                 except Exception:
                     pass
                 # noinspection PyBroadException
@@ -254,12 +326,24 @@ def run_cases(testcases: list[TestCase], name: str = "Suite",
                         web_mgr.quit_all()
                 except Exception:
                     pass
-                # noinspection PyBroadException
-                try:
-                    if getattr(ctx, "ssh", None) is not None:
-                        ctx.ssh.close()
-                except Exception:
-                    pass
+                for pool_attr in ("ssh", "db", "ftp", "redis", "hbase"):
+                    pool_obj = getattr(ctx, pool_attr, None)
+                    if pool_obj is None:
+                        continue
+                    items = list(pool_obj.values()) if isinstance(pool_obj, dict) else [pool_obj]
+                    if isinstance(pool_obj, dict):
+                        pool_obj.clear()
+                    methods = ("quit", "close") if pool_attr == "ftp" else ("close", "quit")
+                    for conn in items:
+                        for close_m in methods:
+                            fn = getattr(conn, close_m, None)
+                            if callable(fn):
+                                # noinspection PyBroadException
+                                try:
+                                    fn()
+                                except Exception:
+                                    pass
+                                break
                 # noinspection PyBroadException
                 try:
                     if getattr(ctx, "http_session", None) is not None:
@@ -268,10 +352,46 @@ def run_cases(testcases: list[TestCase], name: str = "Suite",
                     pass
             if rr.passed or rr.cancelled or attempt >= retries:
                 break
+            first_fail_msg = next(
+                (
+                    str(s.message or s.comment or s.keyword_id or "")
+                    for s in rr.results
+                    if s.status == "FAIL"
+                ),
+                "",
+            )
+            attempt_history.append({
+                "attempt": attempt + 1,
+                "status": rr.status,
+                "duration_ms": rr.duration_ms,
+                "error": first_fail_msg[:500],
+            })
             if cancel_event is not None and cancel_event.is_set():
                 suite.cancelled = True
                 break
         if rr is not None:
+            rr.retry_count = attempt_idx
+            rr.flaky = attempt_idx > 0 and rr.status == "PASS"
+            if attempt_idx > 0:
+                final_fail_msg = (
+                    ""
+                    if rr.status == "PASS"
+                    else next(
+                        (
+                            str(s.message or s.comment or s.keyword_id or "")
+                            for s in rr.results
+                            if s.status == "FAIL"
+                        ),
+                        "",
+                    )
+                )
+                final_attempt = {
+                    "attempt": attempt_idx + 1,
+                    "status": rr.status,
+                    "duration_ms": rr.duration_ms,
+                    "error": final_fail_msg[:500],
+                }
+                rr.attempts = attempt_history + [final_attempt]
             suite.results.append(rr)
             if on_case is not None:
                 on_case(rr)
@@ -334,22 +454,24 @@ def expand_testplan_members(tp, project_dir: str) -> list[TestCase]:
     """把测试计划成员相对路径展开为 TestCase 列表（支持 .tc / .ts）。"""
     if not isinstance(tp, TestPlan):
         raise TypeError("expand_testplan_members 需要 TestPlan")
-    root = os.path.normpath(project_dir or "")
+    root = os.path.abspath(project_dir) if project_dir else ""
     cases: list[TestCase] = []
     for rel in tp.members or []:
         rel = (rel or "").strip().replace("\\", "/")
         if not rel:
             continue
-        path = os.path.normpath(os.path.join(root, rel)) if root else os.path.normpath(rel)
+        path = _safe_under_root(root, rel) if root else os.path.normpath(rel)
         low = path.lower()
         if low.endswith((".tc", ".tc.yaml", ".tc.yml")):
-            cases.append(_load_case(path))
+            tc = _load_case(path)
         elif low.endswith((".ts", ".ts.yaml", ".ts.yml")):
-            cases.append(_load_suite_as_case(path))
+            tc = _load_suite_as_case(path)
         else:
             raise FileNotFoundError(f"测试计划成员类型不支持: {rel}")
-        if not getattr(cases[-1], "source_path", ""):
-            cases[-1].source_path = path
+        if not getattr(tc, "source_path", ""):
+            tc.source_path = path
+        if getattr(tc, "is_execute", True):
+            cases.append(tc)
     return cases
 
 
@@ -422,7 +544,11 @@ def run_directory(directory: str,
                   pause_event=None,
                   on_step=None,
                   on_case=None) -> SuiteResult:
-    cases = [_load_case(p) for p in discover_cases(directory)]
+    cases = [
+        tc
+        for tc in (_load_case(p) for p in discover_cases(directory))
+        if getattr(tc, "is_execute", True)
+    ]
     maps = [_load_map(p) for p in discover_maps(directory)]
     store = discover_keywords(directory)   # 工程内的自定义关键字(.ks)
     return run_cases(cases, name=os.path.basename(directory.rstrip("/\\")) or "Suite",

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from autopilot_platform.core.schemas import (
@@ -20,6 +21,8 @@ from ..ops import audit as audit_svc
 from ..auth import AuthContext, require_auth
 from ..core.db import get_session
 from ..core.list_page import normalize_page_params
+from ..core.models import ProjectInviteRow, ProjectRow
+from ..identity.refresh_cookie import set_refresh_cookie
 from ..tenancy import project_invites as invite_svc
 
 # 需登录
@@ -137,6 +140,8 @@ def api_preview_invite(
 def api_register_via_invite(
     token: str,
     body: InviteRegisterIn,
+    request: Request,
+    response: Response,
     db: Session = Depends(get_session),
 ) -> TokenOut:
     try:
@@ -154,6 +159,13 @@ def api_register_via_invite(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if out.refresh_token:
+        set_refresh_cookie(response, out.refresh_token, request)
+    inv = db.scalars(
+        select(ProjectInviteRow).where(ProjectInviteRow.token == (token or "").strip())
+    ).first()
+    proj = db.get(ProjectRow, inv.project_id) if inv is not None else None
+    org_id = str(getattr(proj, "org_id", "") or "").strip() if proj is not None else ""
     audit_svc.write_audit(
         db,
         action="project.invite.register",
@@ -161,5 +173,6 @@ def api_register_via_invite(
         actor_kind="user",
         resource_type="invite",
         resource_id=token[:16],
+        org_id=org_id,
     )
     return out

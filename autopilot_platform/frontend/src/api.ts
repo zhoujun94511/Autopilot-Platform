@@ -2,7 +2,7 @@ import { apiPath } from "./api/bootstrap";
 
 const JWT_KEY = "mc_jwt";
 const REFRESH_KEY = "mc_refresh";
-const ORG_KEY = "mc_filter_org_id";
+let selectedOrgId = "";
 const USER_KEY = "mc_user";
 const RUNNER_TOKEN_KEY = "mc_api_token";
 /** 非密钥：标记本机曾建立 Cookie 会话，供 F5 冷启动探测 HttpOnly refresh。 */
@@ -229,6 +229,10 @@ export function saveUser(user: AuthUser | null): void {
 }
 
 let refreshInFlight: Promise<boolean> | null = null;
+let refreshController: AbortController | null = null;
+let logoutInFlight: Promise<void> | null = null;
+const LOGOUT_TIMEOUT_MS = 5_000;
+const REFRESH_TIMEOUT_MS = 10_000;
 /** 会话世代：登录/清会话时递增，用于忽略过期的 in-flight refresh。 */
 let refreshEpoch = 0;
 
@@ -239,6 +243,8 @@ export function getAuthSessionVersion(): number {
 export function clearSession(): void {
   // 作废进行中的 refresh，避免失败回调冲掉后续登录写入的新会话
   refreshEpoch += 1;
+  refreshController?.abort();
+  refreshController = null;
   refreshInFlight = null;
   saveJwt("");
   refreshTokenMem = "";
@@ -255,6 +261,8 @@ export function clearSession(): void {
  */
 export function beginAuthSession(): void {
   refreshEpoch += 1;
+  refreshController?.abort();
+  refreshController = null;
   refreshInFlight = null;
 }
 
@@ -314,21 +322,11 @@ export async function ensureFreshSession(): Promise<boolean> {
 }
 
 export function loadOrgId(): string {
-  try {
-    return (localStorage.getItem(ORG_KEY) || "").trim();
-  } catch {
-    return "";
-  }
+  return selectedOrgId;
 }
 
 export function saveOrgId(id: string): void {
-  try {
-    const v = (id || "").trim();
-    if (v) localStorage.setItem(ORG_KEY, v);
-    else localStorage.removeItem(ORG_KEY);
-  } catch {
-    /* ignore */
-  }
+  selectedOrgId = id.trim();
 }
 
 /**
@@ -349,6 +347,9 @@ export async function tryRefreshSession(): Promise<boolean> {
   if (refreshInFlight) return refreshInFlight;
   const epoch = refreshEpoch;
   const rt = loadRefresh(); // 可能为空（纯 Cookie）
+  const controller = new AbortController();
+  refreshController = controller;
+  const timeout = window.setTimeout(() => controller.abort(), REFRESH_TIMEOUT_MS);
   let p!: Promise<boolean>;
   p = (async () => {
     try {
@@ -357,6 +358,7 @@ export async function tryRefreshSession(): Promise<boolean> {
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: rt || "" }),
+        signal: controller.signal,
       });
       // 登录已换新票：丢弃这次结果，勿清新会话、勿用旧 refresh 覆盖
       if (epoch !== refreshEpoch) {
@@ -364,7 +366,8 @@ export async function tryRefreshSession(): Promise<boolean> {
         return Boolean(cur) && !accessTokenNeedsRefresh(cur);
       }
       if (!res.ok) {
-        if (epoch === refreshEpoch && (rt ? loadRefresh() === rt : true)) {
+        if ((res.status === 401 || res.status === 403) &&
+            epoch === refreshEpoch && (rt ? loadRefresh() === rt : true)) {
           clearSession();
         }
         return false;
@@ -399,6 +402,8 @@ export async function tryRefreshSession(): Promise<boolean> {
       const cur = loadJwt();
       return Boolean(cur) && !accessTokenNeedsRefresh(cur);
     } finally {
+      window.clearTimeout(timeout);
+      if (refreshController === controller) refreshController = null;
       if (refreshInFlight === p) {
         refreshInFlight = null;
       }
@@ -408,23 +413,31 @@ export async function tryRefreshSession(): Promise<boolean> {
   return p;
 }
 
-export async function postLogout(): Promise<void> {
-  const authVersion = getAuthSessionVersion();
+export function postLogout(): Promise<void> {
+  if (logoutInFlight) return logoutInFlight;
   const rt = loadRefresh();
-  try {
-    if (hasRefreshSession()) {
+  const sendLogout = hasRefreshSession();
+  clearSession();
+  if (!sendLogout) return Promise.resolve();
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), LOGOUT_TIMEOUT_MS);
+  logoutInFlight = Promise.resolve().then(async () => {
+    try {
       await fetch(resolveApiPath("/auth/logout"), {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: rt || "" }),
+        signal: controller.signal,
       });
+    } catch {
+      // Local authentication has already been cleared.
+    } finally {
+      window.clearTimeout(timeout);
+      logoutInFlight = null;
     }
-  } catch {
-    /* ignore */
-  } finally {
-    if (authVersion === getAuthSessionVersion()) clearSession();
-  }
+  });
+  return logoutInFlight;
 }
 
 /** 带当前会话鉴权的原始 fetch；401 时统一刷新一次并重放请求。 */
@@ -434,19 +447,26 @@ export async function sessionFetch(
   retried = false,
 ): Promise<Response> {
   const authVersion = getAuthSessionVersion();
+  const orgId = loadOrgId();
+  const sameContext = () =>
+    authVersion === getAuthSessionVersion() && orgId === loadOrgId();
   if (!retried && hasRefreshSession() && accessTokenNeedsRefresh(loadJwt())) {
     await ensureFreshSession();
-    if (authVersion !== getAuthSessionVersion()) throw new ApiHttpError(401, "会话已失效");
+    if (!sameContext()) throw new ApiHttpError(401, "会话或工作区已切换");
   }
   const headers = new Headers(options.headers || {});
   const bearer = loadJwt();
   if (bearer) headers.set("Authorization", `Bearer ${bearer}`);
-  const orgId = loadOrgId();
   if (orgId && bearer) headers.set("X-Org-Id", orgId);
   const res = await fetch(resolveApiPath(path), { ...options, headers });
-  if (res.status === 401 && !retried && authVersion === getAuthSessionVersion() &&
-      hasRefreshSession() && (await tryRefreshSession()) &&
-      authVersion === getAuthSessionVersion()) {
+  if (
+    res.status === 401 &&
+    !retried &&
+    sameContext() &&
+    hasRefreshSession() &&
+    (await tryRefreshSession()) &&
+    sameContext()
+  ) {
     return sessionFetch(path, options, true);
   }
   return res;
@@ -458,10 +478,14 @@ export async function api<T>(
     token?: string;
     bearer?: string;
     allowRunnerToken?: boolean;
+    useOrgContext?: boolean;
     _retried?: boolean;
   } = {},
 ): Promise<T> {
   const authVersion = getAuthSessionVersion();
+  const orgId = options.useOrgContext === false ? "" : loadOrgId();
+  const sameContext = () => authVersion === getAuthSessionVersion() &&
+    (options.useOrgContext === false || orgId === loadOrgId());
   const headers = new Headers(options.headers || {});
   // 未显式指定 bearer 时：过期/非 access typ 先单飞换票，再带新 JWT 发请求
   if (
@@ -474,8 +498,9 @@ export async function api<T>(
     !path.includes("/auth/logout")
   ) {
     await ensureFreshSession();
-    if (authVersion !== getAuthSessionVersion()) throw new ApiHttpError(401, "会话已失效");
+    if (!sameContext()) throw new DOMException("工作区或会话已切换", "AbortError");
   }
+  options.signal?.throwIfAborted();
   const bearer = options.bearer ?? loadJwt();
   if (bearer) {
     headers.set("Authorization", `Bearer ${bearer}`);
@@ -484,7 +509,6 @@ export async function api<T>(
     const runnerTok = options.token ?? loadRunnerToken();
     if (runnerTok) headers.set("X-API-Token", runnerTok);
   }
-  const orgId = loadOrgId();
   if (orgId && bearer) {
     headers.set("X-Org-Id", orgId);
   }
@@ -495,7 +519,7 @@ export async function api<T>(
   if (
     res.status === 401 &&
     !options._retried &&
-    authVersion === getAuthSessionVersion() &&
+    sameContext() &&
     options.bearer === undefined &&
     hasRefreshSession() &&
     !path.includes("/auth/login") &&
@@ -503,7 +527,7 @@ export async function api<T>(
     !path.includes("/auth/logout")
   ) {
     const ok = await tryRefreshSession();
-    if (ok && authVersion === getAuthSessionVersion()) {
+    if (ok && sameContext()) {
       return api<T>(path, { ...options, _retried: true });
     }
   }
@@ -528,6 +552,7 @@ export async function login(username: string, password: string): Promise<TokenPa
 
 /** 登录接口不带鉴权头。 */
 export async function postIdeHandoffConsume(code: string): Promise<TokenPair> {
+  if (logoutInFlight) await logoutInFlight;
   let res: Response;
   try {
     res = await fetch(resolveApiPath("/auth/ide-handoff/consume"), {
@@ -548,6 +573,7 @@ export async function postIdeHandoffConsume(code: string): Promise<TokenPair> {
 }
 
 export async function postLogin(username: string, password: string): Promise<TokenPair> {
+  if (logoutInFlight) await logoutInFlight;
   let res: Response;
   try {
     res = await fetch(resolveApiPath("/auth/login"), {

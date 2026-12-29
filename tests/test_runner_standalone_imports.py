@@ -28,7 +28,10 @@ def test_runner_agent_py_uses_ap_package_only():
 
 def test_keyword_meta_py_uses_ap_keywords():
     text = AP_META.read_text(encoding="utf-8")
-    assert "autopilot_platform.ap.keywords" in text
+    assert (
+        "autopilot_platform.ap.keywords" in text
+        or 'import_module(f"{root_pkg}.keywords")' in text
+    )
     _assert_no_autopilot_import(AP_META)
 
 

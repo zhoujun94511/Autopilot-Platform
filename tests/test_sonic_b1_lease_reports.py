@@ -57,7 +57,7 @@ def _admin_headers(client: TestClient) -> dict:
     return {"Authorization": f"Bearer {admin['access_token']}"}
 
 
-def test_scheduler_reclaim_writes_system_audit(client: TestClient):
+def test_scheduler_reclaim_writes_system_audit(client: TestClient, monkeypatch):
     """模拟 scheduler_loop：reclaim 后写 actor_kind=system 的 job.reclaim。"""
     rid = "r-sched-audit"
     client.post(
@@ -94,9 +94,20 @@ def test_scheduler_reclaim_writes_system_audit(client: TestClient):
     factory = session_factory()
     assert factory is not None
     db = factory()
+    from autopilot_platform.platform.services.execution.jobs import lifecycle
+
+    events = []
+
+    def see_committed_job(event, out, _row):
+        with factory() as observer:
+            assert observer.get(JobRow, out.id).status == JobStatus.FAILED.value
+        events.append((event, out.id))
+
+    monkeypatch.setattr(lifecycle, "_fire_job_webhook", see_committed_job)
     try:
         stale = reclaim_stale_jobs(db)
         assert jid in stale
+        assert events == [("job.failed", jid)]
         # 与 scheduler_loop 相同的审计落点
         audit_svc.write_audit(
             db,
@@ -120,7 +131,8 @@ def test_scheduler_reclaim_writes_system_audit(client: TestClient):
     assert hit[0].get("actor") == "scheduler"
 
 
-def test_only_active_jobs_get_renewed_by_modern_runner(client: TestClient):
+@pytest.mark.parametrize("report_generation", [False, True])
+def test_only_active_jobs_get_renewed_by_modern_runner(client: TestClient, report_generation: bool):
     runner_id = "r-job-lease"
     response = client.post("/api/v1/runners/register", headers=TOKEN, json={
         "runner_id": runner_id, "hostname": "host", "capabilities": ["android"],
@@ -141,10 +153,16 @@ def test_only_active_jobs_get_renewed_by_modern_runner(client: TestClient):
                          platform="android", busy_job_id="abandoned-job", updated_at=before))
         db.commit()
 
-    response = client.post("/api/v1/runners/heartbeat", headers=TOKEN, json={
+    heartbeat: dict = {
         "runner_id": runner_id, "inventory": [{"udid": "test-device", "platform": "android"}],
         "devices": [{"udid": "test-device", "platform": "android"}], "active_job_ids": ["active-job"],
-    })
+    }
+    if report_generation:
+        heartbeat["active_job_claims"] = {
+            "active-job": before.isoformat(),
+            "abandoned-job": (before - timedelta(minutes=1)).isoformat(),
+        }
+    response = client.post("/api/v1/runners/heartbeat", headers=TOKEN, json=heartbeat)
     assert response.is_success, response.text
     with factory() as db:
         assert reclaim_stale_jobs(db, older_than_sec=3600) == ["abandoned-job"]
@@ -157,7 +175,94 @@ def test_only_active_jobs_get_renewed_by_modern_runner(client: TestClient):
         assert device is not None and device.busy_job_id is None
 
 
-def test_orphan_busy_cleared_on_reconcile(client: TestClient):
+@pytest.mark.parametrize("acknowledge_stop", [False, True])
+def test_cancelled_claim_retains_device_for_reported_cleanup(client, monkeypatch, acknowledge_stop):
+    from autopilot_platform.platform.services.execution.devices import scheduling
+    from autopilot_platform.platform.services.execution.runners import registry
+
+    now = utcnow()
+    claimed_at = now - timedelta(minutes=5)
+    rid, jid, udid = "runner-cleanup", "job-cleanup", "device-cleanup"
+    device = {"udid": udid, "platform": "android"}
+    registered = client.post("/api/v1/runners/register", headers=TOKEN, json={"runner_id": rid})
+    assert registered.is_success, registered.text
+    factory = session_factory()
+    assert factory is not None
+    with factory() as db:
+        db.add(JobRow(id=jid, status=JobStatus.CANCELLED.value, runner_id=rid,
+                      updated_at=now - timedelta(seconds=100), claimed_at=claimed_at))
+        db.add(DeviceRow(id=udid, udid=udid, runner_id=rid, platform="android", busy_job_id=jid))
+        db.commit()
+
+    monkeypatch.setattr(registry, "utcnow", lambda: now)
+    report = {"runner_id": rid, "inventory": [device], "devices": [device],
+              "active_job_ids": [jid], "active_job_claims": {jid: claimed_at.isoformat()}}
+    response = client.post("/api/v1/runners/heartbeat", headers=TOKEN, json=report)
+    assert response.is_success, response.text
+    now += timedelta(seconds=30)
+    monkeypatch.setattr(scheduling, "utcnow", lambda: now)
+    with factory() as db:
+        assert scheduling.reconcile_orphan_device_busy(db) == []
+        assert db.get(DeviceRow, udid).busy_job_id == jid
+
+    if acknowledge_stop:
+        response = client.post(f"/api/v1/jobs/{jid}/complete",
+                               params={"runner_id": rid, "claimed_at": claimed_at.isoformat()},
+                               json={"status": "failed"}, headers=TOKEN)
+        assert response.is_success, response.text
+        with factory() as db:
+            assert db.get(JobRow, jid).cancel_ack_at is not None
+            assert db.get(DeviceRow, udid).busy_job_id is None
+    else:
+        now += timedelta(seconds=90)
+        response = client.post("/api/v1/runners/heartbeat", headers=TOKEN, json=report)
+        assert response.is_success, response.text
+        with factory() as db:
+            assert scheduling.reconcile_orphan_device_busy(db) == [udid]
+            assert db.get(JobRow, jid).cancel_ack_at is None
+            assert db.get(DeviceRow, udid).busy_job_id is None
+
+
+@pytest.mark.parametrize("legacy_runner", [False, True])
+def test_recovery_preserves_newer_claim_generation(client, monkeypatch, legacy_runner):
+    from autopilot_platform.core.constants import JOB_LEASE_HEARTBEAT_CAPABILITY
+    from autopilot_platform.platform.core.models import RunnerRow
+    from autopilot_platform.platform.services.execution.jobs import lifecycle
+
+    now = utcnow()
+    original_claim = now - timedelta(hours=3)
+    current_claim = now - timedelta(hours=2)
+    stale_time = now - timedelta(hours=1)
+    jid, rid = "job-generation", "runner-generation"
+    factory = session_factory()
+    assert factory is not None
+    with factory() as db:
+        runner = RunnerRow(runner_id=rid, last_heartbeat_at=now)
+        runner.capabilities = [] if legacy_runner else [JOB_LEASE_HEARTBEAT_CAPABILITY]
+        db.add(runner)
+        db.add(JobRow(id=jid, status=JobStatus.RUNNING.value, runner_id=rid,
+                      claimed_at=original_claim, updated_at=stale_time))
+        db.commit()
+
+    def observe_next_claim(*_args):
+        with factory() as concurrent:
+            concurrent.get(JobRow, jid).claimed_at = current_claim
+            concurrent.commit()
+        return legacy_runner
+
+    seam = "is_online" if legacy_runner else "_job_lost_device"
+    monkeypatch.setattr(lifecycle, seam, observe_next_claim)
+    with factory() as db:
+        assert lifecycle.reclaim_stale_jobs(db, older_than_sec=120) == []
+    with factory() as db:
+        job = db.get(JobRow, jid)
+        assert job.status == JobStatus.RUNNING.value
+        assert job.claimed_at == current_claim.replace(tzinfo=None)
+        assert job.updated_at == stale_time.replace(tzinfo=None)
+
+
+@pytest.mark.parametrize("terminal_status", [JobStatus.FAILED, JobStatus.CANCELLED])
+def test_orphan_busy_cleared_on_reconcile(client: TestClient, terminal_status):
     rid = "r-orphan-busy"
     client.post(
         "/api/v1/runners/register",
@@ -193,7 +298,8 @@ def test_orphan_busy_cleared_on_reconcile(client: TestClient):
     try:
         job = db.get(JobRow, jid)
         assert job is not None
-        job.status = JobStatus.FAILED.value
+        job.status = terminal_status.value
+        job.updated_at = utcnow() - timedelta(seconds=180)
         db.commit()
         d = db.scalar(
             select(DeviceRow).where(
@@ -286,6 +392,31 @@ def test_job_report_purge_terminal_only(client: TestClient, monkeypatch):
         db.close()
 
     ah = _admin_headers(client)
+    reports_dir = Path(os.environ["MC_REPORTS_DIR"]) / jid
+    from autopilot_platform.platform.services.reports import storage
+
+    with monkeypatch.context() as locked:
+        def deny_removal(path):
+            assert path == reports_dir
+            # An unsuccessful recursive remove can already have deleted some contents.
+            next(path.glob("*.html")).unlink()
+            raise PermissionError("report file is open")
+
+        locked.setattr(storage.shutil, "rmtree", deny_removal)
+        denied = client.post("/api/v1/reports/purge?older_than_days=30", headers=ah)
+        assert denied.status_code == 200
+        assert denied.json()["deleted"] == 0
+        assert client.get(f"/api/v1/jobs/{jid}/report", headers=TOKEN).status_code == 404
+        assert all(row["job_id"] != jid for row in page_items(client.get("/api/v1/reports", headers=ah).json()))
+        with factory() as db:
+            pending = db.scalar(select(ReportRow).where(ReportRow.job_id == jid))
+            assert pending is not None and pending.pending_delete_at is not None
+        retry = client.post(
+            f"/api/v1/jobs/{jid}/report?runner_id={rid}",
+            headers=TOKEN, files={"file": ("report.html", html, "text/html")},
+        )
+        assert retry.status_code == 503
+
     r = client.post("/api/v1/reports/purge?older_than_days=30", headers=ah)
     assert r.status_code == 200, r.text
     body = r.json()
@@ -293,8 +424,9 @@ def test_job_report_purge_terminal_only(client: TestClient, monkeypatch):
     assert body["older_than_days"] == 30
     assert client.get(f"/api/v1/jobs/{jid}/report", headers=TOKEN).status_code == 404
 
-    reports_dir = Path(os.environ["MC_REPORTS_DIR"]) / jid
     assert not reports_dir.is_dir()
+    with factory() as db:
+        assert db.scalar(select(ReportRow).where(ReportRow.job_id == jid)) is None
 
     rows = page_items(client.get("/api/v1/audit?limit=50", headers=ah).json())
     assert any(x.get("action") == "report.purge" for x in rows)

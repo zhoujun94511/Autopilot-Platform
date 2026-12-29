@@ -55,12 +55,13 @@ class RunnerRemoteWebSocket:
         self._hevc_pending: deque[bytes] = deque()
         self._hevc_lock = threading.Lock()
         self._hevc_gap = False
+        self._connect_epoch = 0
         self._socket: Any = None
         self._queues: dict[str, queue.Queue[dict[str, Any]]] = {
-            "signaling": queue.Queue(maxsize=100),
-            "media": queue.Queue(maxsize=30),
-            "command": queue.Queue(maxsize=100),
-            "event": queue.Queue(maxsize=100),
+            "signaling": queue.Queue(maxsize=512),
+            "media": queue.Queue(maxsize=4096),
+            "command": queue.Queue(maxsize=4096),
+            "event": queue.Queue(maxsize=512),
         }
         self._thread = threading.Thread(
             target=self._run,
@@ -71,6 +72,10 @@ class RunnerRemoteWebSocket:
     @property
     def connected(self) -> bool:
         return self._connected.is_set()
+
+    @property
+    def connect_epoch(self) -> int:
+        return self._connect_epoch
 
     def start(self) -> None:
         if not self._thread.is_alive():
@@ -129,6 +134,7 @@ class RunnerRemoteWebSocket:
             return False
         finally:
             self._send_guard.release()
+            self._flush_stranded_hevc()
 
     def send_binary(self, payload: bytes, *, drop_if_busy: bool = False) -> bool:
         """发送 APJF 二进制画面。busy 时只保留最新一帧，锁释放后再发出。"""
@@ -157,6 +163,7 @@ class RunnerRemoteWebSocket:
             return False
         finally:
             self._send_guard.release()
+            self._flush_stranded_hevc()
 
     def send_hevc(self, payload: bytes) -> bool:
         """有序发送 APJF HEVC。不能像 JPEG 那样只留最新一帧。
@@ -168,7 +175,10 @@ class RunnerRemoteWebSocket:
             return False
         acquired = self._send_guard.acquire(blocking=False)
         if not acquired:
-            return self._enqueue_hevc(payload)
+            queued = self._enqueue_hevc(payload)
+            if queued:
+                self._flush_stranded_hevc()
+            return queued
         try:
             sock = self._socket
             if not self.connected or sock is None:
@@ -184,6 +194,27 @@ class RunnerRemoteWebSocket:
             return False
         finally:
             self._send_guard.release()
+            self._flush_stranded_hevc()
+
+    def _flush_stranded_hevc(self) -> None:
+        """释放 _send_guard 后复检 _hevc_pending，防止并发入队的 HEVC 帧滞留。"""
+        while self.connected:
+            with self._hevc_lock:
+                if not self._hevc_pending:
+                    return
+            if not self._send_guard.acquire(blocking=False):
+                return
+            try:
+                sock = self._socket
+                if not self.connected or sock is None:
+                    return
+                self._drain_pending_hevc_locked(sock)
+            except (OSError, RuntimeError, TimeoutError):
+                self._connected.clear()
+                self._note_hevc_gap()
+                return
+            finally:
+                self._send_guard.release()
 
     def _mark_pending_hevc(self, payload: bytes) -> bytes:
         """直发路径也要消费 gap，否则下一关键帧不会让浏览器重置解码器。"""
@@ -248,9 +279,8 @@ class RunnerRemoteWebSocket:
                 return out
 
     def drain_signaling(self) -> list[dict[str, Any]]:
-        """signaling + command + event 里误路由的 SDP 帧（HTTP publish 裸 payload 兜底）。"""
+        """signaling + event 里误路由的 SDP/peer 控制帧（command 通道归媒体/可靠命令循环消费）。"""
         messages = self.drain("signaling")
-        messages.extend(self.drain("command"))
         for item in self.drain("event"):
             kind = str(item.get("type") or item.get("name") or "")
             if kind in _SIGNALING_TYPES or kind in _PEER_CONTROL_TYPES:
@@ -274,12 +304,32 @@ class RunnerRemoteWebSocket:
                 channel = "signaling"
             item = dict(message)
         q = self._queues.get(channel, self._queues["event"])
+        item_type = str(item.get("type") or item.get("t") or item.get("name") or "")
+        is_reliable = (
+            channel in ("command", "signaling")
+            or bool(item.get("request_id"))
+            or item_type.startswith(("file.", "app.", "clipboard.", "stream.", "device.", "log."))
+        )
+        if is_reliable:
+            try:
+                q.put(item, timeout=5.0)
+            except queue.Full:
+                _log.error(
+                    "remote ws reliable queue overflow channel=%s type=%s session=%s",
+                    channel,
+                    item_type,
+                    self.session_id[:12],
+                )
+            return
         if q.full():
             try:
                 q.get_nowait()
             except queue.Empty:
                 pass
-        q.put_nowait(item)
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            pass
 
     def _run(self) -> None:
         backoff = 0.5
@@ -294,6 +344,7 @@ class RunnerRemoteWebSocket:
                     close_timeout=1,
                 ) as sock:
                     self._socket = sock
+                    self._connect_epoch += 1
                     self._connected.set()
                     backoff = 0.5
                     while not self._stop.is_set():
@@ -316,6 +367,7 @@ class RunnerRemoteWebSocket:
             finally:
                 self._connected.clear()
                 self._socket = None
+                self._note_hevc_gap()
             if not self._stop.is_set():
                 self._stop.wait(backoff)
                 backoff = min(backoff * 2, 10.0)

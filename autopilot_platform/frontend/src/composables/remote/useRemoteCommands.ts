@@ -16,6 +16,7 @@ export const VIEWER_READONLY_COMMANDS = new Set([
   "app.list",
   "clipboard.get",
   "stream.stats",
+  "stream.keyframe",
 ]);
 
 function isViewerSession(): boolean {
@@ -39,12 +40,21 @@ type Listener = (message: RemoteCommandMessage) => void;
 
 const listeners = new Set<Listener>();
 let sender: Sender | null = null;
+let senderLifetime = new AbortController();
+
+export function captureRemoteCommandSignal(): AbortSignal {
+  return senderLifetime.signal;
+}
 
 export const remoteCommandReady = ref(false);
 /** 视频 + 控制通道就绪（与 RemoteDeviceDialog stageStreaming 对齐） */
 export const remoteStreamControlReady = ref(false);
 
 export function configureRemoteCommandSender(next: Sender | null): void {
+  if (sender !== next) {
+    senderLifetime.abort();
+    senderLifetime = new AbortController();
+  }
   sender = next;
   remoteCommandReady.value = Boolean(next);
   if (!next) {
@@ -96,6 +106,7 @@ export async function dispatchRemoteCommand(
 export async function sendRemoteCommand(
   command: RemoteCommandMessage,
   timeoutMs = 15_000,
+  signal = captureRemoteCommandSignal(),
 ): Promise<RemoteCommandMessage> {
   return sendRemoteCommandUntil(
     command,
@@ -108,6 +119,7 @@ export async function sendRemoteCommand(
       );
     },
     timeoutMs,
+    signal,
   );
 }
 
@@ -115,14 +127,26 @@ export async function sendRemoteCommandUntil(
   command: RemoteCommandMessage,
   isTerminal: (message: RemoteCommandMessage) => boolean,
   timeoutMs = 15_000,
+  signal = captureRemoteCommandSignal(),
 ): Promise<RemoteCommandMessage> {
+  signal.throwIfAborted();
   assertViewerMaySend(command);
-  if (!sender) throw new Error("远控可靠命令通道未就绪");
+  const send = sender;
+  if (!send) throw new Error("远控可靠命令通道未就绪");
   const requestId = String(command.request_id || crypto.randomUUID());
   const outgoing = { ...command, request_id: requestId };
   return new Promise<RemoteCommandMessage>((resolve, reject) => {
-    const timer = window.setTimeout(() => {
+    const cleanup = () => {
+      window.clearTimeout(timer);
       stop();
+      signal.removeEventListener("abort", cancel);
+    };
+    const cancel = () => {
+      cleanup();
+      reject(new DOMException("远控会话已关闭", "AbortError"));
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
       reject(new Error(`远控命令超时：${String(command.t || "")}`));
     }, timeoutMs);
     const stop = subscribeRemoteCommands((message) => {
@@ -133,20 +157,22 @@ export async function sendRemoteCommandUntil(
       // 通用 error 必须立刻结束等待：file.end 失败时 runner 回 t=error，
       // 若只认 file.done/file.error 会卡在 99% 直到超时。
       if (!isGenericError && !isTypedError && !isTerminal(message)) return;
-      window.clearTimeout(timer);
-      stop();
+      cleanup();
       if (isGenericError || (isTypedError && !isTerminal(message))) {
         reject(new Error(String(message.error || "远控命令失败")));
         return;
       }
       resolve(message);
     });
-    void dispatchRemoteCommand(outgoing).then((accepted) => {
-      if (!accepted) {
-        window.clearTimeout(timer);
-        stop();
-        reject(new Error("远控命令通道发送失败"));
-      }
+    signal.addEventListener("abort", cancel, { once: true });
+    void Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return send(outgoing);
+    }).then((accepted) => {
+      if (!accepted) throw new Error("远控命令通道发送失败");
+    }).catch((error: unknown) => {
+      cleanup();
+      reject(error);
     });
   });
 }

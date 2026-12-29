@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import secrets
+import threading
 import time
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode
 
@@ -38,6 +41,67 @@ logger = logging.getLogger(__name__)
 _discovery_cache: dict[str, Any] | None = None
 _discovery_at: float = 0.0
 _DISCOVERY_TTL = 3600.0
+_STATE_LOCK = threading.Lock()
+_CONSUMED_STATE_NONCES: dict[str, float] = {}
+_MAX_CONSUMED_STATES = 4096
+_OIDC_STATE_DB_PREFIX = "oidc_st:"
+
+
+def _resolve_db_session(db: Session | None) -> tuple[Session | None, bool]:
+    if db is not None:
+        return db, False
+    try:
+        from ..core.db import session_factory
+
+        factory = session_factory()
+        if factory is None:
+            return None, False
+        return factory(), True
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return None, False
+
+
+def _consume_state_nonce_db(nonce: str, *, exp_ts: float, db: Session | None = None) -> None:
+    sess, owns = _resolve_db_session(db)
+    if sess is None:
+        return
+    try:
+        from sqlalchemy import delete
+
+        from ..core.models import OpsLockRow
+
+        digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()[:50]
+        key = f"{_OIDC_STATE_DB_PREFIX}{digest}"
+        now_dt = datetime.now(timezone.utc)
+        exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
+        sess.execute(
+            delete(OpsLockRow).where(
+                OpsLockRow.name.like(f"{_OIDC_STATE_DB_PREFIX}%"),
+                OpsLockRow.lease_until <= now_dt,
+            )
+        )
+        if sess.get(OpsLockRow, key) is not None:
+            raise ValueError(msg.AUTH_OIDC_INVALID_STATE)
+        sess.add(
+            OpsLockRow(
+                name=key,
+                holder="oidc",
+                lease_until=exp_dt,
+                updated_at=now_dt,
+            )
+        )
+        sess.commit()
+    except ValueError:
+        sess.rollback()
+        raise
+    except IntegrityError as exc:
+        sess.rollback()
+        raise ValueError(msg.AUTH_OIDC_INVALID_STATE) from exc
+    except Exception:  # noqa: BLE001
+        sess.rollback()
+    finally:
+        if owns:
+            sess.close()
 
 
 def oidc_status() -> dict[str, Any]:
@@ -74,30 +138,79 @@ def reset_oidc_cache() -> None:
     global _discovery_cache, _discovery_at
     _discovery_cache = None
     _discovery_at = 0.0
+    with _STATE_LOCK:
+        _CONSUMED_STATE_NONCES.clear()
+    sess, owns = _resolve_db_session(None)
+    if sess is not None:
+        try:
+            from sqlalchemy import delete
+
+            from ..core.models import OpsLockRow
+
+            sess.execute(
+                delete(OpsLockRow).where(OpsLockRow.name.like(f"{_OIDC_STATE_DB_PREFIX}%"))
+            )
+            sess.commit()
+        except Exception:  # noqa: BLE001
+            sess.rollback()
+        finally:
+            if owns:
+                sess.close()
 
 
-def make_state() -> str:
-    """签名 state（含随机 nonce + 过期），无需服务端会话存储。"""
+def make_state(*, cookie_bound: bool = False) -> str:
+    """签名 state（含随机 nonce + 过期），配合单次消费缓存防重放。"""
     now = int(time.time())
-    payload = {"n": secrets.token_urlsafe(16), "exp": now + 600, "iat": now}
+    payload: dict[str, Any] = {"n": secrets.token_urlsafe(16), "exp": now + 600, "iat": now}
+    if cookie_bound:
+        payload["cb"] = 1
     return jwt.encode(payload, jwt_secret(), algorithm="HS256")
 
 
-def verify_state(state: str) -> None:
+def is_cookie_bound_state(state: str) -> bool:
+    try:
+        payload = jwt.decode(state, jwt_secret(), algorithms=["HS256"])
+    except jwt.PyJWTError:
+        return False
+    return bool(payload.get("cb"))
+
+
+def verify_state(state: str, *, consume: bool = True, db: Session | None = None) -> None:
     try:
         payload = jwt.decode(state, jwt_secret(), algorithms=["HS256"])
     except jwt.PyJWTError as exc:
         raise ValueError(msg.AUTH_OIDC_INVALID_STATE) from exc
-    if int(payload.get("exp") or 0) < int(time.time()):
+    now = time.time()
+    exp = int(payload.get("exp") or 0)
+    if exp < int(now):
         raise ValueError(msg.AUTH_OIDC_STATE_EXPIRED)
+    nonce = str(payload.get("n") or "").strip()
+    if not nonce:
+        raise ValueError(msg.AUTH_OIDC_INVALID_STATE)
+    if consume:
+        exp_ts = float(max(exp, int(now) + 600))
+        with _STATE_LOCK:
+            expired = [k for k, e in _CONSUMED_STATE_NONCES.items() if e <= now]
+            for k in expired:
+                del _CONSUMED_STATE_NONCES[k]
+            if nonce in _CONSUMED_STATE_NONCES:
+                raise ValueError(msg.AUTH_OIDC_INVALID_STATE)
+        _consume_state_nonce_db(nonce, exp_ts=exp_ts, db=db)
+        with _STATE_LOCK:
+            if nonce in _CONSUMED_STATE_NONCES:
+                raise ValueError(msg.AUTH_OIDC_INVALID_STATE)
+            if len(_CONSUMED_STATE_NONCES) >= _MAX_CONSUMED_STATES:
+                oldest = min(_CONSUMED_STATE_NONCES, key=_CONSUMED_STATE_NONCES.__getitem__)
+                del _CONSUMED_STATE_NONCES[oldest]
+            _CONSUMED_STATE_NONCES[nonce] = exp_ts
 
 
-def build_authorize_url(*, state: str | None = None) -> tuple[str, str]:
+def build_authorize_url(*, state: str | None = None, cookie_bound: bool = False) -> tuple[str, str]:
     disc = get_discovery()
     auth_ep = disc.get("authorization_endpoint")
     if not auth_ep:
         raise RuntimeError("OIDC discovery missing authorization_endpoint")
-    st = state or make_state()
+    st = state or make_state(cookie_bound=cookie_bound)
     q = urlencode(
         {
             "response_type": "code",
@@ -140,7 +253,7 @@ def _decode_id_token(id_token: str) -> dict[str, Any]:
     return jwt.decode(
         id_token,
         key.key,
-        algorithms=["RS256", "ES256", "HS256"],
+        algorithms=["RS256", "ES256", "RS384", "ES384", "RS512", "ES512"],
         audience=oidc_client_id(),
         issuer=issuer,
     )
@@ -206,7 +319,7 @@ def resolve_or_create_user(db: Session, claims: dict[str, Any]) -> UserRow:
 
 
 def complete_oidc_login(db: Session, *, code: str, state: str) -> TokenOut:
-    verify_state(state)
+    verify_state(state, db=db)
     tokens = _exchange_code(code)
     id_token = tokens.get("id_token")
     if not id_token:
@@ -218,8 +331,10 @@ def complete_oidc_login(db: Session, *, code: str, state: str) -> TokenOut:
     return issue_session(db, user)
 
 
-def frontend_success_redirect(token: TokenOut) -> str:
-    """把 token 放进 URL fragment，避免进 access log / Referer。"""
+def frontend_success_redirect(
+    token: TokenOut, *, include_refresh: bool = False
+) -> str:
+    """把短期 access 放进 URL fragment，避免进 access log / Referer；refresh 走 HttpOnly Cookie。"""
     base = oidc_frontend_redirect().strip() or "/"
     if "#" in base:
         base = base.split("#", 1)[0]
@@ -231,7 +346,7 @@ def frontend_success_redirect(token: TokenOut) -> str:
         "role": token.user.role,
         "user_id": token.user.id,
     }
-    if token.refresh_token:
+    if include_refresh and token.refresh_token:
         params["refresh_token"] = token.refresh_token
     q = urlencode(params)
     return f"{base}/#{q}" if base else f"/#{q}"

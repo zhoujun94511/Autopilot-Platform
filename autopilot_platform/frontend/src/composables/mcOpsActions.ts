@@ -18,6 +18,8 @@ export type OpsDeps = {
 let d: OpsDeps;
 let aclSelectionVersion = 0;
 let aclRequestId = 0;
+let opsRequestId = 0;
+let opsConfigRequestId = 0;
 
 function clearAclSelection() {
   aclSelectionVersion += 1;
@@ -38,6 +40,8 @@ watch(workspaceScopeVersion, () => {
 }, { flush: "sync" });
 
 export function resetOpsSession() {
+  opsRequestId += 1;
+  opsConfigRequestId += 1;
   clearAclSelection();
   O.resetShareForm();
   O.resetOpsConfig();
@@ -67,15 +71,21 @@ function requireDeps(): OpsDeps {
 export async function refreshOps() {
   requireDeps();
   const current = captureAdminSession();
+  const requestId = ++opsRequestId;
+  const scopeVersion = workspaceScopeVersion.value;
   if (!d.isAdmin()) {
     O.ops.value = null;
     return;
   }
   try {
     const summary = await api<typeof O.ops.value>("/api/v1/ops/summary");
-    if (current()) O.ops.value = summary;
+    if (current() && requestId === opsRequestId && scopeVersion === workspaceScopeVersion.value) {
+      O.ops.value = summary;
+    }
   } catch {
-    if (current()) O.ops.value = null;
+    if (current() && requestId === opsRequestId && scopeVersion === workspaceScopeVersion.value) {
+      O.ops.value = null;
+    }
   }
 }
 
@@ -101,6 +111,7 @@ export async function onAlertTest() {
 export async function refreshOpsConfig() {
   requireDeps();
   const current = captureAdminSession();
+  const requestId = ++opsConfigRequestId;
   if (!current()) return;
   try {
     const out = await api<{
@@ -117,7 +128,7 @@ export async function refreshOpsConfig() {
         api_key_configured?: boolean;
       };
     }>("/api/v1/ops/config");
-    if (!current()) return;
+    if (!current() || requestId !== opsConfigRequestId) return;
     const vals = out.values || {};
     const secretKeys = new Set(
       out.secret_keys || ["MC_WEBHOOK_SECRET", "MC_ALERT_SECRET", "AP_AI_API_KEY"],
@@ -150,7 +161,7 @@ export async function refreshOpsConfig() {
       };
     }
   } catch (e) {
-    if (current()) notify(apiErrorMessage(e), "error");
+    if (current() && requestId === opsConfigRequestId) notify(apiErrorMessage(e), "error");
   }
 }
 

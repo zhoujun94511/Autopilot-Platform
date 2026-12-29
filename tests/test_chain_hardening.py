@@ -56,7 +56,8 @@ def _admin(client: TestClient) -> dict:
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
-def test_result_json_writes_back_automation_status(client: TestClient):
+@pytest.mark.parametrize("upload_before_complete", [False, True])
+def test_result_json_writes_back_automation_status(client: TestClient, upload_before_complete):
     h = _admin(client)
     r = client.post(
         "/api/v1/design/logical-cases",
@@ -87,11 +88,16 @@ def test_result_json_writes_back_automation_status(client: TestClient):
         json={ "project_id": "p-sync","name": "sync", "project_dir": "/tmp/x", "platform": "android"},
     ).json()["id"]
     client.post(f"/api/v1/jobs/claim?runner_id={rid}", headers=TOKEN)
-    client.post(
-        f"/api/v1/jobs/{jid}/complete?runner_id={rid}",
-        headers=TOKEN,
-        json={"status": "succeeded"},
-    )
+    def complete():
+        done = client.post(
+            f"/api/v1/jobs/{jid}/complete?runner_id={rid}",
+            headers=TOKEN,
+            json={"status": "succeeded"},
+        )
+        assert done.status_code == 200, done.text
+
+    if not upload_before_complete:
+        complete()
 
     payload = {
         "schema_version": "1.0",
@@ -109,6 +115,10 @@ def test_result_json_writes_back_automation_status(client: TestClient):
         files={"file": ("result.json", json.dumps(payload).encode("utf-8"), "application/json")},
     )
     assert r.status_code == 200, r.text
+    if upload_before_complete:
+        before = client.get(f"/api/v1/design/logical-cases/{case_id}", headers=h)
+        assert before.json()["automation_status"] == "PENDING_VERIFY"
+        complete()
 
     r = client.get(f"/api/v1/design/logical-cases/{case_id}", headers=h)
     assert r.status_code == 200
@@ -326,6 +336,34 @@ def test_enqueue_approved_job_web_engine_playwright(client: TestClient, tmp_path
     job = r.json()
     assert job.get("web_engine") == "playwright"
     assert job.get("platform") == "web"
+
+
+def test_schedule_listing_explicitly_tracks_org_scope(client: TestClient):
+    headers = _admin(client)
+    schedule_ids = {}
+    for org_id in ("schedule-a", "schedule-b"):
+        response = client.post("/api/v1/orgs", headers=headers, json={"id": org_id, "name": org_id})
+        assert response.status_code in (200, 201), response.text
+        scope = {**headers, "X-Org-Id": org_id}
+        project_id = f"{org_id}-project"
+        response = client.post("/api/v1/projects", headers=scope, json={
+            "id": project_id, "name": project_id, "org_id": org_id,
+        })
+        assert response.status_code in (200, 201), response.text
+        response = client.post("/api/v1/schedules", headers=scope, json={
+            "name": org_id, "project_id": project_id, "project_dir": "/tmp/suite",
+            "platform": "web", "enabled": False,
+        })
+        assert response.status_code == 200, response.text
+        schedule_ids[org_id] = response.json()["id"]
+
+    for org_id, schedule_id in schedule_ids.items():
+        response = client.get("/api/v1/schedules", headers={**headers, "X-Org-Id": org_id})
+        assert response.status_code == 200, response.text
+        assert {item["id"] for item in page_items(response.json())} == {schedule_id}
+    response = client.get("/api/v1/schedules", headers=headers)
+    assert response.status_code == 200, response.text
+    assert set(schedule_ids.values()) <= {item["id"] for item in page_items(response.json())}
 
 
 def test_schedule_fire_preserves_web_engine(client: TestClient):

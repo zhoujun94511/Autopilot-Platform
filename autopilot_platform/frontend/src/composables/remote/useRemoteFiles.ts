@@ -1,5 +1,6 @@
 import { ref } from "vue";
 import {
+  captureRemoteCommandSignal,
   sendRemoteCommand,
   sendRemoteCommandUntil,
 } from "./useRemoteCommands";
@@ -181,6 +182,7 @@ export function useRemoteFiles() {
 
   async function finishUpload(
     id: string,
+    signal: AbortSignal,
     options?: { installApk?: boolean; forceInstall?: boolean },
   ): Promise<void> {
     const endResult = await sendRemoteCommandUntil(
@@ -193,6 +195,7 @@ export function useRemoteFiles() {
       },
       (message) => message.t === "file.done" || message.t === "file.error",
       10 * 60_000,
+      signal,
     );
     if (endResult.t === "file.error") {
       const err = new Error(String(endResult.error || "文件传输失败")) as Error & {
@@ -221,6 +224,7 @@ export function useRemoteFiles() {
       forceInstall?: boolean;
     },
   ): Promise<void> {
+    const signal = captureRemoteCommandSignal();
     const id = crypto.randomUUID();
     const generation = ++transferGeneration;
     activeTransferId.value = id;
@@ -242,6 +246,8 @@ export function useRemoteFiles() {
           request_id: id,
         },
         (message) => message.t === "file.ready",
+        undefined,
+        signal,
       );
       if (generation !== transferGeneration) return;
       const buffer = new Uint8Array(await file.arrayBuffer());
@@ -263,6 +269,7 @@ export function useRemoteFiles() {
             message.t === "file.progress" &&
             Number(message.received || 0) >= expectedReceived,
           30_000,
+          signal,
         );
         sequence += 1;
         progress.value = total
@@ -273,11 +280,12 @@ export function useRemoteFiles() {
       if (generation !== transferGeneration) return;
       transferPhase.value = "writing";
       progress.value = 0.99;
-      await finishUpload(id, {
+      await finishUpload(id, signal, {
         installApk: options?.installApk,
         forceInstall: options?.forceInstall,
       });
       if (generation !== transferGeneration) return;
+      signal.throwIfAborted();
       progress.value = 1;
       await refreshCurrentView();
     } catch (cause) {

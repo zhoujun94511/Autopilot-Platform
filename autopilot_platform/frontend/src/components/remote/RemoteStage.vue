@@ -23,7 +23,9 @@ const props = defineProps<{
 const emit = defineEmits<{
   touch: [payload: { x: number; y: number; action: number }];
   scroll: [payload: { x: number; y: number; h: number; v: number }];
+  pinch: [payload: { x: number; y: number; scale: number }];
   dimensions: [width: number, height: number];
+  hevcFrame: [];
   hevcFallback: [reason: string];
   hevcKeyframe: [];
 }>();
@@ -40,6 +42,7 @@ function ensureHevcPlayer(): HevcCanvasPlayer {
       canvas: () => canvasRef.value,
       onFrame: (width, height) => {
         mjpegReady.value = true;
+        emit("hevcFrame");
         if (width && height) emit("dimensions", width, height);
       },
       onUnsupported: (reason) => emit("hevcFallback", reason),
@@ -130,17 +133,16 @@ function onLoadedMetadata(event: Event) {
 async function applyMjpegFrame(bytes: Uint8Array, mime: string): Promise<boolean> {
   if (!bytes.byteLength) return false;
   const gen = ++mjpegPaintGen;
+  let bitmap: ImageBitmap | null = null;
   try {
     const blob = new Blob([bytes], { type: mime || "image/jpeg" });
-    const bitmap = await createImageBitmap(blob);
+    bitmap = await createImageBitmap(blob);
     if (gen !== mjpegPaintGen) {
-      bitmap.close();
       return mjpegReady.value;
     }
     const canvas = canvasRef.value;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) {
-      bitmap.close();
       return false;
     }
     if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
@@ -148,12 +150,13 @@ async function applyMjpegFrame(bytes: Uint8Array, mime: string): Promise<boolean
     ctx.drawImage(bitmap, 0, 0);
     const width = bitmap.width;
     const height = bitmap.height;
-    bitmap.close();
     mjpegReady.value = true;
     if (width && height) emit("dimensions", width, height);
     return true;
   } catch {
     return false;
+  } finally {
+    bitmap?.close();
   }
 }
 
@@ -241,10 +244,10 @@ function handlePointerMove(event: PointerEvent) {
   emit("touch", { x: p.x, y: p.y, action: 2 });
 }
 
-function finishPointer(event: PointerEvent, sendUp: boolean) {
+function finishPointer(event: PointerEvent, action: 1 | 3 | null) {
   if (!pointerState.dragging || pointerState.pointerId !== event.pointerId) return;
   const p = mapToDevice(event, cachedRect) || pointerState.last;
-  if (sendUp && p) emit("touch", { x: p.x, y: p.y, action: 1 });
+  if (action !== null && p) emit("touch", { x: p.x, y: p.y, action });
   try {
     getElement()?.releasePointerCapture?.(event.pointerId);
   } catch {
@@ -257,16 +260,19 @@ function finishPointer(event: PointerEvent, sendUp: boolean) {
 }
 
 function handlePointerUp(event: PointerEvent) {
-  finishPointer(event, true);
+  finishPointer(event, 1);
 }
 
 function cancelPointerInteraction(event: PointerEvent) {
-  finishPointer(event, false);
+  // 发送 action=3 取消态，确保 iOS 27+ CoreDevice 连续 HID 触控抬起手指，同时让 WDA TouchState 重置
+  finishPointer(event, 3);
 }
 
 let wheelRect: DOMRect | null = null;
 let wheelRectExpiresAt = 0;
+let lastPinchEmitAt = 0;
 const WHEEL_RECT_TTL_MS = 250;
+const PINCH_THROTTLE_MS = 160;
 
 function handleWheel(event: WheelEvent) {
   if (props.readonly || !props.streaming) return;
@@ -278,6 +284,19 @@ function handleWheel(event: WheelEvent) {
   wheelRectExpiresAt = now + WHEEL_RECT_TTL_MS;
   const p = mapToDevice(event, wheelRect);
   if (!p) return;
+  if (
+    (event.ctrlKey || event.metaKey) &&
+    String(props.platform || "").toLowerCase() === "ios"
+  ) {
+    if (now - lastPinchEmitAt < PINCH_THROTTLE_MS) return;
+    lastPinchEmitAt = now;
+    emit("pinch", {
+      x: p.x,
+      y: p.y,
+      scale: event.deltaY < 0 ? 1.25 : 0.8,
+    });
+    return;
+  }
   emit("scroll", {
     x: p.x,
     y: p.y,

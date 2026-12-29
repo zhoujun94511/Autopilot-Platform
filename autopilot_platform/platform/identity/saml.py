@@ -7,11 +7,16 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import os
 import secrets
+import threading
+import time
 import zlib
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode
+from xml.sax.saxutils import escape as xml_escape
 
 from lxml import etree
 from sqlalchemy import select
@@ -54,7 +59,6 @@ def saml_status() -> dict[str, Any]:
         "acs_url": saml_acs_url() if ok else "",
         "sp_entity_id": saml_sp_entity_id() if ok else "",
         "signature_verify": cert and not saml_allow_unsigned(),
-        "allow_unsigned": saml_allow_unsigned(),
         "idp_cert_configured": cert,
     }
 
@@ -66,26 +70,145 @@ def _require() -> None:
         raise RuntimeError(msg.AUTH_SAML_CONFIG_REQUIRED)
 
 
+_REPLAY_LOCK = threading.Lock()
+_CONSUMED_ASSERTIONS: dict[str, float] = {}
+_REPLAY_TTL_SEC = 3600.0
+_REPLAY_MAX_ENTRIES = 4096
+_SAML_REPLAY_DB_PREFIX = "saml_rp:"
+
+
+def _resolve_db_session(db: Session | None) -> tuple[Session | None, bool]:
+    if db is not None:
+        return db, False
+    try:
+        from ..core.db import session_factory
+
+        factory = session_factory()
+        if factory is None:
+            return None, False
+        return factory(), True
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return None, False
+
+
+def _consume_assertion_db(
+    assertion_key: str, *, exp_ts: float, db: Session | None = None
+) -> None:
+    sess, owns = _resolve_db_session(db)
+    if sess is None:
+        return
+    try:
+        from sqlalchemy import delete
+
+        from ..core.models import OpsLockRow
+
+        digest = hashlib.sha256(assertion_key.encode("utf-8")).hexdigest()[:50]
+        db_key = f"{_SAML_REPLAY_DB_PREFIX}{digest}"
+        now_dt = datetime.now(timezone.utc)
+        exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
+        sess.execute(
+            delete(OpsLockRow).where(
+                OpsLockRow.name.like(f"{_SAML_REPLAY_DB_PREFIX}%"),
+                OpsLockRow.lease_until <= now_dt,
+            )
+        )
+        if sess.get(OpsLockRow, db_key) is not None:
+            raise ValueError("SAML Assertion replay detected")
+        sess.add(
+            OpsLockRow(
+                name=db_key,
+                holder="saml",
+                lease_until=exp_dt,
+                updated_at=now_dt,
+            )
+        )
+        sess.commit()
+    except ValueError:
+        sess.rollback()
+        raise
+    except IntegrityError as exc:
+        sess.rollback()
+        raise ValueError("SAML Assertion replay detected") from exc
+    except Exception:  # noqa: BLE001
+        sess.rollback()
+    finally:
+        if owns:
+            sess.close()
+
+
+def reset_saml_cache() -> None:
+    with _REPLAY_LOCK:
+        _CONSUMED_ASSERTIONS.clear()
+    sess, owns = _resolve_db_session(None)
+    if sess is not None:
+        try:
+            from sqlalchemy import delete
+
+            from ..core.models import OpsLockRow
+
+            sess.execute(
+                delete(OpsLockRow).where(OpsLockRow.name.like(f"{_SAML_REPLAY_DB_PREFIX}%"))
+            )
+            sess.commit()
+        except Exception:  # noqa: BLE001
+            sess.rollback()
+        finally:
+            if owns:
+                sess.close()
+
+
+def _consume_assertion_id(
+    assertion_key: str,
+    *,
+    ttl_sec: float = _REPLAY_TTL_SEC,
+    db: Session | None = None,
+) -> None:
+    key = (assertion_key or "").strip()
+    if not key:
+        return
+    now = time.time()
+    exp_ts = now + max(60.0, float(ttl_sec))
+    with _REPLAY_LOCK:
+        expired = [k for k, exp in _CONSUMED_ASSERTIONS.items() if exp <= now]
+        for k in expired:
+            del _CONSUMED_ASSERTIONS[k]
+        if key in _CONSUMED_ASSERTIONS:
+            raise ValueError("SAML Assertion replay detected")
+    _consume_assertion_db(key, exp_ts=exp_ts, db=db)
+    with _REPLAY_LOCK:
+        if key in _CONSUMED_ASSERTIONS:
+            raise ValueError("SAML Assertion replay detected")
+        if len(_CONSUMED_ASSERTIONS) >= _REPLAY_MAX_ENTRIES:
+            oldest_key = min(_CONSUMED_ASSERTIONS, key=_CONSUMED_ASSERTIONS.__getitem__)
+            del _CONSUMED_ASSERTIONS[oldest_key]
+        _CONSUMED_ASSERTIONS[key] = exp_ts
+
+
+def _xml_attr(value: str) -> str:
+    return '"' + xml_escape(str(value or ""), {'"': "&quot;", "'": "&apos;"}) + '"'
+
+
 def sp_metadata_xml() -> str:
+    _require()
     entity = saml_sp_entity_id()
     acs = saml_acs_url()
     want_signed = "true" if saml_idp_cert_pem() and not saml_allow_unsigned() else "false"
     return (
         '<?xml version="1.0"?>'
-        f'<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{entity}">'
+        f'<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID={_xml_attr(entity)}>'
         "<md:SPSSODescriptor "
         'protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol" '
         f'AuthnRequestsSigned="false" WantAssertionsSigned="{want_signed}">'
         '<md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified</md:NameIDFormat>'
         f'<md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" '
-        f'Location="{acs}" index="0" isDefault="true"/>'
+        f'Location={_xml_attr(acs)} index="0" isDefault="true"/>'
         "</md:SPSSODescriptor>"
         "</md:EntityDescriptor>"
     )
 
 
-def build_login_redirect_url() -> str:
-    """SP-initiated：跳转到 IdP SSO（可选带压缩 AuthnRequest）。"""
+def build_login_redirect() -> tuple[str, str]:
+    """SP-initiated：返回 (重定向 URL, AuthnRequest ID)。"""
     _require()
     sso = saml_idp_sso_url()
     req_id = "_" + secrets.token_hex(16)
@@ -94,17 +217,23 @@ def build_login_redirect_url() -> str:
     xml = (
         f'<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" '
         f'xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" '
-        f'ID="{req_id}" Version="2.0" '
-        f'AssertionConsumerServiceURL="{acs}" '
+        f'ID={_xml_attr(req_id)} Version="2.0" '
+        f'AssertionConsumerServiceURL={_xml_attr(acs)} '
         f'ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST">'
-        f"<saml:Issuer>{issuer}</saml:Issuer>"
+        f"<saml:Issuer>{xml_escape(issuer)}</saml:Issuer>"
         "</samlp:AuthnRequest>"
     )
     raw = zlib.compress(xml.encode("utf-8"))[2:-4]  # DEFLATE raw
     saml_req = base64.b64encode(raw).decode("ascii")
     q = urlencode({"SAMLRequest": saml_req, "RelayState": "mc"})
     sep = "&" if "?" in sso else "?"
-    return f"{sso}{sep}{q}"
+    return f"{sso}{sep}{q}", req_id
+
+
+def build_login_redirect_url() -> str:
+    """SP-initiated：跳转到 IdP SSO（可选带压缩 AuthnRequest）。"""
+    url, _req_id = build_login_redirect()
+    return url
 
 
 def _local(tag: str) -> str:
@@ -165,40 +294,114 @@ def _parse_xs_datetime(raw: str) -> datetime | None:
     return dt
 
 
-def _validate_conditions(root: Any) -> None:
-    """校验 Assertion Conditions：时间窗与 Audience。"""
+def _validate_destination_and_recipient(outer_root: Any, verified_root: Any) -> None:
+    expected_acs = (saml_acs_url() or "").strip()
+    if not expected_acs:
+        return
+    for candidate in (outer_root, verified_root):
+        if _local(candidate.tag) == "Response":
+            dest = (candidate.get("Destination") or "").strip()
+            if dest and dest != expected_acs:
+                raise ValueError(f"SAML Destination mismatch: {dest!r}")
+    skew = saml_clock_skew_sec()
+    now = datetime.now(timezone.utc)
+    from datetime import timedelta
+
+    for el in verified_root.iter():
+        if _local(el.tag) == "SubjectConfirmationData":
+            recip = (el.get("Recipient") or "").strip()
+            if recip and recip != expected_acs:
+                raise ValueError(f"SAML Recipient mismatch: {recip!r}")
+            na = _parse_xs_datetime(el.get("NotOnOrAfter") or "")
+            if na is not None and now - timedelta(seconds=skew) >= na:
+                raise ValueError("SAML SubjectConfirmationData expired (NotOnOrAfter)")
+
+
+def _validate_conditions(root: Any) -> float:
+    """校验 Assertion Conditions：时间窗与 Audience。返回建议 replay TTL（秒）。"""
     from datetime import timedelta
 
     skew = saml_clock_skew_sec()
     now = datetime.now(timezone.utc)
     audiences_expected = {a for a in (saml_sp_entity_id(), saml_acs_url()) if a}
+    explicit_audience = bool(
+        os.environ.get("MC_SAML_SP_ENTITY_ID", "").strip()
+        or os.environ.get("MC_SAML_ACS_URL", "").strip()
+    )
+    require_conditions = (not saml_allow_unsigned()) or explicit_audience
 
-    for el in root.iter():
-        if _local(el.tag) != "Conditions":
-            continue
+    conditions_els = [el for el in root.iter() if _local(el.tag) == "Conditions"]
+    if not conditions_els:
+        if require_conditions and audiences_expected:
+            raise ValueError("SAML Assertion missing Conditions")
+        return _REPLAY_TTL_SEC
+
+    ttl = _REPLAY_TTL_SEC
+    for el in conditions_els:
         nb = _parse_xs_datetime(el.get("NotBefore") or "")
         na = _parse_xs_datetime(el.get("NotOnOrAfter") or "")
         if nb is not None and now + timedelta(seconds=skew) < nb:
             raise ValueError("SAML Assertion NotBefore in the future")
-        if na is not None and now - timedelta(seconds=skew) >= na:
-            raise ValueError("SAML Assertion expired (NotOnOrAfter)")
+        if na is not None:
+            if now - timedelta(seconds=skew) >= na:
+                raise ValueError("SAML Assertion expired (NotOnOrAfter)")
+            rem = (na - now).total_seconds() + skew
+            if rem > 0:
+                ttl = max(ttl, min(86400.0, rem))
 
         found: list[str] = []
         for child in el.iter():
             if _local(child.tag) == "Audience" and (child.text or "").strip():
                 found.append(child.text.strip())
-        if found and audiences_expected and not (set(found) & audiences_expected):
-            raise ValueError(f"SAML Audience mismatch: {found[0]!r}")
+        if audiences_expected:
+            if not found:
+                raise ValueError("SAML Assertion missing Audience")
+            if not (set(found) & audiences_expected):
+                raise ValueError(f"SAML Audience mismatch: {found[0]!r}")
+    return ttl
 
 
-def parse_saml_response(saml_response_b64: str) -> dict[str, str]:
+def _validate_in_response_to(
+    outer_root: Any, verified_root: Any, expected_in_response_to: str
+) -> None:
+    expected = (expected_in_response_to or "").strip()
+    if not expected:
+        return
+    found: list[str] = []
+    for candidate in (outer_root, verified_root):
+        if _local(candidate.tag) == "Response":
+            irt = (candidate.get("InResponseTo") or "").strip()
+            if irt:
+                found.append(irt)
+    for el in verified_root.iter():
+        if _local(el.tag) == "SubjectConfirmationData":
+            irt = (el.get("InResponseTo") or "").strip()
+            if irt:
+                found.append(irt)
+    for irt in found:
+        if irt != expected:
+            raise ValueError(f"SAML InResponseTo mismatch: {irt!r}")
+
+
+def parse_saml_response(
+    saml_response_b64: str,
+    *,
+    expected_in_response_to: str = "",
+    db: Session | None = None,
+) -> dict[str, str]:
     """解析 SAMLResponse，返回 nameid / username 等。"""
     try:
         xml_bytes = base64.b64decode(saml_response_b64)
     except Exception as exc:  # noqa: BLE001 — base64 解码统一为业务错误
         raise ValueError("invalid SAMLResponse encoding") from exc
     try:
-        root = etree.fromstring(xml_bytes)
+        parser = etree.XMLParser(
+            resolve_entities=False,
+            no_network=True,
+            dtd_validation=False,
+            load_dtd=False,
+        )
+        root = etree.fromstring(xml_bytes, parser=parser)
     except etree.XMLSyntaxError as exc:
         raise ValueError("invalid SAMLResponse XML") from exc
 
@@ -230,7 +433,17 @@ def parse_saml_response(saml_response_b64: str) -> dict[str, str]:
         if issuers and expected_idp not in issuers:
             raise ValueError(f"unexpected Issuer: {issuers[0]!r}")
 
-    _validate_conditions(verified_root)
+    _validate_destination_and_recipient(root, verified_root)
+    _validate_in_response_to(root, verified_root, expected_in_response_to)
+    replay_ttl = _validate_conditions(verified_root)
+
+    assertion_ids = [
+        (el.get("ID") or "").strip()
+        for el in verified_root.iter()
+        if _local(el.tag) == "Assertion" and (el.get("ID") or "").strip()
+    ]
+    if not assertion_ids and not saml_allow_unsigned():
+        raise ValueError("SAML Assertion missing ID")
 
     nameid = ""
     for el in verified_root.iter():
@@ -239,6 +452,13 @@ def parse_saml_response(saml_response_b64: str) -> dict[str, str]:
             break
     if not nameid:
         raise ValueError("NameID missing in SAMLResponse")
+
+    replay_key = (
+        f"id:{assertion_ids[0]}"
+        if assertion_ids
+        else f"sha256:{hashlib.sha256(xml_bytes).hexdigest()}"
+    )
+    _consume_assertion_id(replay_key, ttl_sec=replay_ttl, db=db)
 
     attrs: dict[str, str] = {}
     for el in verified_root.iter():
@@ -308,16 +528,28 @@ def resolve_or_create_saml_user(db: Session, *, nameid: str, username: str) -> U
         raise
 
 
-def complete_saml_login(db: Session, *, saml_response_b64: str) -> TokenOut:
-    claims = parse_saml_response(saml_response_b64)
+def complete_saml_login(
+    db: Session,
+    *,
+    saml_response_b64: str,
+    expected_in_response_to: str = "",
+) -> TokenOut:
+    _require()
+    claims = parse_saml_response(
+        saml_response_b64,
+        expected_in_response_to=expected_in_response_to,
+        db=db,
+    )
     user = resolve_or_create_saml_user(db, nameid=claims["nameid"], username=claims["username"])
     from .session_tokens import issue_session
 
     return issue_session(db, user)
 
 
-def frontend_success_redirect(token: TokenOut) -> str:
-    """把 token 放进 URL fragment，避免进 access log / Referer。"""
+def frontend_success_redirect(
+    token: TokenOut, *, include_refresh: bool = False
+) -> str:
+    """把短期 access 放进 URL fragment，避免进 access log / Referer；refresh 走 HttpOnly Cookie。"""
     base = saml_frontend_redirect().strip() or "/"
     if "#" in base:
         base = base.split("#", 1)[0]
@@ -329,7 +561,7 @@ def frontend_success_redirect(token: TokenOut) -> str:
         "role": token.user.role,
         "user_id": token.user.id,
     }
-    if token.refresh_token:
+    if include_refresh and token.refresh_token:
         params["refresh_token"] = token.refresh_token
     q = urlencode(params)
     return f"{base}/#{q}" if base else f"/#{q}"

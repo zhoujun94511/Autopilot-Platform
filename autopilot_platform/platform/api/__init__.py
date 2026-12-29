@@ -20,6 +20,7 @@ from . import (
     orgs,
     projects,
     public,
+    reports,
     resource_pools,
     runners,
     schedules,
@@ -48,6 +49,7 @@ router.include_router(runners.router)
 router.include_router(devices.router)
 router.include_router(device_remote.router)
 router.include_router(jobs.router)
+router.include_router(reports.router)
 router.include_router(design.router)
 
 __all__ = ["auth_router", "router"]

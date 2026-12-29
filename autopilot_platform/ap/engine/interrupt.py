@@ -121,7 +121,9 @@ def adb_shell_cancellable(
     if serial:
         cmd += ["-s", serial]
     cmd += ["shell", shell_cmd]
-    proc = subprocess.Popen(
+    from ..runtime.subproc import popen as popen_hidden
+
+    proc = popen_hidden(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

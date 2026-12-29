@@ -75,14 +75,29 @@ def _build(el: "etree._Element", platform: str, depth: int) -> UiNode:
     return node
 
 
+def _safe_xml_parser() -> etree.XMLParser:
+    return etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        load_dtd=False,
+    )
+
+
 def parse_android(xml: str) -> UiNode:
-    root = etree.fromstring(xml.encode("utf-8") if isinstance(xml, str) else xml)
+    root = etree.fromstring(
+        xml.encode("utf-8") if isinstance(xml, str) else xml,
+        parser=_safe_xml_parser(),
+    )
     real = root[0] if root.tag == "hierarchy" and len(root) else root
     return _build(real, "android", 0)
 
 
 def parse_ios(xml: str) -> UiNode:
-    root = etree.fromstring(xml.encode("utf-8") if isinstance(xml, str) else xml)
+    root = etree.fromstring(
+        xml.encode("utf-8") if isinstance(xml, str) else xml,
+        parser=_safe_xml_parser(),
+    )
     return _build(root, "ios", 0)
 
 

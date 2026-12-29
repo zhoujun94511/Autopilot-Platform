@@ -8,6 +8,7 @@ import inspect
 import os
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,25 +16,61 @@ from autopilot_platform.ap.mobile.ios_bootstrap import resolve_go_ios
 from autopilot_platform.ap.runtime.subproc import run as hidden_run
 
 ReplyFn = Callable[[dict[str, Any]], None]
+_MAX_TRANSFER_BYTES = 1024 * 1024 * 1024
+_MAX_PULL_BYTES = 256 * 1024 * 1024
 _guard = threading.RLock()
-_uploads: dict[str, tuple[Any, str, str, str, int, int]] = {}
 
 
-def cleanup_uploads() -> None:
-    """远控会话结束时清理未完成的 iOS 分片上传临时文件。"""
-    with _guard:
-        items = list(_uploads.values())
-        _uploads.clear()
-    for fp, tmp_path, _remote, _app, _size, _written in items:
-        try:
-            fp.close()
-        except OSError:
-            pass
-        if tmp_path:
+@dataclass(slots=True)
+class IosUploadTransfer:
+    transfer_id: str
+    fp: Any
+    local_path: str
+    remote: str
+    app: str
+    sequence: int = 0
+    total: int = 0
+    received: int = 0
+    session_id: str = ""
+
+    def close(self) -> None:
+        if self.fp is not None:
             try:
-                os.unlink(tmp_path)
+                self.fp.close()
             except OSError:
                 pass
+
+    def cleanup(self) -> None:
+        self.close()
+        if self.local_path:
+            try:
+                os.unlink(self.local_path)
+            except OSError:
+                pass
+
+
+_uploads: dict[str, IosUploadTransfer] = {}
+
+
+def _upload_key(session_id: str, transfer_id: str) -> str:
+    return f"{session_id}:{transfer_id}" if session_id else transfer_id
+
+
+def cleanup_uploads(session_id: str = "") -> None:
+    """远控会话结束时清理未完成的 iOS 分片上传临时文件（绝不触碰 entry.remote）。"""
+    with _guard:
+        if not session_id:
+            items = list(_uploads.values())
+            _uploads.clear()
+        else:
+            keys = [
+                key
+                for key, item in _uploads.items()
+                if item.session_id == session_id
+            ]
+            items = [_uploads.pop(key) for key in keys]
+    for item in items:
+        item.cleanup()
 
 
 def afc_src_candidates(path: str, app: str = "") -> list[str]:
@@ -88,6 +125,10 @@ def _run(udid: str, args: list[str], timeout: int = 300) -> str:
 
 
 def _fsync(app: str) -> list[str]:
+    if app:
+        from .app_ops import require_ios_bundle_id
+
+        app = require_ios_bundle_id(app)
     return ["fsync", *([f"--app={app}"] if app else [])]
 
 
@@ -145,6 +186,14 @@ def rename(udid: str, src: str, dst: str, app: str = "") -> dict[str, Any]:
         raise ValueError("rename 缺少 src/dst")
     if source.endswith("/") or target.endswith("/"):
         raise ValueError("iOS 暂不支持目录重命名")
+    if set(afc_src_candidates(source, app)) & set(afc_src_candidates(target, app)):
+        return {
+            "ok": True,
+            "noop": True,
+            "path": target,
+            "src": source,
+            "app": app or None,
+        }
     payload = _pull_bytes(udid, source, app)
     with tempfile.NamedTemporaryFile(
         prefix="autopilot_ios_rename_",
@@ -232,20 +281,34 @@ async def _afc_read_from_lockdown(lockdown: Any, path: str, app: str) -> bytes:
     try:
         for candidate in afc_src_candidates(path, app):
             try:
+                stat_fn = getattr(service, "stat", None)
+                if callable(stat_fn):
+                    info = await _await_maybe(stat_fn(candidate))
+                    if isinstance(info, dict):
+                        st_size = int(info.get("st_size") or 0)
+                        if st_size > _MAX_PULL_BYTES:
+                            raise ValueError(
+                                f"文件超过远控拉取上限 {_MAX_PULL_BYTES} bytes"
+                            )
                 getter = getattr(service, "get_file_contents")
                 payload = await _await_maybe(getter(candidate))
+            except ValueError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
                 continue
+            if payload is None:
+                last_error = RuntimeError(f"afc missing: {candidate}")
+                continue
             data = _to_afc_bytes(payload)
-            if data:
-                return data
-            last_error = RuntimeError(f"empty file: {candidate}")
+            if len(data) > _MAX_PULL_BYTES:
+                raise ValueError(f"文件超过远控拉取上限 {_MAX_PULL_BYTES} bytes")
+            return data
         raise RuntimeError(str(last_error) if last_error else f"afc missing {path}")
     finally:
         closer = getattr(service, "close", None)
         if callable(closer):
-            closer()
+            await _await_maybe(closer())
 
 
 def _pull_via_pmd3(udid: str, path: str, app: str = "") -> bytes:
@@ -265,6 +328,7 @@ def _pull_via_pmd3(udid: str, path: str, app: str = "") -> bytes:
 def pull(udid: str, path: str, app: str = "") -> list[str]:
     last_error = ""
     data = b""
+    pulled_ok = False
     with tempfile.TemporaryDirectory(prefix="autopilot_ios_pull_") as temp_dir:
         for index, candidate in enumerate(afc_src_candidates(path, app)):
             attempt = Path(temp_dir) / str(index)
@@ -279,76 +343,108 @@ def pull(udid: str, path: str, app: str = "") -> list[str]:
                         f"--dstPath={str(attempt)}",
                     ],
                 )
-                data = _pulled_file(str(attempt), candidate).read_bytes()
+                local_file = _pulled_file(str(attempt), candidate)
+                if not local_file.is_file():
+                    raise FileNotFoundError(candidate)
+                file_size = local_file.stat().st_size
+                if file_size > _MAX_PULL_BYTES:
+                    raise ValueError(
+                        f"文件大小 ({file_size} bytes) 超过远控拉取上限 {_MAX_PULL_BYTES} bytes"
+                    )
+                data = local_file.read_bytes()
+                pulled_ok = True
                 break
+            except ValueError:
+                raise
             except (RuntimeError, FileNotFoundError) as exc:
                 last_error = str(exc)
                 continue
         else:
             try:
                 data = _pull_via_pmd3(udid, path, app)
+                if len(data) > _MAX_PULL_BYTES:
+                    raise ValueError(
+                        f"文件大小 ({len(data)} bytes) 超过远控拉取上限 {_MAX_PULL_BYTES} bytes"
+                    )
+                pulled_ok = True
+            except ValueError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 hint = last_error or str(exc)
                 raise RuntimeError(
                     f"iOS 拉取失败（AFC）：{hint}。若是相册图，可能尚未本机下载（iCloud 占位）。"
                 ) from exc
-    if not data:
+    if not pulled_ok:
         raise RuntimeError(
             f"iOS 拉取失败（AFC）：{last_error or path}。若是相册图，可能尚未本机下载（iCloud 占位）。"
         )
     return _chunk_bytes(data)
 
 
-def begin_upload(event: dict[str, Any], reply: ReplyFn) -> None:
+def begin_upload(
+    event: dict[str, Any], reply: ReplyFn, *, session_id: str = ""
+) -> None:
     transfer_id = str(event.get("id") or "")
     name = os.path.basename(str(event.get("name") or ""))
     if not transfer_id or not name:
         raise ValueError("file.push 缺少 id/name")
     size = int(event.get("size") or 0)
-    if size < 0 or size > 1024 * 1024 * 1024:
+    if size < 0 or size > _MAX_TRANSFER_BYTES:
         raise ValueError("文件大小超过远控传输上限")
-    tmp = tempfile.NamedTemporaryFile(
-        prefix="autopilot_ios_push_",
-        suffix=Path(name).suffix,
-        delete=False,
-        mode="wb",
-    )
+    app = str(event.get("app") or "").strip()
+    if app:
+        from .app_ops import require_ios_bundle_id
+
+        app = require_ios_bundle_id(app)
+    key = _upload_key(session_id, transfer_id)
     with _guard:
-        _uploads[transfer_id] = (
-            tmp,
-            str(event.get("remote") or name),
-            str(event.get("app") or ""),
-            tmp.name,
-            0,
-            size,
+        if key in _uploads:
+            raise ValueError("重复 transfer id")
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="autopilot_ios_push_",
+            suffix=Path(name).suffix,
+            delete=False,
+            mode="wb",
+        )
+        _uploads[key] = IosUploadTransfer(
+            transfer_id=transfer_id,
+            fp=tmp,
+            local_path=tmp.name,
+            remote=str(event.get("remote") or name),
+            app=app,
+            sequence=0,
+            total=size,
+            received=0,
+            session_id=session_id,
         )
     reply({"t": "file.ready", "id": transfer_id})
 
 
-def upload_chunk(event: dict[str, Any], reply: ReplyFn) -> None:
+def upload_chunk(
+    event: dict[str, Any], reply: ReplyFn, *, session_id: str = ""
+) -> None:
     transfer_id = str(event.get("id") or "")
+    key = _upload_key(session_id, transfer_id)
     with _guard:
-        state = _uploads.get(transfer_id)
+        state = _uploads.get(key)
         if state is None:
             raise LookupError("未知 transfer")
-        tmp, remote, app, local, sequence, total = state
         got_sequence = int(event.get("seq", -1))
-        if got_sequence != sequence:
-            raise ValueError(f"分块乱序 seq={got_sequence}, expected={sequence}")
+        if got_sequence != state.sequence:
+            raise ValueError(
+                f"分块乱序 seq={got_sequence}, expected={state.sequence}"
+            )
         data = base64.b64decode(str(event.get("data") or ""), validate=False)
-        tmp.write(data)
-        tmp.flush()
-        received = int(tmp.tell())
-        if total and received > total:
+        next_received = state.received + len(data)
+        if next_received > _MAX_TRANSFER_BYTES:
+            raise ValueError("文件大小超过远控传输上限")
+        if state.total > 0 and next_received > state.total:
             raise ValueError("收到的数据超过声明大小")
-        _uploads[transfer_id] = (
-            tmp,
-            remote,
-            app,
-            local,
-            sequence + 1,
-            total,
-        )
+        state.fp.write(data)
+        state.fp.flush()
+        state.received = next_received
+        state.sequence += 1
+        received, total = state.received, state.total
     reply(
         {
             "t": "file.progress",
@@ -359,24 +455,30 @@ def upload_chunk(event: dict[str, Any], reply: ReplyFn) -> None:
     )
 
 
-def end_upload(udid: str, event: dict[str, Any], reply: ReplyFn) -> None:
+def end_upload(
+    udid: str,
+    event: dict[str, Any],
+    reply: ReplyFn,
+    *,
+    session_id: str = "",
+) -> None:
     transfer_id = str(event.get("id") or "")
+    key = _upload_key(session_id, transfer_id)
     with _guard:
-        state = _uploads.pop(transfer_id, None)
+        state = _uploads.pop(key, None)
     if state is None:
         raise LookupError("未知 transfer")
-    tmp, remote, app, local, _sequence, total = state
-    tmp.close()
+    state.close()
     try:
-        if total and os.path.getsize(local) != total:
+        if state.total and os.path.getsize(state.local_path) != state.total:
             raise ValueError("文件不完整")
         _run(
             udid,
             [
-                *_fsync(app),
+                *_fsync(state.app),
                 "push",
-                f"--srcPath={local}",
-                f"--dstPath={remote}",
+                f"--srcPath={state.local_path}",
+                f"--dstPath={state.remote}",
             ],
             600,
         )
@@ -385,7 +487,7 @@ def end_upload(udid: str, event: dict[str, Any], reply: ReplyFn) -> None:
                 "t": "file.done",
                 "id": transfer_id,
                 "action": "push",
-                "remote_path": remote,
+                "remote_path": state.remote,
             }
         )
     except (OSError, RuntimeError, ValueError, LookupError) as exc:
@@ -398,21 +500,16 @@ def end_upload(udid: str, event: dict[str, Any], reply: ReplyFn) -> None:
             }
         )
     finally:
-        try:
-            os.unlink(local)
-        except OSError:
-            pass
+        state.cleanup()
 
 
-def cancel_upload(event: dict[str, Any], reply: ReplyFn) -> None:
+def cancel_upload(
+    event: dict[str, Any], reply: ReplyFn, *, session_id: str = ""
+) -> None:
     transfer_id = str(event.get("id") or "")
+    key = _upload_key(session_id, transfer_id)
     with _guard:
-        state = _uploads.pop(transfer_id, None)
+        state = _uploads.pop(key, None)
     if state is not None:
-        tmp, _remote, _app, local, _sequence, _total = state
-        tmp.close()
-        try:
-            os.unlink(local)
-        except OSError:
-            pass
+        state.cleanup()
     reply({"t": "file.cancelled", "id": transfer_id})

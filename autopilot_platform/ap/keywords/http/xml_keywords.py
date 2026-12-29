@@ -15,13 +15,33 @@ from lxml import etree
 
 from ..registry import keyword, KeywordError
 from ..context import ExecutionContext
-from ...runtime.paths import join_project, to_native
+from ...runtime.paths import resolve_keyword_file
+
+
+def _safe_xml_parser() -> etree.XMLParser:
+    return etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        load_dtd=False,
+    )
 
 
 def _to_root(xml_val: Any):
     if isinstance(xml_val, (bytes, bytearray)):
-        return etree.fromstring(xml_val)
-    return etree.fromstring(str(xml_val).encode("utf-8"))
+        return etree.fromstring(bytes(xml_val), parser=_safe_xml_parser())
+    return etree.fromstring(str(xml_val).encode("utf-8"), parser=_safe_xml_parser())
+
+
+def _resolve_xml_inout(ctx: ExecutionContext, xml: Any, kw: dict) -> tuple[str, Any]:
+    out_key = str(kw.get("_inplace_out_var") or "").strip()
+    if isinstance(xml, str) and not xml.lstrip().startswith("<"):
+        var_name = xml.strip()
+        if var_name:
+            stored = ctx.get_var(var_name)
+            if stored is not None:
+                return var_name, stored
+    return (out_key or str(xml)), xml
 
 
 def _xpath_texts(xml_val: Any, xpath: str) -> list[str]:
@@ -78,9 +98,8 @@ def _project_path(ctx: ExecutionContext) -> str:
 
 
 def _resolve_path(ctx: ExecutionContext, path: str) -> str:
-    path = to_native(path)
     base = _project_path(ctx)
-    return join_project(base, path) if base else path
+    return resolve_keyword_file(path, base)
 
 
 def _serialize(root) -> str:
@@ -175,7 +194,8 @@ def write_file(ctx: ExecutionContext, xmlStr="", destPath="", **_kw) -> None:
 @keyword("xml_set_xml_value", name="修改XML元素内容", category="Http",
          out_params=["xml"], legacy_impl="XmlKeyword:setXmlValue")
 def set_xml_value(ctx: ExecutionContext, xml="", xpath="", value="", **_kw) -> dict:
-    root = _to_root(xml)
+    out_key, raw_xml = _resolve_xml_inout(ctx, xml, _kw)
+    root = _to_root(raw_xml)
     if str(value) == "STR.Empty":
         value = ""
     el = _select_single(root, xpath)
@@ -183,14 +203,15 @@ def set_xml_value(ctx: ExecutionContext, xml="", xpath="", value="", **_kw) -> d
         raise KeywordError(f"Failed to find element with xpath<{xpath}>.")
     el.text = str(value)
     ctx.log(f"XML数据修改成功，Xpath <{xpath}>, Value <{value}>.")
-    return {xml: _serialize(root)}
+    return {out_key: _serialize(root)}
 
 
 @keyword("xml_set_xml_attr_value", name="修改XML元素属性", category="Http",
          out_params=["xml"], legacy_impl="XmlKeyword:setXmlAttrValue")
 def set_xml_attr_value(ctx: ExecutionContext, xml="", xpath="", name="", value="",
                        **_kw) -> dict:
-    root = _to_root(xml)
+    out_key, raw_xml = _resolve_xml_inout(ctx, xml, _kw)
+    root = _to_root(raw_xml)
     if str(value) == "STR.Empty":
         value = ""
     el = _select_single(root, xpath)
@@ -199,14 +220,15 @@ def set_xml_attr_value(ctx: ExecutionContext, xml="", xpath="", name="", value="
     el.set(str(name), str(value))
     ctx.log(f"XML元素属性值修改成功，Xpath <{xpath}>, Attribute Name <{name}>, "
             f"Value <{value}>.")
-    return {xml: _serialize(root)}
+    return {out_key: _serialize(root)}
 
 
 @keyword("xml_add_xml_value", name="增加XML元素节点", category="Http",
          out_params=["xml"], legacy_impl="XmlKeyword:addXmlElement")
 def add_xml_element(ctx: ExecutionContext, xml="", xpath="", position="中",
                     element="", value="", **_kw) -> dict:
-    root = _to_root(xml)
+    out_key, raw_xml = _resolve_xml_inout(ctx, xml, _kw)
+    root = _to_root(raw_xml)
     el = _select_single(root, xpath)
     if el is None:
         raise KeywordError(f"Failed to find element with xpath<{xpath}>.")
@@ -226,7 +248,7 @@ def add_xml_element(ctx: ExecutionContext, xml="", xpath="", position="中",
         el.append(new_el)
     ctx.log(f"XML数据新增成功，Xpath <{xpath}节点下>, Element <{element}>; "
             f"Value <{value}>.")
-    return {xml: _serialize(root)}
+    return {out_key: _serialize(root)}
 
 
 # --------------------------------------------------------------------------

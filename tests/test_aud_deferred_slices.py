@@ -62,7 +62,7 @@ def test_aud_deferred_adrs_exist():
     assert "DEFERRED" in adr_split
     dual = (FE_DOC / "DUAL_REPO_CONTRACT.md").read_text(encoding="utf-8")
     assert "AUD-P1-005" in dual
-    assert "autopilot-runtime" in dual
+    assert "autopilot-core" in dual
 
 
 def test_design_subrouters_mounted():

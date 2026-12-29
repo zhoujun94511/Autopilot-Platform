@@ -11,28 +11,63 @@ import zipfile
 
 import httpx
 from datetime import datetime
-from typing import TYPE_CHECKING, Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Optional
 
 from .contract import JobOut, JobResultIn, JobStatus, ReportIndex, backends_ok
 from autopilot_platform.ap.runtime.job_log import JOB_LOG_ID
+from .sandbox import job_sandbox
 
 if TYPE_CHECKING:
     from .client import PlatformClient
+
+
+def _download_to_staging(
+    download: Callable[[str, str], str], resource_id: str, *, prefix: str
+) -> tuple[str, str]:
+    staging_dir = tempfile.mkdtemp(prefix=prefix)
+    try:
+        path = download(resource_id, staging_dir)
+    except BaseException:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    return path, staging_dir
 
 
 def _resolve_project_dir(
     job: JobOut, client: Optional[PlatformClient]
 ) -> tuple[str, Optional[str], Optional[str]]:
     aid = (job.artifact_id or "").strip()
-    if aid and client is not None:
+    if aid:
+        if client is None:
+            return "", f"指定了制品 {aid}，但无法连接平台下载", None
         try:
-            dest = tempfile.mkdtemp(prefix=f"mc-art-{aid[:8]}-")
-            path = client.download_artifact(aid, dest)
+            path, dest = _download_to_staging(client.download_artifact, aid, prefix=f"mc-art-{aid[:8]}-")
             return path, None, dest
-        except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
+        except (OSError, RuntimeError, ValueError, httpx.HTTPError, zipfile.BadZipFile) as exc:
             return "", f"制品下载失败：{exc}", None
 
     project_dir = (job.project_dir or "").strip()
+    if project_dir:
+        disable_local = os.environ.get("MC_DISABLE_LOCAL_PROJECT_DIR", "").strip().lower()
+        if disable_local in ("1", "true", "yes", "on"):
+            return (
+                "",
+                "当前 Runner 已禁用本机工程目录执行（MC_DISABLE_LOCAL_PROJECT_DIR=1），请使用制品 ID",
+                None,
+            )
+        project_root_env = os.environ.get("MC_RUNNER_PROJECT_ROOT", "").strip()
+        if project_root_env:
+            root_real = Path(os.path.normcase(os.path.realpath(project_root_env)))
+            target_real_str = os.path.realpath(project_dir)
+            target_real = Path(os.path.normcase(target_real_str))
+            if not target_real.is_relative_to(root_real):
+                return (
+                    "",
+                    f"工程目录超出允许根目录范围（MC_RUNNER_PROJECT_ROOT）：{project_dir!r}",
+                    None,
+                )
+            project_dir = target_real_str
     if project_dir and os.path.isdir(project_dir):
         return project_dir, None, None
 
@@ -86,8 +121,7 @@ def _resolve_app_build_path(
     if client is None:
         return "", f"指定了应用构建 {bid}，但无法连接平台下载", None
     try:
-        dest = tempfile.mkdtemp(prefix=f"mc-app-{bid[:8]}-")
-        path = client.download_app_build(bid, dest)
+        path, dest = _download_to_staging(client.download_app_build, bid, prefix=f"mc-app-{bid[:8]}-")
         return path, None, dest
     except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
         return "", f"应用构建下载失败：{exc}", None
@@ -295,22 +329,23 @@ def execute_job(
         token = JOB_LOG_ID.set(str(job.id))
         root.addHandler(handler)
         try:
-            suite = run_project_directory(
-                project_dir,
-                mode=mode,
-                platform=job.platform or "",
-                parallel_workers=int(job.parallel_workers or 0),
-                device_udids=udids if (job.parallel or (udids and len(udids) == 1)) else (
-                    [udids[0]] if udids else None
-                ),
-                wda_bundle=job.wda_bundle or "",
-                backend_mode=job.backend_mode or "auto",
-                fault_strategy=FaultStrategy.CONTINUE,
-                base_vars=base_vars or None,
-                parallel_fault_isolation=True,
-                cancel_event=cancel_event,
-                entry_paths=entry_paths or None,
-            )
+            with job_sandbox(project_dir, app_build_path=app_path):
+                suite = run_project_directory(
+                    project_dir,
+                    mode=mode,
+                    platform=job.platform or "",
+                    parallel_workers=int(job.parallel_workers or 0),
+                    device_udids=udids if (job.parallel or (udids and len(udids) == 1)) else (
+                        [udids[0]] if udids else None
+                    ),
+                    wda_bundle=job.wda_bundle or "",
+                    backend_mode=job.backend_mode or "auto",
+                    fault_strategy=FaultStrategy.CONTINUE,
+                    base_vars=base_vars or None,
+                    parallel_fault_isolation=True,
+                    cancel_event=cancel_event,
+                    entry_paths=entry_paths or None,
+                )
         except Exception as run_err:
             lines.extend(handler.lines)
             lines.append(f"[runner] ERROR run: {run_err}")
@@ -364,11 +399,17 @@ def execute_job(
 
         cleanup.remove(report_tmp)
         failed = int(counts.get("failed", 0))
-        status = JobStatus.SUCCEEDED if failed == 0 else JobStatus.FAILED
+        total = int(counts.get("total", 0))
+        error = f"{failed} 个用例失败" if failed else None
+        if not total:
+            error = "没有执行任何用例，请检查工程目录和入口路径"
+        status = JobStatus.FAILED if error else JobStatus.SUCCEEDED
         summary = (
             f"{suite.name}: {counts.get('passed', 0)}/{counts.get('total', 0)} passed, "
             f"{suite.duration_ms}ms"
         )
+        if not total:
+            summary = f"{suite.name}: {error}"
         try:
             result_path = os.path.join(report_tmp, "result.json")
             try:
@@ -429,7 +470,7 @@ def execute_job(
         lines.append(f"[runner] done status={status.value} summary={summary}")
         return JobResultIn(
             status=status,
-            error=None if failed == 0 else f"{failed} 个用例失败",
+            error=error,
             report=ReportIndex(
                 report_path=os.path.abspath(out_path),
                 passed=int(counts.get("passed", 0)),
@@ -441,16 +482,33 @@ def execute_job(
             log="\n".join(lines) + "\n",
         )
 
-    raised: BaseException | None = None
     result: JobResultIn | None = None
     try:
         result = _run()
-    except BaseException as exc:
-        raised = exc
-    for cleanup_dir in cleanup:
-        shutil.rmtree(cleanup_dir, ignore_errors=True)
-    if raised is not None:
-        raise raised
+    finally:
+        for cleanup_dir in cleanup:
+            shutil.rmtree(cleanup_dir, ignore_errors=True)
+        try:
+            from .device_hygiene import run_post_job_cleanroom
+
+            clean_udids = [str(u).strip() for u in (job.device_udids or []) if str(u).strip()]
+            clean_pkg = str(getattr(job, "package_name", "") or "").strip()
+            clean_lines: list[str] = []
+            run_post_job_cleanroom(
+                str(job.platform or ""),
+                clean_udids,
+                package_name=clean_pkg,
+                log_fn=clean_lines.append,
+            )
+            if clean_lines:
+                lines.extend(clean_lines)
+                if result is not None:
+                    result.log = (result.log or "") + "\n".join(clean_lines) + "\n"
+        except Exception as clean_err:  # noqa: BLE001
+            warn_msg = f"[runner] WARN cleanroom: {clean_err}"
+            lines.append(warn_msg)
+            if result is not None:
+                result.log = (result.log or "") + warn_msg + "\n"
     if result is None:
         raise RuntimeError("execute_job：内部错误，无执行结果")
     return result

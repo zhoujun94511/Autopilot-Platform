@@ -2,6 +2,7 @@ import os
 # noinspection PyPackageRequirements
 import cv2  # type: ignore[import-untyped]
 import time
+import select
 import socket
 import struct
 import logging
@@ -56,7 +57,7 @@ _VIDEO_MAX_PAYLOAD = 64 * 1024 * 1024
 class Client:
     def __init__(
         self,
-        device: Optional[Union[AdbDevice, str, any]] = None,
+        device: Optional[Union[AdbDevice, str, Any]] = None,
         max_width: int = 0,
         bitrate: int = 8000000,
         max_fps: int = 0,
@@ -293,20 +294,20 @@ class Client:
         while self.alive and self.control_socket is sock:
             try:
                 head = self.__recv_exact(sock, 1)
-                if len(head) != 1:
-                    continue
+                if not head:
+                    break
                 msg_type = head[0]
 
                 if msg_type == const.DEVICE_MSG_TYPE_CLIPBOARD:
                     length_bytes = self.__recv_exact(sock, 4)
                     if len(length_bytes) != 4:
                         _log.warning("Failed to read clipboard length")
-                        continue
+                        break
                     (length,) = struct.unpack(">I", length_bytes)
                     payload = self.__recv_exact(sock, length)
                     if len(payload) != length:
                         _log.warning("Failed to read clipboard payload")
-                        continue
+                        break
                     self.__handle_device_message(msg_type, length_bytes + payload)
                     continue
 
@@ -314,7 +315,7 @@ class Client:
                     payload = self.__recv_exact(sock, 8)
                     if len(payload) != 8:
                         _log.warning("Failed to read clipboard ack payload")
-                        continue
+                        break
                     self.__handle_device_message(msg_type, payload)
                     continue
 
@@ -322,12 +323,12 @@ class Client:
                     payload = self.__recv_exact(sock, 4)
                     if len(payload) != 4:
                         _log.warning("Failed to read UHID payload header")
-                        continue
+                        break
                     uhid_id, uhid_size = struct.unpack(">HH", payload)
                     data = self.__recv_exact(sock, uhid_size)
                     if len(data) != uhid_size:
                         _log.warning("Failed to read UHID payload data")
-                        continue
+                        break
                     self.__handle_device_message(msg_type, payload + data)
                     continue
 
@@ -555,9 +556,11 @@ class Client:
         commands = [cmd for cmd in commands if cmd is not None]
 
         try:
-            self.__server_stream = self.device.shell(commands, stream=True)
+            stream = self.device.shell(commands, stream=True)
+            self.__server_stream = stream
             # Let the server bootstrap before we start connecting sockets.
-            self.__server_stream.read(10)
+            if stream is not None:
+                stream.read(10)
             _log.info(f"scrcpy server command started: {commands}")
             from .cold_start_trace import mark
 
@@ -789,8 +792,9 @@ class Client:
         # recv() chunks and delegates parsing.
 
         while self.alive and self.__video_socket is not None:
+            sock = self.__video_socket
             try:
-                chunk = self.__video_socket.recv(0x10000)
+                chunk = sock.recv(0x10000)
                 if chunk == b"":
                     _log.error("Video stream is disconnected")
                     break
@@ -827,7 +831,17 @@ class Client:
                     self.__handle_video_frame(
                         codec, frame_bytes, pts_us, is_keyframe, is_config
                     )
-            except (BlockingIOError, InvalidDataError):
+            except BlockingIOError:
+                try:
+                    readable, _, _ = select.select([sock], [], [], 0.05)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    if not self.alive:
+                        break
+                    time.sleep(0.01)
+                else:
+                    if not readable and not self.block_frame:
+                        self.__send_to_listeners(EVENT_FRAME, None)
+            except InvalidDataError:
                 time.sleep(0.01)
                 if not self.block_frame:
                     self.__send_to_listeners(EVENT_FRAME, None)
@@ -959,9 +973,9 @@ class Client:
             self.__send_to_listeners(EVENT_H264, frame_bytes, pts_us, is_keyframe)
 
         # Decode only when somebody actually needs BGR pixels.
-        packets = codec.parse(frame_bytes)
         if not self.listeners.get(EVENT_FRAME):
             return
+        packets = codec.parse(frame_bytes)
         for packet in packets:
             for frame in codec.decode(packet):
                 arr = frame.to_ndarray(format="bgr24")  # type: ignore[attr-defined]
@@ -972,23 +986,25 @@ class Client:
                 self.__send_to_listeners(EVENT_FRAME, arr)
 
     def __update_h264_bootstrap_cache(self, frame_bytes: bytes) -> None:
-        """Update cached SPS / PPS NALs by scanning the Annex-B frame bytes."""
-        n = len(frame_bytes)
+        """Update cached SPS / PPS NALs by scanning the Annex-B prefix."""
+        # SPS/PPS NALs always sit at the start of config/IDR frames; cap the
+        # scan window so 100-500KB IDRs aren't walked byte-by-byte in Python.
+        scan_limit = min(len(frame_bytes), 512)
         i = 0
         starts = []
-        while i + 3 <= n:
+        while i + 3 <= scan_limit:
             if frame_bytes[i] == 0 and frame_bytes[i + 1] == 0:
                 if frame_bytes[i + 2] == 1:
                     starts.append(i + 3)
                     i += 3
                     continue
-                if i + 4 <= n and frame_bytes[i + 2] == 0 and frame_bytes[i + 3] == 1:
+                if i + 4 <= scan_limit and frame_bytes[i + 2] == 0 and frame_bytes[i + 3] == 1:
                     starts.append(i + 4)
                     i += 4
                     continue
             i += 1
         for idx, payload_start in enumerate(starts):
-            end = starts[idx + 1] - 3 if idx + 1 < len(starts) else n
+            end = starts[idx + 1] - 3 if idx + 1 < len(starts) else scan_limit
             # Trim trailing zero bytes that precede the next start code.
             while end > payload_start and frame_bytes[end - 1] == 0:
                 end -= 1
@@ -1000,6 +1016,8 @@ class Client:
                 self._last_sps_nal = nal
             elif t == 8:
                 self._last_pps_nal = nal
+            elif t not in (6, 9):
+                break
 
     def get_h264_bootstrap(self) -> Optional[bytes]:
         """Annex-B blob (SPS + PPS + last IDR frame) for late-joining peers.

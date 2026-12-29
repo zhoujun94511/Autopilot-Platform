@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import { apiErrorMessage, parseApiError, sessionFetch } from "../api";
+import { useVirtualLines } from "../composables/useVirtualLines";
 import ApModal from "./ApModal.vue";
 
 const props = defineProps<{ jobId: string }>();
@@ -32,15 +33,36 @@ const emptyLabel = computed(() => {
   return stateLabel.value;
 });
 
+const LOG_ROW_HEIGHT = 20;
+const logLines = computed<string[]>(() => {
+  if (!logText.value) return [];
+  return logText.value.split(/\r?\n/);
+});
+
+const {
+  startIndex,
+  visibleItems: visibleLogLines,
+  topSpacerHeight,
+  bottomSpacerHeight,
+  onScroll: onVirtualScroll,
+  scrollToBottom: virtualScrollToBottom,
+} = useVirtualLines({
+  items: logLines,
+  containerRef: preEl,
+  rowHeight: LOG_ROW_HEIGHT,
+  overscan: 20,
+  defaultViewportHeight: 560,
+});
+
 function scrollToBottom() {
   void nextTick(() => {
-    const el = preEl.value;
-    if (!el || !following.value) return;
-    el.scrollTop = el.scrollHeight;
+    if (!following.value) return;
+    virtualScrollToBottom();
   });
 }
 
 function onLogScroll() {
+  onVirtualScroll();
   const el = preEl.value;
   if (el && el.scrollHeight - el.scrollTop - el.clientHeight > 24) following.value = false;
 }
@@ -98,13 +120,24 @@ watch([() => props.jobId, retry], async ([jobId], _previous, onCleanup) => {
       errorCount = 0;
       state.value = "streaming";
     };
-    source.onmessage = (event) => {
+    function consumeLog(event: MessageEvent, reset: boolean) {
       if (signal.aborted) return;
       try {
-        const data = JSON.parse(event.data) as { offset?: number; text?: string };
+        const data = JSON.parse(event.data) as { start?: number; offset?: number; text?: string };
         const offset = Number(data.offset);
-        if (!data.text || !Number.isFinite(offset) || offset <= loadedBytes) return;
-        logText.value = (logText.value + data.text).slice(-MAX_LOG_CHARS);
+        if (typeof data.text !== "string" || !Number.isSafeInteger(offset) || offset < 0) return;
+        if (reset) {
+          logText.value = data.text.slice(-MAX_LOG_CHARS);
+        } else {
+          if (offset <= loadedBytes) return;
+          if (data.start !== undefined && data.start !== loadedBytes) {
+            // An unexpected byte range needs a fresh snapshot to avoid duplicating or skipping text.
+            source?.close();
+            retry.value++;
+            return;
+          }
+          logText.value = (logText.value + data.text).slice(-MAX_LOG_CHARS);
+        }
         loadedBytes = offset;
         errorCount = 0;
         state.value = "streaming";
@@ -113,7 +146,9 @@ watch([() => props.jobId, retry], async ([jobId], _previous, onCleanup) => {
       } catch {
         // 继续读取后续可解析的日志事件。
       }
-    };
+    }
+    source.onmessage = (event) => consumeLog(event, false);
+    source.addEventListener("reset", (event) => consumeLog(event as MessageEvent, true));
     source.addEventListener("end", () => {
       if (signal.aborted) return;
       state.value = "ended";
@@ -145,14 +180,36 @@ watch([() => props.jobId, retry], async ([jobId], _previous, onCleanup) => {
       <span v-if="newLog && !following" class="log-new">有新日志</span>
     </div>
     <p v-if="error" class="msg bad" role="alert">{{ error }}</p>
-    <pre
+    <div
       ref="preEl"
       class="log-viewer-body"
       tabindex="0"
+      role="log"
       aria-label="日志内容"
       :aria-busy="state === 'loading'"
       @scroll="onLogScroll"
-    >{{ logText || emptyLabel }}</pre>
+    >
+      <div v-if="!logLines.length" class="log-viewer-empty">{{ emptyLabel }}</div>
+      <template v-else>
+        <div
+          v-if="topSpacerHeight > 0"
+          class="log-viewer-spacer"
+          :style="{ height: `${topSpacerHeight}px` }"
+          aria-hidden="true"
+        ></div>
+        <div
+          v-for="(line, idx) in visibleLogLines"
+          :key="startIndex + idx"
+          class="log-viewer-line"
+        >{{ line || "\u00a0" }}</div>
+        <div
+          v-if="bottomSpacerHeight > 0"
+          class="log-viewer-spacer"
+          :style="{ height: `${bottomSpacerHeight}px` }"
+          aria-hidden="true"
+        ></div>
+      </template>
+    </div>
     <template #actions>
       <button v-if="state === 'error'" type="button" class="small" @click="retry++">重新连接</button>
       <button type="button" class="small" :aria-pressed="following" @click="toggleFollow">
@@ -190,7 +247,20 @@ watch([() => props.jobId, retry], async ([jobId], _previous, onCleanup) => {
   background: var(--log-screen);
   color: var(--log-fg);
   font: var(--font-size-meta)/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.log-viewer-empty {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.log-viewer-line {
+  height: 20px;
+  line-height: 20px;
+  white-space: pre;
+}
+
+.log-viewer-spacer {
+  flex-shrink: 0;
 }
 </style>

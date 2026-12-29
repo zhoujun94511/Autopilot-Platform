@@ -1,5 +1,6 @@
 import functools
 import logging
+import re
 import struct
 import threading
 import time
@@ -47,10 +48,15 @@ def inject(control_type: int):
             package = struct.pack(">B", control_type) + f(self, *args, **kwargs)
             if self.parent.control_socket is not None:
                 with self.parent.control_socket_lock:
-                    self.parent.control_socket.send(package)
+                    sock = self.parent.control_socket
+                    if sock is not None:
+                        sock.sendall(package)
             return package
         return inner
     return wrapper
+
+_SHELL_TEXT_META_RE = re.compile(r"[;&|$`<>\n\r\x00]")
+
 
 class ControlSender:
     def __init__(self, parent):
@@ -64,7 +70,10 @@ class ControlSender:
         return True
 
     def _shell_text(self, text: str):
-        escaped = text.replace(" ", "%s")
+        raw = "" if text is None else str(text)
+        if _SHELL_TEXT_META_RE.search(raw):
+            raise ValueError("adb input text contains forbidden shell metacharacters")
+        escaped = raw.replace(" ", "%s")
         return self._shell("input", "text", escaped)
 
     @inject(const.TYPE_INJECT_KEYCODE)
@@ -169,9 +178,12 @@ class ControlSender:
         if s is None:
             return ""
         with self.parent.control_socket_lock:
+            sock = self.parent.control_socket
+            if sock is None:
+                return ""
             self.parent.clipboard_event.clear()
             package = struct.pack(">BB", const.TYPE_GET_CLIPBOARD, 0)
-            s.send(package)
+            sock.sendall(package)
         if self.parent.clipboard_event.wait(self.parent.connection_timeout / 1000.0):
             return self.parent.clipboard_text or ""
         return ""
@@ -185,7 +197,10 @@ class ControlSender:
             self.parent.clipboard_ack_event.clear()
             self.parent.clipboard_ack_sequence = const.SEQUENCE_INVALID
         with self.parent.control_socket_lock:
-            self.parent.control_socket.send(payload)
+            sock = self.parent.control_socket
+            if sock is None:
+                return False
+            sock.sendall(payload)
         if sequence != const.SEQUENCE_INVALID:
             if not self.parent.clipboard_ack_event.wait(self.parent.connection_timeout / 1000.0):
                 return False

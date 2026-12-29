@@ -123,16 +123,25 @@ def run_project_directory(
     parallel_fault_isolation: bool = True,
     entry_paths: Optional[list[str]] = None,
 ) -> SuiteResult:
+    from ..suite import load_entry_cases_with_plan_options
+
     paths = [p for p in (entry_paths or []) if (p or "").strip()]
+    vars_ = dict(base_vars or {})
+    vars_.setdefault("__project_path__", directory)
+    plan_fault_times = 0
     if paths:
-        cases = load_entry_cases(directory, paths)
+        cases, vars_, plan_fault_times = load_entry_cases_with_plan_options(
+            directory, paths, vars_
+        )
     else:
-        cases = [_load_case(p) for p in discover_cases(directory)]
+        cases = [
+            tc
+            for tc in (_load_case(p) for p in discover_cases(directory))
+            if getattr(tc, "is_execute", True)
+        ]
     maps = [_load_map(p) for p in discover_maps(directory)]
     store = discover_keywords(directory)
     name = os.path.basename(directory.rstrip("/\\")) or "Suite"
-    vars_ = dict(base_vars or {})
-    vars_.setdefault("__project_path__", directory)
     return run_suite(
         cases,
         name=name,
@@ -151,4 +160,5 @@ def run_project_directory(
         on_step=on_step,
         on_case=on_case,
         parallel_fault_isolation=parallel_fault_isolation,
+        fault_times=plan_fault_times,
     )

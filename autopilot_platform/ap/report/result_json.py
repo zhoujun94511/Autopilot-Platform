@@ -22,6 +22,7 @@ def write_result_json(
     total: int,
     duration_ms: int,
     cancelled: int = 0,
+    flaky: int | None = None,
     summary: str = "",
     artifact_id: str = "",
     app_build_id: str = "",
@@ -34,7 +35,23 @@ def write_result_json(
     cases: list[dict[str, Any]] | None = None,
     runtime_version: str = "",
 ) -> str:
-    payload = {
+    flaky_count = (
+        int(flaky)
+        if flaky is not None
+        else sum(1 for c in (cases or []) if isinstance(c, dict) and bool(c.get("flaky", False)))
+    )
+    suite_data: dict[str, Any] = {
+        "name": suite_name,
+        "passed": int(passed),
+        "failed": int(failed),
+        "flaky": flaky_count,
+        "total": int(total),
+        "duration_ms": int(duration_ms),
+        "summary": summary,
+    }
+    if cancelled:
+        suite_data["cancelled"] = int(cancelled)
+    payload: dict[str, Any] = {
         "schema_version": "1.0",
         "job_id": job_id,
         "execution_id": job_id,
@@ -50,21 +67,12 @@ def write_result_json(
             "device_udids": list(device_udids or []),
             "runner_id": runner_id or None,
         },
-        "suite": {
-            "name": suite_name,
-            "passed": int(passed),
-            "failed": int(failed),
-            "total": int(total),
-            "duration_ms": int(duration_ms),
-            "summary": summary,
-        },
+        "suite": suite_data,
         "cases": list(cases or []),
         "attachments": _attachments_from_cases(cases or []),
         "html_report_path": html_report_path or None,
     }
-    clean = {k: v for k, v in payload.items() if v is not None}
-    if cancelled:
-        clean["suite"]["cancelled"] = int(cancelled)
+    clean: dict[str, Any] = {k: v for k, v in payload.items() if v is not None}
     clean["environment"] = {
         k: v for k, v in payload["environment"].items() if v not in (None, [])
     }
@@ -122,7 +130,7 @@ def _trace_fields_from_path(source_path: str) -> dict[str, str]:
     if not isinstance(data, dict):
         return {}
     out: dict[str, str] = {}
-    for key in ("logical_case_id", "automation_case_id", "case_key"):
+    for key in ("logical_case_id", "automation_case_id", "case_key", "revision_id"):
         val = str(data.get(key) or "").strip()
         if val:
             out[key] = val
@@ -211,7 +219,7 @@ def _upgrade_verification_from_following(
                         row["verification_status"] = "failed"
                 break
             if not (_is_verify_keyword(kid) or _is_verify_keyword(rkw)):
-                continue
+                break
             if str(getattr(nxt, "status", "") or "") == "PASS":
                 row["verification_status"] = "passed"
             elif str(getattr(nxt, "status", "") or "") == "FAIL":
@@ -233,15 +241,22 @@ def _case_item_from_result(rr: Any, *, root: str) -> dict[str, Any]:
     """单条 CaseResult → result.v1 case 对象。"""
     cancelled = bool(getattr(rr, "is_cancelled", getattr(rr, "cancelled", False)))
     status = "passed" if bool(getattr(rr, "passed", False)) else "failed"
+    flaky = bool(getattr(rr, "flaky", False))
+    retry_count = int(getattr(rr, "retry_count", 0) or 0)
+    attempts = list(getattr(rr, "attempts", None) or [])
     item: dict[str, Any] = {
         "name": str(getattr(rr, "case_name", "") or ""),
         "status": "cancelled" if cancelled else status,
         "duration_ms": int(getattr(rr, "duration_ms", 0) or 0),
+        "flaky": flaky,
+        "retry_count": retry_count,
+        "attempts": attempts,
     }
     src = str(getattr(rr, "source_path", "") or "").strip()
     if src:
         item["relative_path"] = _case_relative_path(src, root)
-        item.update(_trace_fields_from_path(src))
+    trace = getattr(rr, "source_trace", None)
+    item.update(trace if isinstance(trace, dict) else _trace_fields_from_path(src))
     # 首个 FAIL 摘要 + intent 步进
     raw_steps = list(getattr(rr, "results", None) or [])
     step_rows: list[dict[str, Any]] = []
@@ -311,7 +326,10 @@ def _case_item_from_result(rr: Any, *, root: str) -> dict[str, Any]:
             row["error_message"] = msg[:500]
             if "error_message" not in item:
                 item["error_message"] = msg[:500]
-        if iid or hit or row["status"] in ("FAIL", "CANCEL") or http_url or http_status:
+        expected = str(getattr(sr, "expected_result", "") or "")
+        if expected:
+            row["expected_result"] = expected
+        if iid or hit or expected or row["status"] in ("FAIL", "CANCEL") or http_url or http_status:
             step_rows.append(row)
             row_indices.append(idx)
     if step_rows:
@@ -325,7 +343,7 @@ def _case_item_from_result(rr: Any, *, root: str) -> dict[str, Any]:
         from ..mgmt.binding_coverage import status_for_passed_case
         from ..mgmt.case_trace import has_mapping_required
 
-        mapping_required = has_mapping_required(src)
+        mapping_required = has_mapping_required(src) or any(row.get("fail_reason") == "manual_expectation" for row in step_rows)
         item["mapping_required"] = mapping_required
         if bool(getattr(rr, "passed", False)):
             evidence = status_for_passed_case(
@@ -334,8 +352,8 @@ def _case_item_from_result(rr: Any, *, root: str) -> dict[str, Any]:
                 project_dir=root or None,
             )
             # B1：存在未验证 Intent 动作时不晋升 EXECUTABLE
-            if evidence in ("EXECUTABLE", "BINDING_PARTIAL") and _has_missing_verification(
-                step_rows
+            if evidence in ("EXECUTABLE", "BINDING_PARTIAL") and has_missing_verification(
+                step_rows, getattr(rr, "expected_results", ())
             ):
                 evidence = "PENDING_VERIFY"
             item["automation_status_evidence"] = evidence
@@ -364,17 +382,23 @@ def cases_from_suite(suite: Any, *, project_dir: str = "") -> list[dict[str, Any
     ]
 
 
-def _has_missing_verification(step_rows: list[dict[str, Any]]) -> bool:
-    for row in step_rows or []:
+def has_missing_verification(step_rows: list[dict[str, Any]], expected_results=()) -> bool:
+    """An explicit expectation needs both an executed step and its successful check."""
+    remaining = {text.strip() for text in expected_results or () if isinstance(text, str) and text.strip()}
+    for row in step_rows or ():
         if not isinstance(row, dict):
             continue
-        if not (row.get("intent_id") or row.get("binding_hit")):
-            continue
-        if str(row.get("status") or "") != "PASS":
-            continue
-        if str(row.get("verification_status") or "") == "missing":
+        status = str(row.get("status") or "").strip().lower()
+        passed = status in ("pass", "passed", "ok", "success", "succeeded")
+        verification = str(row.get("verification_status") or "").strip().lower()
+        expected = str(row.get("expected_result") or "").strip()
+        if expected:
+            if not passed or verification != "passed":
+                return True
+            remaining.discard(expected)
+        elif passed and verification == "missing" and (row.get("intent_id") or row.get("binding_hit")):
             return True
-    return False
+    return bool(remaining)
 
 
 def default_result_json_path(project_dir: str, html_path: str = "") -> str:

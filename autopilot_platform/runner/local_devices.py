@@ -10,8 +10,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from .ios_marketing import marketing_name
 
@@ -35,6 +37,21 @@ class LocalDevice:
     backends: tuple[str, ...] = ()
     health_note: str = ""
     labels: tuple[str, ...] = field(default_factory=tuple)
+    health: dict[str, Any] = field(default_factory=dict, hash=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "udid": self.udid,
+            "platform": self.platform,
+            "name": self.name,
+            "model": self.model,
+            "os_version": self.os_version,
+            "state": self.state,
+            "backends": list(self.backends),
+            "health_note": self.health_note,
+            "labels": list(self.labels),
+            "health": dict(self.health or {}),
+        }
 
 
 def _parse_adb_devices(text: str) -> list[tuple[str, str]]:
@@ -50,14 +67,37 @@ def _parse_adb_devices(text: str) -> list[tuple[str, str]]:
 
 
 def _adb_bin() -> str | None:
-    return shutil.which("adb")
+    found = shutil.which("adb")
+    if found:
+        return found
+    try:
+        from autopilot_platform.ap.mobile.adb import ensure_adb
+
+        bundled = ensure_adb()
+        if bundled is not None:
+            return str(bundled)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def _win_no_window_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        return {"creationflags": int(flag)}
+    return {}
 
 
 def _run_adb(args: list[str], timeout: int = 30) -> str:
     exe = _adb_bin()
     if not exe:
         raise RuntimeError("adb not found on PATH")
-    proc = subprocess.run([exe, *args], capture_output=True, timeout=timeout)
+    proc = subprocess.run(
+        [exe, *args],
+        capture_output=True,
+        timeout=timeout,
+        **_win_no_window_kwargs(),
+    )
     out = proc.stdout.decode("utf-8", "replace")
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace")
@@ -104,7 +144,55 @@ def android_friendly_name(brand: str, model: str, market: str, product: str) -> 
     return model or product or brand
 
 
+_ANDROID_PROPS_CACHE: dict[str, tuple[float, tuple[str, str, str]]] = {}
+_ANDROID_HEALTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_ANDROID_PROPS_LOCK = threading.Lock()
+_ANDROID_PROPS_TTL_S = 60.0
+_ANDROID_HEALTH_TTL_S = 60.0
+_PLAYWRIGHT_CACHE: tuple[float, bool] | None = None
+_PLAYWRIGHT_CACHE_TTL_S = 300.0
+
+_BATTERY_LEVEL_RE = re.compile(r"^\s*level:\s*(\d+)\s*$", re.MULTILINE)
+_BATTERY_TEMP_RE = re.compile(r"^\s*temperature:\s*(-?\d+)\s*$", re.MULTILINE)
+
+
+def reset_android_props_cache() -> None:
+    """测试用：清空 Android getprop 与健康遥测缓存。"""
+    with _ANDROID_PROPS_LOCK:
+        _ANDROID_PROPS_CACHE.clear()
+        _ANDROID_HEALTH_CACHE.clear()
+
+
+def _android_health(serial: str) -> dict[str, Any]:
+    """轻量探测 Android 电量与电池温度（60s TTL 缓存，失败不影响设备枚举）。"""
+    now = time.monotonic()
+    with _ANDROID_PROPS_LOCK:
+        cached = _ANDROID_HEALTH_CACHE.get(serial)
+    if cached is not None and (now - cached[0]) < _ANDROID_HEALTH_TTL_S:
+        return dict(cached[1])
+    try:
+        raw = _run_adb(["-s", serial, "shell", "dumpsys", "battery"]) or ""
+        health: dict[str, Any] = {}
+        lvl_m = _BATTERY_LEVEL_RE.search(raw)
+        if lvl_m is not None:
+            health["battery_level"] = int(lvl_m.group(1))
+        temp_m = _BATTERY_TEMP_RE.search(raw)
+        if temp_m is not None:
+            health["battery_temp_c"] = round(int(temp_m.group(1)) / 10.0, 1)
+        if health:
+            with _ANDROID_PROPS_LOCK:
+                _ANDROID_HEALTH_CACHE[serial] = (now, dict(health))
+        return health
+    except (OSError, RuntimeError, TypeError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
 def _android_props(serial: str) -> tuple[str, str, str]:
+    now = time.monotonic()
+    with _ANDROID_PROPS_LOCK:
+        cached = _ANDROID_PROPS_CACHE.get(serial)
+    if cached is not None and (now - cached[0]) < _ANDROID_PROPS_TTL_S:
+        return cached[1]
     try:
         def _prop(key: str) -> str:
             try:
@@ -118,7 +206,11 @@ def _android_props(serial: str) -> tuple[str, str, str]:
         market = _prop("ro.product.marketname")
         product = _prop("ro.product.name")
         name = android_friendly_name(brand, model, market, product)
-        return name, model, ver
+        result = (name, model, ver)
+        if name or model or ver:
+            with _ANDROID_PROPS_LOCK:
+                _ANDROID_PROPS_CACHE[serial] = (now, result)
+        return result
     except (OSError, RuntimeError, TypeError, ValueError):
         return "", "", ""
 
@@ -217,27 +309,34 @@ def _has_playwright() -> bool:
 
     MC_RUNNER_WEB_PLAYWRIGHT=1/0 可强制开启/关闭 Runner 上报 web-playwright 能力。
     """
+    global _PLAYWRIGHT_CACHE
     forced = os.environ.get("MC_RUNNER_WEB_PLAYWRIGHT", "").strip().lower()
     if forced in ("1", "true", "yes", "on"):
         return True
     if forced in ("0", "false", "no", "off"):
         return False
+    now = time.monotonic()
+    cached = _PLAYWRIGHT_CACHE
+    if cached is not None and (now - cached[0]) < _PLAYWRIGHT_CACHE_TTL_S:
+        return cached[1]
+    result = False
     try:
         import importlib.util
 
-        if importlib.util.find_spec("playwright") is None:
-            return False
-        # noinspection PyPackageRequirements
-        from playwright.sync_api import sync_playwright  # type: ignore[import-untyped]
+        if importlib.util.find_spec("playwright") is not None:
+            # noinspection PyPackageRequirements
+            from playwright.sync_api import sync_playwright  # type: ignore[import-untyped]
 
-        pw = sync_playwright().start()
-        try:
-            exe = pw.chromium.executable_path
-            return bool(exe and os.path.isfile(exe))
-        finally:
-            pw.stop()
+            pw = sync_playwright().start()
+            try:
+                exe = pw.chromium.executable_path
+                result = bool(exe and os.path.isfile(exe))
+            finally:
+                pw.stop()
     except (ImportError, OSError, RuntimeError, TypeError, ValueError):
-        return False
+        result = False
+    _PLAYWRIGHT_CACHE = (now, result)
+    return result
 
 
 def _has_aiortc() -> bool:
@@ -282,10 +381,18 @@ def list_android_devices() -> list[LocalDevice]:
     except (OSError, RuntimeError, TypeError, ValueError):
         return []
 
+    connected_serials = {serial for serial, adb_state in rows if adb_state == "device"}
+    with _ANDROID_PROPS_LOCK:
+        for stale in [s for s in _ANDROID_PROPS_CACHE if s not in connected_serials]:
+            _ANDROID_PROPS_CACHE.pop(stale, None)
+        for stale in [s for s in _ANDROID_HEALTH_CACHE if s not in connected_serials]:
+            _ANDROID_HEALTH_CACHE.pop(stale, None)
+
     out: list[LocalDevice] = []
     for serial, adb_state in rows:
         if adb_state == "device":
             name, model, ver = _android_props(serial)
+            health = _android_health(serial)
             out.append(
                 LocalDevice(
                     udid=serial,
@@ -295,6 +402,7 @@ def list_android_devices() -> list[LocalDevice]:
                     os_version=ver,
                     state="ready",
                     backends=android_backends or ("android-appium",),
+                    health=health,
                 )
             )
         elif adb_state == "unauthorized":
@@ -371,7 +479,7 @@ async def _ios_identity_via_lockdown_async(udid: str) -> tuple[str, str, str] | 
             value = await value
         return str(value or "").strip()
 
-    created = create_using_usbmux(serial=udid or None)
+    created: Any = create_using_usbmux(serial=udid or None)
     if hasattr(created, "__await__"):
         created = await created
     if hasattr(created, "__aenter__"):
@@ -408,6 +516,7 @@ def _ios_identity_via_goios(udid: str) -> tuple[str, str, str] | None:
             capture_output=True,
             timeout=15,
             env=_cli_env(),
+            **_win_no_window_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -510,6 +619,7 @@ def _list_ios_via_pymobiledevice3() -> list[LocalDevice]:
             capture_output=True,
             timeout=30,
             env=_cli_env(),
+            **_win_no_window_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -593,7 +703,12 @@ def _list_ios_via_goios() -> list[LocalDevice]:
         return []
     try:
         # 禁止 text=True：Windows GBK 控制台遇到 UTF-8 中文会炸
-        r = subprocess.run([exe, "list"], capture_output=True, timeout=30)
+        r = subprocess.run(
+            [exe, "list"],
+            capture_output=True,
+            timeout=30,
+            **_win_no_window_kwargs(),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return []
     if r.returncode != 0 and not (r.stdout or r.stderr):
@@ -608,8 +723,8 @@ def list_ios_devices() -> list[LocalDevice]:
     host_backends = _host_backends()
     ios_backends = tuple(b for b in host_backends if b.startswith("ios-"))
     raw = (
-        _list_ios_via_pymobiledevice3()
-        or _list_ios_via_usbmux_inproc()
+        _list_ios_via_usbmux_inproc()
+        or _list_ios_via_pymobiledevice3()
         or _list_ios_via_goios()
     )
     out: list[LocalDevice] = []

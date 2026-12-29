@@ -1,0 +1,124 @@
+# Production reference stack: AutoPilot Platform + PostgreSQL 16 + MinIO + Coturn
+# Usage:
+#   1. Prepare .env based on deploy/production.env.example (set strong secrets!)
+#   2. docker compose -f deploy/docker-compose.yml up -d --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-autopilot}
+      POSTGRES_USER: ${POSTGRES_USER:-autopilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_postgres_password}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-autopilot} -d ${POSTGRES_DB:-autopilot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  minio:
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-autopilot}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-CHANGE_ME_minio_password}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  coturn:
+    image: coturn/coturn:4.6.3-r3
+    restart: unless-stopped
+    command:
+      - --config=/etc/coturn/turnserver.conf
+      - --realm=${MC_TURN_REALM:-autopilot.example.com}
+      - --static-auth-secret=${MC_TURN_SECRET:-CHANGE_ME_turn_secret_at_least_32_bytes}
+      - --external-ip=${TURN_EXTERNAL_IP:-127.0.0.1}
+      - --min-port=${TURN_MIN_PORT:-49160}
+      - --max-port=${TURN_MAX_PORT:-49200}
+    ports:
+      - "3478:3478/tcp"
+      - "3478:3478/udp"
+      - "5349:5349/tcp"
+      - "49160-49200:49160-49200/udp"
+    volumes:
+      - ./docker/coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./docker/coturn/certs:/etc/coturn/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "turnutils_stunclient 127.0.0.1 -p 3478 >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  platform:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      MC_ENV: ${MC_ENV:-production}
+      MC_HOST: "0.0.0.0"
+      MC_PORT: "8000"
+      MC_PLATFORM_URL: ${MC_PLATFORM_URL:-https://autopilot.example.com}
+      MC_CORS_ORIGINS: ${MC_CORS_ORIGINS:-https://autopilot.example.com}
+      MC_BEHIND_HTTPS_PROXY: ${MC_BEHIND_HTTPS_PROXY:-1}
+      MC_COOKIE_SECURE: ${MC_COOKIE_SECURE:-1}
+      MC_API_TOKEN: ${MC_API_TOKEN:?MC_API_TOKEN is required}
+      MC_ADMIN_API_TOKEN: ${MC_ADMIN_API_TOKEN:?MC_ADMIN_API_TOKEN is required}
+      MC_JWT_SECRET: ${MC_JWT_SECRET:?MC_JWT_SECRET is required}
+      MC_ADMIN_USER: ${MC_ADMIN_USER:-platform-admin}
+      MC_ADMIN_PASSWORD: ${MC_ADMIN_PASSWORD:?MC_ADMIN_PASSWORD is required}
+      MC_CONFIG_SECRET: ${MC_CONFIG_SECRET:-}
+      MC_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-autopilot}:${POSTGRES_PASSWORD:-CHANGE_ME_postgres_password}@postgres:5432/${POSTGRES_DB:-autopilot}
+      MC_DB_POOL_SIZE: ${MC_DB_POOL_SIZE:-10}
+      MC_DB_MAX_OVERFLOW: ${MC_DB_MAX_OVERFLOW:-20}
+      MC_DB_POOL_RECYCLE: ${MC_DB_POOL_RECYCLE:-1800}
+      MC_DB_POOL_TIMEOUT: ${MC_DB_POOL_TIMEOUT:-30}
+      MC_STORAGE: ${MC_STORAGE:-s3}
+      MC_S3_BUCKET: ${MC_S3_BUCKET:-autopilot-artifacts}
+      MC_S3_PREFIX: ${MC_S3_PREFIX:-mc-artifacts/}
+      MC_S3_ENDPOINT_URL: ${MC_S3_ENDPOINT_URL:-http://minio:9000}
+      MC_S3_REGION: ${MC_S3_REGION:-us-east-1}
+      MC_S3_CACHE_MAX_MB: ${MC_S3_CACHE_MAX_MB:-2048}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-autopilot}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-CHANGE_ME_minio_password}
+      MC_TURN_ENABLED: ${MC_TURN_ENABLED:-1}
+      MC_TURN_REALM: ${MC_TURN_REALM:-autopilot.example.com}
+      MC_TURN_URLS: ${MC_TURN_URLS:-stun:turn.example.com:3478,turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp}
+      MC_TURN_SECRET: ${MC_TURN_SECRET:-CHANGE_ME_turn_secret_at_least_32_bytes}
+    volumes:
+      - platform_data:/var/lib/autopilot-platform
+      - platform_logs:/var/log/autopilot-platform
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3); code = r.status; r.close(); sys.exit(0 if code == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  pg_data:
+  minio_data:
+  platform_data:
+  platform_logs:

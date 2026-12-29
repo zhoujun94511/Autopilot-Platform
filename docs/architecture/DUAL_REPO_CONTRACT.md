@@ -1,8 +1,8 @@
 # IDE ↔ Platform 双仓代码边界与契约
 
 > **适用仓库**  
-> - IDE：兄弟仓 `AutoPilot`（包 `autopilot/`）  
-> - Platform：本仓 `Autopilot-Platform`（执行切片 `autopilot_platform/ap/`，服务端 `platform/`）  
+> - IDE：本仓 `AutoPilot`（包 `autopilot/`）  
+> - Platform：兄弟仓 `Autopilot-Platform`（执行切片 `autopilot_platform/ap/`，服务端 `platform/`）  
 >
 > **本文目标**：明确「必须同构维护」与「允许分叉维护」的边界、公开契约与扩展流程，避免后续改动把一边当真源单向覆盖另一边。  
 > **门禁脚本**：`tools/check_dual_repo_contract.py`（IDE 仓）；测试：`tests/test_dual_repo_contract.py`。
@@ -59,20 +59,23 @@ IDE 编辑 / Binding / 本地跑
 - 长期不以「再复制一套引擎」为产品策略；漂移靠契约 + 门禁收敛。  
 - Platform **服务端**业务（`platform/`）不进 `ap/`；IDE **UI**（`autopilot/ui/`）不进 `ap/`。
 
-### 1.4 AUD-P1-005：共享执行核包路线图（暂不落地 wheel）
+### 1.4 AUD-P1-005：共享执行核包 `autopilot-core` 路线图（构建/冒烟/切包工具已就绪）
 
-**现状（已验证）**：双仓字节同构 + `check_dual_repo_contract.py` 门禁；关键路径 MATCH。
+**现状（已验证）**：
+- 双仓契约门禁 `check_dual_repo_contract.py`（18/18 OK），`ap/` 中 **169/183（92.3%）** 文件已字节一致，仅剩 14 个刻意边界分叉；
+- 无头打包配置 [pyproject.core.toml](../../pyproject.core.toml)（已拆出 `[mobile]` extra）、构建/无头冒烟脚本 [build_core_wheel.py](../../tools/build_core_wheel.py)（已接入 PR CI `build-core-wheel` Job）与切包脚本 [cutover_to_core_wheel.py](../../tools/cutover_to_core_wheel.py) 均已落地实测通过；
+- 详细切包步骤、23→14 分叉清单、`sys.meta_path` 兼容垫片与回滚方案见 [CORE_PACKAGE_MIGRATION.md](./CORE_PACKAGE_MIGRATION.md)。
 
-**目标态**：发布单一 `autopilot-runtime`（或同名）wheel，IDE / Platform Runner 均依赖该包，**禁止**再维护第二份执行核拷贝。
+**目标态**：发布单一版本化 `autopilot-core` wheel，Platform Runner 直接依赖该包并用 `sys.meta_path` 垫片承接存量 `autopilot_platform.ap.*` 导入，退役第二份执行核拷贝。
 
-**过渡策略（当前强制）**：
+**过渡策略（切包发版前强制）**：
 
-1. 继续以 IDE `autopilot/` 与 Platform `ap/` **字节一致**为唯一合法状态；改一边必须同步另一边。  
-2. 新执行核文件进入同构清单前，先更新本文 §2 与门禁脚本。  
-3. **本阶段不切** monorepo / 私有 PyPI；切包条件：门禁绿 ≥ 1 个发布周期 + Runner 安装路径验证 + 无紧急热修依赖双拷贝。  
-4. 切包后：`ap/` 变为 thin re-export 或直接依赖外部包；门禁改为「版本钉 + ABI 探针」。
+1. 继续以 IDE `autopilot/` 与 Platform `ap/` **字节一致**为唯一合法状态；改一边必须同步另一边。
+2. 新执行核文件进入同构清单前，先更新本文 §2 与门禁脚本。
+3. 切包前先在两仓打基线标签 `pre-core-wheel-ide` / `pre-core-wheel-platform`，在独立分支执行 `python tools/cutover_to_core_wheel.py --apply` 并跑通全量测试。
+4. 切包稳定运行 1 个发布周期后，精简 `check_dual_repo_contract.py` 为「版本窗 + Schema + `build_core_wheel.py --smoke` + 安全语义探针」。
 
-**非目标**：把 `platform/` 服务端或 `ui/` 塞进 runtime 包。
+**非目标**：把 `platform/` 服务端或 `ui/` 塞进 `autopilot-core` 包。
 
 **相邻预留（非本 AUD）**：设备机 Runner 安装面削瘦 / 可选独立 `autopilot-runner` 包见 Platform `docs/managementconsole-split.md`；与「执行核切 wheel」分开，本阶段同样不落地。
 
@@ -96,6 +99,7 @@ IDE 编辑 / Binding / 本地跑
 | `runtime/device_runtime.py` | UDID 粘滞运行时 |
 | `runtime/device_session.py` | 每设备 Appium/UIA2/WDA 注入 |
 | `runtime/device_pool.py` | |
+| `runtime/job_log.py` | 并发 Job 日志 ContextVar |
 | `keywords/mobile/appium_server.py` | 按端口隔离的 Appium 进程池 |
 
 ### 2.2 Intent 栈

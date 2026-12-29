@@ -12,8 +12,22 @@ from typing import Iterator
 from autopilot_platform.appparse.errors import PackageError
 
 from .adb import run_adb
+from ..runtime.safe_zip import safe_extractall
 
 ANDROID_PACKAGE_SUFFIXES = (".apk", ".apex", ".xapk")
+DEFAULT_XAPK_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+
+
+def _xapk_max_bytes() -> int:
+    raw = (os.environ.get("AP_XAPK_MAX_BYTES") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_XAPK_MAX_BYTES
 
 
 def is_xapk_path(path: str) -> bool:
@@ -29,7 +43,11 @@ def extract_xapk_apks(xapk_path: str, temp_dir: str) -> list[str]:
     extract_dir = os.path.join(temp_dir, Path(xapk_path).stem or "xapk")
     os.makedirs(extract_dir, exist_ok=True)
     with zipfile.ZipFile(xapk_path, "r") as archive:
-        archive.extractall(extract_dir)
+        safe_extractall(
+            archive,
+            extract_dir,
+            max_total_uncompressed=_xapk_max_bytes(),
+        )
     apk_paths: list[str] = []
     for root, _dirs, files in os.walk(extract_dir):
         for name in files:

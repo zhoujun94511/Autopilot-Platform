@@ -134,6 +134,7 @@ def normalize_intent_steps(raw: Any) -> list[dict[str, Any]]:
                     "action": action,
                     "target": str(item.get("target") or "").strip(),
                     "value": str(item.get("value") or "").strip(),
+                    **{key: item[key] for key in ("channel", "expected_result", "manual_expectation") if item.get(key)},
                     "platform_hint": str(item.get("platform_hint") or "any").strip() or "any",
                     "text": text,
                 }

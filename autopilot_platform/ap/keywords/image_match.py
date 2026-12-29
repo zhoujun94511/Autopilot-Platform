@@ -7,12 +7,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-# noinspection PyUnresolvedReferences,PyPackageRequirements
-import numpy as np
-# noinspection PyUnresolvedReferences,PyPackageRequirements
-import cv2
+from .registry import python_dependency
+
+if TYPE_CHECKING:
+    import numpy as np
+
+
+def _image_libraries():
+    with python_dependency("图像匹配", "numpy", "numpy"):
+        import numpy as np
+    with python_dependency("图像匹配", "cv2", "opencv-python-headless"):
+        import cv2
+    return cv2, np
 
 
 @dataclass
@@ -24,7 +32,7 @@ class MatchResult:
     score: float
 
 
-def _decode(png_bytes: bytes) -> np.ndarray:
+def _decode(png_bytes: bytes, cv2, np) -> np.ndarray:
     arr = np.frombuffer(png_bytes, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
@@ -34,7 +42,7 @@ def _decode(png_bytes: bytes) -> np.ndarray:
 
 def png_size(png_bytes: bytes) -> tuple[int, int]:
     """PNG 截图宽高（像素）。"""
-    img = _decode(png_bytes)
+    img = _decode(png_bytes, *_image_libraries())
     h, w = img.shape[:2]
     return w, h
 
@@ -51,7 +59,8 @@ def find_template(
     multi_scale=True 时在 0.75~1.3 收窄区间缩放搜索，缓解 DPR/分辨率差异，
     （区间收窄是为避免过小模板在大片同色区域产生退化伪匹配）。
     """
-    scene = _decode(screenshot_png)
+    cv2, np = _image_libraries()
+    scene = _decode(screenshot_png, cv2, np)
     tmpl = cv2.imread(template_path, cv2.IMREAD_COLOR)
     if tmpl is None:
         raise FileNotFoundError(f"模板图不存在或无法读取: {template_path}")

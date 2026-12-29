@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..model.testcase import (
     Shell,
@@ -37,7 +37,7 @@ from ..model.testcase import (
 )
 from ..model import serializer
 from ..model.loader import load_testcase
-from ..keywords.registry import REGISTRY, NotImplementedKeyword
+from ..keywords.registry import REGISTRY, DependencyUnavailable, NotImplementedKeyword, python_dependency
 from ..keywords.context import ExecutionContext
 from ..report.fail_class import classify_attribution, classify_failure
 from ..runtime.log import get_logger
@@ -67,6 +67,16 @@ class StepTimeout(Exception):
 # WebDriver 等有线程亲和性的资源在子线程里会失效，最可能 hang 的步骤又恰是这类——
 # 故不能默认开启，仅作「明确知道代价」时的可选安全网（对齐参考实现 MaxExecuteTime=180000）。
 DEFAULT_STEP_TIMEOUT_MS = 0
+
+
+def _resolve_default_step_timeout_ms() -> int:
+    raw = (os.getenv("AP_DEFAULT_STEP_TIMEOUT_MS") or "").strip()
+    if not raw:
+        return DEFAULT_STEP_TIMEOUT_MS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_STEP_TIMEOUT_MS
 
 
 @dataclass
@@ -104,6 +114,7 @@ class StepResult:
     fail_class: str = ""               # assertion | timeout | environment | locator | other
     fail_class_label: str = ""
     attribution: str = ""              # product_bug | env_issue | inner_agent_bug | tooling_gap | uncertain
+    expected_result: str = ""
     attribution_label: str = ""
 
 
@@ -118,6 +129,11 @@ class RunResult:
     device_udid: str = ""          # 并行执行时绑定的设备 UDID
     worker_slot: int = -1          # 并行 worker 槽位（-1=串行/未标）
     cancelled: bool = False
+    source_trace: dict[str, str] | None = None
+    expected_results: tuple[str, ...] = ()
+    flaky: bool = False
+    retry_count: int = 0
+    attempts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def is_cancelled(self) -> bool:
@@ -127,6 +143,12 @@ class RunResult:
     def passed(self) -> bool:
         # NOIMPL 和 SKIP 仍可见，取消的用例不能计为通过。
         return not self.is_cancelled and not any(r.status == "FAIL" for r in self.results)
+
+    @property
+    def status(self) -> str:
+        if self.is_cancelled:
+            return "CANCEL"
+        return "PASS" if self.passed else "FAIL"
 
     def counts(self) -> dict[str, int]:
         c: dict[str, int] = {}
@@ -148,21 +170,41 @@ class Executor:
         cancel_event=None,
         pause_event=None,
         on_step=None,
-        step_timeout_ms: int = DEFAULT_STEP_TIMEOUT_MS,
+        step_timeout_ms: int | None = None,
+        breakpoints: set[int] | None = None,
+        on_debug_pause: Callable[[int, Step, dict[str, Any]], str] | None = None,
     ) -> None:
         self.ctx = context or ExecutionContext()
         self.fault_strategy = fault_strategy
         self.keyword_store = keyword_store
-        self.step_timeout_ms = step_timeout_ms   # 单步执行超时熔断(ms)，0=不限
+        self.step_timeout_ms = (
+            _resolve_default_step_timeout_ms()
+            if step_timeout_ms is None
+            else max(0, int(step_timeout_ms))
+        )   # 单步执行超时熔断(ms)，0=不限
         self.cancel_event = cancel_event   # threading.Event；置位则在步骤间协作式停止
         self.pause_event = pause_event     # threading.Event；置位则在步骤间协作式暂停
         self.on_step = on_step             # 回调(StepResult)，用于异步进度
+        raw_ctx_vars = getattr(self.ctx, "variables", None)
+        if breakpoints is None and isinstance(raw_ctx_vars, dict):
+            ctx_bps = raw_ctx_vars.pop("__debug_breakpoints__", None)
+            if ctx_bps:
+                breakpoints = set(ctx_bps)
+        if on_debug_pause is None and isinstance(raw_ctx_vars, dict):
+            ctx_cb = raw_ctx_vars.pop("__on_debug_pause__", None)
+            if callable(ctx_cb):
+                on_debug_pause = ctx_cb
+        self._breakpoints: set[int] = set(breakpoints) if breakpoints else set()
+        self._on_debug_pause = on_debug_pause
+        self._step_over: bool = False
+        self._debug_step_index: int = 0
         self._ks_stack: set[str] = set()        # 自定义关键字递归防护
         self._innercase_stack: set[str] = set()  # 内嵌用例递归防护
         self._case_dir_stack: list[str] = []     # 当前用例所在目录（解析内嵌相对路径）
         self._loop_stack: list[int] = []         # 当前数据驱动/循环迭代号栈（报告 loop_index）
-        # 当前步动作前截图；(b64, path)。FAIL 后另采 after，禁止用 after 覆盖。
+        # 当前步动作前截图；(b64, path) 与原始 PNG 字节（仅 FAIL 时落盘）。
         self._pre_action_shot: tuple[str, str] = ("", "")
+        self._pre_action_png: bytes = b""
 
     def _consume_intent_meta(self) -> dict:
         meta = self.ctx.get_var("__last_intent_meta__")
@@ -203,6 +245,8 @@ class Executor:
         if self.keyword_store is None and tc.source_path:
             self.keyword_store = discover_keywords(base_dir)
         self._case_dir_stack = [base_dir]
+        self._step_over = False
+        self._debug_step_index = 0
         # Intent Binding：注入逻辑用例 id 与运行平台
         lid = str(getattr(tc, "logical_case_id", "") or "").strip()
         if lid:
@@ -213,7 +257,7 @@ class Executor:
         try:
             from ..intent.vision import reset_vision_call_budget  # 延迟：可选 Vision 配额
 
-            reset_vision_call_budget()
+            reset_vision_call_budget(self.ctx)
         except (ImportError, AttributeError, RuntimeError):
             pass
         slot = self.ctx.get_var("__worker_slot__")
@@ -224,6 +268,8 @@ class Executor:
         result = RunResult(
             case_name=tc.name,
             source_path=tc.source_path or "",
+            expected_results=tuple(getattr(tc, "expected_results", ())),
+            source_trace={k: getattr(tc, k) for k in ("logical_case_id", "automation_case_id", "case_key", "revision_id") if getattr(tc, k, "")},
             platform=(tc.platform or "").strip(),
             tag=(tc.tag or "").strip(),
             device_udid=str(self.ctx.get_var("__device_udid__") or ""),
@@ -257,7 +303,8 @@ class Executor:
             rows = self._datatable_rows(datapool)
         except Exception as e:  # noqa: BLE001  绑定了但读不了：记 FAIL，仍跑一次主体
             self._add(result, StepResult(
-                "用例数据池", tc.name, "FAIL", f"数据源读取失败: {e}"))
+                "用例数据池", tc.name, "FAIL", f"数据源读取失败: {e}",
+                fail_reason="dependency_unavailable" if isinstance(e, DependencyUnavailable) else ""))
             rows = None
         if rows is None:
             self._run_shell(tc.case, result)
@@ -323,11 +370,20 @@ class Executor:
         body_items = _group_loops(block.body)
         loop_fail = (start.param("loop_failure_strategy")
                      or start.param("failStrategy") or "break")
+        try:
+            rows = self._iter_datapool(start)
+        except RunInterrupted:
+            raise
+        except (OSError, ValueError, DependencyUnavailable) as exc:
+            self._add(result, StepResult(
+                start.keyword_id, start.comment, "FAIL", f"循环数据源读取失败：{exc}",
+                remark=_step_remark(start),
+                fail_reason="dependency_unavailable" if isinstance(exc, DependencyUnavailable) else ""))
+            return
         result.results.append(
             StepResult(start.keyword_id, start.comment, "PASS", "循环开始",
                        remark=_step_remark(start))
         )
-        rows = self._iter_datapool(start)
         saved_row = dict(self.ctx.data_row)
         stopped_on_fail = False
         try:
@@ -360,13 +416,22 @@ class Executor:
     def _iter_datapool(self, start: Step):
         """根据 loop_start 参数产出迭代数据行；定次循环产出 None 占位。"""
         src_type = (start.param("datapool_source_type") or "无").strip()
-        path = self.ctx.resolve(start.param("datapool_source_path") or "") or ""
-        if src_type in ("Excel", "CSV") and path and os.path.exists(str(path)):
-            return _read_table(str(path))
-        if src_type == "JSONArray" and path and os.path.exists(str(path)):
-            with open(str(path), "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return [dict(r) for r in data]
+        raw_path = str(self.ctx.resolve(start.param("datapool_source_path") or "") or "").strip()
+        if src_type in ("Excel", "CSV", "JSONArray") and raw_path:
+            from ..runtime.paths import resolve_keyword_file
+
+            proj_dir = str(self.ctx.get_var("__project_path__", "") or "")
+            base = proj_dir or (
+                self._case_dir_stack[-1] if self._case_dir_stack else os.getcwd()
+            )
+            path = resolve_keyword_file(raw_path, str(base))
+            if not os.path.exists(path):
+                raise FileNotFoundError(f"循环数据源文件未找到: {path}")
+            if src_type == "JSONArray":
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return [dict(r) for r in data]
+            return _read_table(path)
         # 定次循环
         n_raw = (self.ctx.resolve(start.param("cycle_times") or "")
                  or start.param("loopCount") or "1")
@@ -398,13 +463,22 @@ class Executor:
         source, _private = _parse_datatable(spec)
         if not source or source.upper() == "NONE":
             return None
-        path = str(self.ctx.resolve(source) or source)
+        from ..runtime.paths import assert_contained_path
+
+        raw_path = str(self.ctx.resolve(source) or source)
+        proj_dir = str(self.ctx.get_var("__project_path__", "") or "")
+        path = raw_path
         if not os.path.isabs(path):
-            base = (self.ctx.get_var("__project_path__")
+            base = (proj_dir
                     or (self._case_dir_stack[-1] if self._case_dir_stack else os.getcwd()))
-            cand = os.path.join(str(base), path)
+            cand = os.path.normpath(os.path.join(str(base), path))
+            assert_contained_path(cand, raw_path=raw_path, project_dir=proj_dir or str(base))
             if os.path.exists(cand):
                 path = cand
+            else:
+                path = cand
+        else:
+            assert_contained_path(path, raw_path=raw_path, project_dir=proj_dir)
         if not os.path.exists(path):
             raise FileNotFoundError(f"数据源文件未找到: {path}")
         if path.lower().endswith((".json",)):
@@ -427,7 +501,8 @@ class Executor:
         except Exception as e:  # noqa: BLE001  数据源读取失败记 FAIL，不崩溃整次执行
             self._add(result, StepResult(
                 f"组:{node.name}", node.comment, "FAIL", f"数据源读取失败: {e}",
-                remark=_step_remark(node)))
+                remark=_step_remark(node),
+                fail_reason="dependency_unavailable" if isinstance(e, DependencyUnavailable) else ""))
             return
         if rows is None:                       # 未绑定数据池：跑一次
             self._run_sequence(body, result)
@@ -516,7 +591,18 @@ class Executor:
                            remark=_step_remark(node)))
             return
         base = self._case_dir_stack[-1] if self._case_dir_stack else os.getcwd()
-        path = os.path.normpath(os.path.join(base, node.relative_path))
+        proj_dir = str(self.ctx.get_var("__project_path__", "") or "")
+        raw_rel = str(self.ctx.resolve(node.relative_path) or node.relative_path)
+        path = os.path.normpath(os.path.join(base, raw_rel))
+        try:
+            from ..runtime.paths import assert_contained_path
+
+            assert_contained_path(path, raw_path=raw_rel, project_dir=proj_dir or str(base))
+        except ValueError as exc:
+            result.results.append(
+                StepResult(node.relative_path, node.comment, "FAIL",
+                           f"内嵌用例路径越界: {exc}", remark=_step_remark(node)))
+            return
         if not os.path.exists(path):
             result.results.append(
                 StepResult(node.relative_path, node.comment, "FAIL",
@@ -549,12 +635,40 @@ class Executor:
             self._case_dir_stack.pop()
             self._innercase_stack.discard(key)
 
+    def _maybe_debug_pause(self, step: Step) -> None:
+        """在步骤执行前检查断点或单步步过，命中时挂起等待调试动作。"""
+        if self._on_debug_pause is None:
+            return
+        idx = self._debug_step_index
+        self._debug_step_index += 1
+        if not self._step_over and idx not in self._breakpoints:
+            return
+        raw_vars = getattr(self.ctx, "variables", None)
+        if not isinstance(raw_vars, dict):
+            raw_vars = getattr(self.ctx, "vars", None)
+        snapshot = dict(raw_vars) if isinstance(raw_vars, dict) else {}
+        action = str(self._on_debug_pause(idx, step, snapshot) or "continue").strip().lower()
+        if action == "stop":
+            raise RunInterrupted("调试器终止执行")
+        if action == "step_over":
+            self._step_over = True
+        else:
+            self._step_over = False
+
     def _run_condition(self, step: Step, result: RunResult) -> None:
         """条件步骤：param1/param2 + expResult 算子求值；真→if 体，假→else 体。
 
         兼容早期样例的 condition 表达式参数（形如 a==b）。
         子步骤中的 `else` 标记分隔 if 体与 else 体。
         """
+        if not result.cancelled and self._on_debug_pause is not None:
+            try:
+                self._maybe_debug_pause(step)
+            except RunInterrupted as e:
+                self._add(result, StepResult(
+                    step.keyword_id, step.comment, "CANCEL", str(e),
+                    remark=_step_remark(step)))
+                return
         if step.param("param1") is not None or step.param("param2") is not None:
             v1 = str(self.ctx.resolve(step.param("param1") or ""))
             v2 = str(self.ctx.resolve(step.param("param2") or ""))
@@ -608,7 +722,7 @@ class Executor:
         if http.get("http_elapsed_ms") and not sr.http_elapsed_ms:
             sr.http_elapsed_ms = int(http["http_elapsed_ms"])
         crash_pkg = ""
-        if sr.status == "FAIL":
+        if sr.status == "FAIL" and sr.fail_reason != "dependency_unavailable":
             from .app_watch import detect_crash_on_fail  # 延迟：失败才探前台，避免热路径顶栏
 
             crash_pkg = detect_crash_on_fail(self.ctx, sr.message)
@@ -691,9 +805,21 @@ class Executor:
 
     def _run_step(self, step: Step, result: RunResult) -> None:
         if not step.is_run:
+            if self._on_debug_pause is not None:
+                self._debug_step_index += 1
             self._add(result, StepResult(step.keyword_id, step.comment, "SKIP", "isrun=false",
+                                         expected_result=next((p.value for p in step.params if p.param_id == "expected_result"), ""),
                                          remark=_step_remark(step)))
             return
+
+        if not result.cancelled and self._on_debug_pause is not None:
+            try:
+                self._maybe_debug_pause(step)
+            except RunInterrupted as e:
+                self._add(result, StepResult(
+                    step.keyword_id, step.comment, "CANCEL", str(e),
+                    remark=_step_remark(step)))
+                return
 
         kwdef = REGISTRY.get(step.keyword_id)
         if kwdef is None:
@@ -716,10 +842,14 @@ class Executor:
             dur = int((time.monotonic() - start) * 1000)
             step_msg = "\n".join(self.ctx.logs[log_start:]).strip()
             meta = self._consume_intent_meta()
+            meta["expected_result"] = next((p.value for p in step.params if p.param_id == "expected_result"), "")
+            if meta["expected_result"] and step.keyword_id != "intent_act" and not meta.get("verification_status"):
+                meta["verification_status"] = "passed"
             self._add(result, StepResult(
                 step.keyword_id, step.comment, "PASS", step_msg,
                 duration_ms=dur, remark=_step_remark(step), **meta))
             self._pre_action_shot = ("", "")
+            self._pre_action_png = b""
         except NotImplementedKeyword as e:
             self._add(result, StepResult(step.keyword_id, step.comment, "NOIMPL", str(e),
                                          remark=_step_remark(step)))
@@ -730,10 +860,16 @@ class Executor:
                 remark=_step_remark(step)))
         # noinspection PyBroadException
         except Exception as e:  # noqa: BLE001  记录所有异常为失败（含 KeywordError）
-            if self._try_ios_alert_retry(step, kwdef, start, log_start, result):
+            dependency_failure = isinstance(e, DependencyUnavailable)
+            if not dependency_failure and self._try_ios_alert_retry(step, kwdef, start, log_start, result):
                 return
             dur = int((time.monotonic() - start) * 1000)
             meta = self._consume_intent_meta()
+            if dependency_failure:
+                meta.update(fail_reason="dependency_unavailable", fail_reason_label="执行环境缺少可用依赖")
+            meta["expected_result"] = next((p.value for p in step.params if p.param_id == "expected_result"), "")
+            if meta["expected_result"] and step.keyword_id != "intent_act" and not meta.get("verification_status"):
+                meta["verification_status"] = "failed"
             self._attach_fail_shots(meta, result, step)
             self._add(result, StepResult(
                 step.keyword_id, step.comment, "FAIL", str(e), duration_ms=dur,
@@ -742,9 +878,40 @@ class Executor:
                 remark=_step_remark(step), **meta))
 
     def _execute_step_body(self, step: Step, kwdef) -> object:
+        import inspect
+        import re as _re
+
         kwargs = {}
+        out_set = set(kwdef.out_params or ())
         for p in step.params:
+            raw_val = str(p.value or "").strip()
+            if p.param_id in out_set and raw_val.startswith("${") and raw_val.endswith("}"):
+                m = _re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", raw_val)
+                if m and self.ctx.get_var(m.group(1)) is not None:
+                    kwargs["_inplace_out_var"] = m.group(1)
             kwargs[p.param_id] = self.ctx.resolve(p.value)
+        if "_inplace_out_var" in kwargs:
+            try:
+                sig_params = inspect.signature(kwdef.func).parameters
+                has_varkw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in sig_params.values()
+                )
+                if not has_varkw and "_inplace_out_var" not in sig_params:
+                    kwargs.pop("_inplace_out_var", None)
+            except (TypeError, ValueError):
+                kwargs.pop("_inplace_out_var", None)
+        if "expected_result" in kwargs and step.keyword_id != "intent_act":
+            try:
+                sig_params = inspect.signature(kwdef.func).parameters
+                has_varkw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in sig_params.values()
+                )
+                if not has_varkw and "expected_result" not in sig_params:
+                    kwargs.pop("expected_result", None)
+            except (TypeError, ValueError):
+                pass
         return self._call_keyword(kwdef.func, kwargs)
 
     def _try_ios_alert_retry(self, step: Step, kwdef, start: float, log_start: int,
@@ -780,6 +947,9 @@ class Executor:
             step_msg = "\n".join(self.ctx.logs[log_start:]).strip()
             # Alert 重试成功也要带上 intent meta（result_json / 自动化回写依赖）
             meta = self._consume_intent_meta()
+            meta["expected_result"] = next((p.value for p in step.params if p.param_id == "expected_result"), "")
+            if meta["expected_result"] and step.keyword_id != "intent_act" and not meta.get("verification_status"):
+                meta["verification_status"] = "passed"
             self._add(result, StepResult(step.keyword_id, step.comment, "PASS", step_msg,
                                          duration_ms=dur, remark=_step_remark(step), **meta))
             return True
@@ -787,6 +957,9 @@ class Executor:
         except Exception as retry_err:  # noqa: BLE001
             dur = int((time.monotonic() - start) * 1000)
             meta = self._consume_intent_meta()
+            meta["expected_result"] = next((p.value for p in step.params if p.param_id == "expected_result"), "")
+            if meta["expected_result"] and step.keyword_id != "intent_act" and not meta.get("verification_status"):
+                meta["verification_status"] = "failed"
             self._attach_fail_shots(meta, result, step)
             self._add(result, StepResult(
                 step.keyword_id, step.comment, "FAIL", str(retry_err), duration_ms=dur,
@@ -814,25 +987,49 @@ class Executor:
             )
         )
 
+    @staticmethod
+    def _pre_action_screenshot_enabled() -> bool:
+        raw = (os.getenv("AP_PRE_ACTION_SCREENSHOT") or "1").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
     def _stash_pre_action_shot(self, result: RunResult, step: Any) -> None:
-        """动作前采一帧；只写 before，后续 after 不得覆盖。"""
+        """动作前采一帧（仅驻留内存、不采 DOM、不落盘）；仅在 FAIL 时落盘 before。"""
         self._pre_action_shot = ("", "")
+        self._pre_action_png = b""
+        if not self._pre_action_screenshot_enabled():
+            return
         if not self._needs_pre_screenshot(getattr(step, "keyword_id", "") or ""):
             return
         b64, path, _dom = self._capture_evidence(
-            result, step=step, intent_id="", filename="screenshot_before.png"
+            result,
+            step=step,
+            intent_id="",
+            filename="screenshot_before.png",
+            capture_dom=False,
+            write_disk=False,
         )
         self._pre_action_shot = (b64, path)
 
     def _attach_fail_shots(self, meta: dict, result: RunResult, step: Any) -> None:
-        """FAIL 后另采 after；before 只用动作前缓存，禁止用 after 回填。"""
+        """FAIL 后另采 after 并按需落盘 before；禁止用 after 回填 before。"""
         pre_b64, pre_path = self._pre_action_shot
+        pre_png = self._pre_action_png
         post_b64, post_path, dom_path = self._capture_evidence(
             result,
             step=step,
             intent_id=str(meta.get("intent_id") or ""),
             filename="screenshot.png",
+            capture_dom=True,
+            write_disk=True,
         )
+        if pre_b64 and not pre_path:
+            pre_path = self._write_pre_action_png(
+                pre_png or base64.b64decode(pre_b64),
+                result=result,
+                step=step,
+                intent_id=str(meta.get("intent_id") or ""),
+                post_path=post_path,
+            )
         if post_path:
             meta["screenshot_path"] = post_path
         if dom_path:
@@ -841,11 +1038,105 @@ class Executor:
             meta["screenshot_before_path"] = pre_path
         meta["screenshot"] = post_b64
         meta["screenshot_before"] = pre_b64
+        self._export_web_trace(
+            result=result,
+            step=step,
+            intent_id=str(meta.get("intent_id") or ""),
+            post_path=post_path,
+        )
         self._pre_action_shot = ("", "")
+        self._pre_action_png = b""
+
+    def _export_web_trace(
+        self,
+        *,
+        result: RunResult | None,
+        step: Any,
+        intent_id: str,
+        post_path: str,
+    ) -> dict[str, str]:
+        """若当前 Web 驱动支持 export_trace（Playwright），导出 trace/console 到用例证据目录。"""
+        w = getattr(self.ctx, "web", None)
+        if w is None:
+            return {}
+        try:
+            drv = w.driver()
+        except Exception:  # noqa: BLE001
+            return {}
+        export_fn = getattr(drv, "export_trace", None)
+        if not callable(export_fn):
+            return {}
+        project = str(self.ctx.get_var("__project_path__") or "").strip()
+        if not project:
+            return {}
+        proj_path = Path(project)
+        if post_path:
+            cand = Path(post_path)
+            ev_dir = (cand if cand.is_absolute() else proj_path / cand).parent
+        else:
+            ev_dir = self._evidence_dir(
+                proj_path, result=result, step=step, intent_id=intent_id
+            )
+        try:
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            exported = export_fn(ev_dir)
+            return exported if isinstance(exported, dict) else {}
+        except RunInterrupted:
+            raise
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _write_pre_action_png(
+        self,
+        png: bytes,
+        *,
+        result: RunResult | None,
+        step: Any,
+        intent_id: str,
+        post_path: str,
+    ) -> str:
+        project = str(self.ctx.get_var("__project_path__") or "").strip()
+        if not project or not png:
+            return ""
+        proj_path = Path(project)
+        if post_path:
+            cand = Path(post_path)
+            ev_dir = (cand if cand.is_absolute() else proj_path / cand).parent
+        else:
+            ev_dir = self._evidence_dir(proj_path, result=result, step=step, intent_id=intent_id)
+        try:
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            shot_file = ev_dir / "screenshot_before.png"
+            shot_file.write_bytes(png)
+            try:
+                return str(shot_file.relative_to(proj_path)).replace("\\", "/")
+            except ValueError:
+                return str(shot_file)
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _evidence_dir(
+        proj_path: Path,
+        *,
+        result: RunResult | None,
+        step: Any,
+        intent_id: str,
+    ) -> Path:
+        case_name = ""
+        if result is not None:
+            case_name = str(getattr(result, "case_name", "") or "case")
+        safe_case = "".join(c if c.isalnum() or c in "-_." else "_" for c in case_name)[:80] or "case"
+        sid = (intent_id or "").strip()
+        if not sid and step is not None:
+            sid = str(getattr(step, "keyword_id", "") or "step")
+        safe_sid = "".join(c if c.isalnum() or c in "-_." else "_" for c in sid)[:64] or "step"
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        return proj_path / "reports" / "evidence" / safe_case / f"{safe_sid}_{stamp}"
 
     def _capture_screenshot(self) -> str:
         """尽力抓当前设备/浏览器截图 → base64 PNG（供报告内嵌）；无 driver/失败返回空串。"""
-        b64, _path, _dom = self._capture_evidence(None)
+        b64, _path, _dom = self._capture_evidence(None, capture_dom=False, write_disk=False)
         return b64
 
     def _capture_evidence(
@@ -855,8 +1146,10 @@ class Executor:
         step: Any = None,
         intent_id: str = "",
         filename: str = "screenshot.png",
+        capture_dom: bool = True,
+        write_disk: bool = True,
     ) -> tuple[str, str, str]:
-        """抓截图（base64）并尽量落盘证据路径（D3）。
+        """抓截图（base64）并按需落盘证据路径（D3）。
 
         返回 (base64_png, screenshot_path, dom_path)；路径相对工程根（若可知）。
         """
@@ -881,27 +1174,25 @@ class Executor:
                         png = raw
                         driver = drv
                         break
-            except (OSError, RuntimeError, AttributeError, TypeError, ValueError):
+            except RunInterrupted:
+                raise
+            except Exception:  # noqa: BLE001  截图驱动可能尚未建立或已断开
                 continue
 
         if not png:
             return "", "", ""
 
         b64 = base64.b64encode(png).decode("ascii")
+        if not write_disk:
+            if filename == "screenshot_before.png":
+                self._pre_action_png = png
+            return b64, "", ""
+
         project = str(ctx.get_var("__project_path__") or "").strip()
         if not project:
             return b64, "", ""
 
-        case_name = ""
-        if result is not None:
-            case_name = str(getattr(result, "case_name", "") or "case")
-        safe_case = "".join(c if c.isalnum() or c in "-_." else "_" for c in case_name)[:80] or "case"
-        sid = (intent_id or "").strip()
-        if not sid and step is not None:
-            sid = str(getattr(step, "keyword_id", "") or "step")
-        safe_sid = "".join(c if c.isalnum() or c in "-_." else "_" for c in sid)[:64] or "step"
-        stamp = time.strftime("%Y%m%dT%H%M%S")
-        ev_dir = Path(project) / "reports" / "evidence" / safe_case / f"{safe_sid}_{stamp}"
+        ev_dir = self._evidence_dir(Path(project), result=result, step=step, intent_id=intent_id)
         try:
             ev_dir.mkdir(parents=True, exist_ok=True)
             safe_name = (filename or "screenshot.png").replace("\\", "/").split("/")[-1]
@@ -915,9 +1206,9 @@ class Executor:
                 shot_rel = str(shot_file)
             dom_rel = ""
             # 可选 DOM / page source
-            if driver is not None and hasattr(driver, "page_source"):
+            if capture_dom and driver is not None:
                 try:
-                    src = driver.page_source
+                    src = getattr(driver, "page_source", "")
                     if src:
                         dom_file = ev_dir / "page_source.xml"
                         dom_file.write_text(str(src)[:2_000_000], encoding="utf-8")
@@ -925,7 +1216,9 @@ class Executor:
                             dom_rel = str(dom_file.relative_to(Path(project))).replace("\\", "/")
                         except ValueError:
                             dom_rel = str(dom_file)
-                except (OSError, RuntimeError, AttributeError, TypeError, ValueError):
+                except RunInterrupted:
+                    raise
+                except Exception:  # noqa: BLE001  DOM 取证失败时仍保留原始步骤结果和截图
                     pass
             return b64, shot_rel, dom_rel
         except OSError:
@@ -1071,12 +1364,15 @@ def datatable_columns(spec: str, base_dir: str = "") -> list[str]:
 def _read_table(path: str) -> list[dict]:
     """读取 Excel(.xlsx)/CSV 为行 dict 列表（首行为表头）。"""
     if path.lower().endswith((".xlsx", ".xlsm")):
-        # noinspection PyUnresolvedReferences
-        from openpyxl import load_workbook  # 延迟：可选 extra，仅 Excel 数据池
-        wb = load_workbook(path, read_only=True, data_only=True)
-        ws = wb.active
-        rows = list(ws.iter_rows(values_only=True))
-        wb.close()
+        with python_dependency("Excel 数据池", "openpyxl", "openpyxl"):
+            from openpyxl import load_workbook
+        with open(path, "rb") as source:
+            wb = load_workbook(source, read_only=True, data_only=True)
+            try:
+                ws = wb.active
+                rows = list(ws.iter_rows(values_only=True))
+            finally:
+                wb.close()
         if not rows:
             return []
         headers = [str(h) if h is not None else "" for h in rows[0]]

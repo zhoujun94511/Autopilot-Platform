@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import threading
 import time
@@ -2246,6 +2247,10 @@ def test_whitebox_ios_session_prepares_wda_and_posts_frame(monkeypatch):
         lambda *args, **kwargs: True,
     )
     monkeypatch.setattr(
+        "autopilot_platform.ap.mobile.ios_bootstrap.device_ios_version",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
         "autopilot_platform.ap.keywords.mobile.wda_client.WdaClient", _Wda
     )
     monkeypatch.setattr(
@@ -2307,14 +2312,13 @@ def test_whitebox_ws_rejects_wrong_session_token(client: TestClient):
     sess_a = open_remote(client, admin, device_a)
     sess_b = open_remote(client, admin, device_b)
     url = f"/api/v1/device-remote-sessions/{sess_a['id']}/ws?role=browser"
-    with client.websocket_connect(url) as ws:
+    with ThreadPoolExecutor(max_workers=1) as reader, client.websocket_connect(url) as ws:
         ws.send_json(
             {"type": "auth", "access_token": sess_b["access_token"]}
         )
-        with pytest.raises(Exception):
-            # 鉴权失败后服务端关闭连接；再读会失败
-            while True:
-                ws.receive_json()
+        first_frame = reader.submit(ws.receive).result(timeout=5)
+        assert first_frame["type"] == "websocket.close", first_frame
+        assert first_frame["code"] == 4401
 
 
 def test_whitebox_ws_viewer_command_forbidden(client: TestClient):

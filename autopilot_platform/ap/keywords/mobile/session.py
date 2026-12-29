@@ -17,14 +17,16 @@ import asyncio
 import base64
 import os
 import re
+import shlex
 import shutil
 import time
 from pathlib import Path
 
-from ..registry import keyword, KeywordError
+from ..registry import keyword, DependencyUnavailable, KeywordError
 from ..context import ExecutionContext
 from .driver import get_manager, find_element
-from ...mobile.adb import run_adb, adb_shell, require_android_package
+from ...engine.interrupt import RunInterrupted
+from ...mobile.adb import run_adb, adb_shell, require_android_package, require_url_scheme
 from autopilot_platform.appparse.errors import PackageError
 from ...mobile.xapk import ANDROID_PACKAGE_SUFFIXES, install_android_package
 from ...runtime.paths import resolve_project_file
@@ -40,7 +42,6 @@ from ...mobile.ios import (
     scroll_to_element as ios_scroll_to_element,
     switch_context as ios_switch_context,
 )
-from pymobiledevice3.exceptions import PyMobileDevice3Exception
 
 _SCREEN_REC_FLAG = "__mobile_screen_recording__"
 _SCREEN_REC_PATH = "__mobile_screen_record_path__"
@@ -70,7 +71,7 @@ def appium_start(ctx: ExecutionContext, **_kw) -> None:
         ctx.log("iOS WDA-direct 模式，跳过 Appium 服务启动")
         return
     mgr.start_server()
-    ctx.log(f"Appium 服务已就绪（{mgr.server}）")
+    ctx.log("Appium 服务已就绪")
 
 
 @keyword("appium_stop", name="停止appium服务", category="Mobile",
@@ -78,6 +79,33 @@ def appium_start(ctx: ExecutionContext, **_kw) -> None:
 def appium_stop(ctx: ExecutionContext, **_kw) -> None:
     """只停止本设备绑定的 Appium 端口，不影响其它设备。"""
     get_manager(ctx).stop_server()
+
+
+def _open_mobile_session(ctx: ExecutionContext, platform: str, package: str, activity: str, device: str) -> None:
+    """驱动异常可含会话凭据和完整请求，仅向执行报告提交经过分类的提示。"""
+    try:
+        get_manager(ctx).create(platform, package, activity, device)
+    except (DependencyUnavailable, RunInterrupted):
+        raise
+    except Exception as exc:  # noqa: BLE001  第三方驱动和 WDA 工具使用不同异常类型
+        message = str(exc).lower()
+        if "neither android_home nor android_sdk_root" in message:
+            hint = "Appium 服务找不到 Android SDK。请在服务运行环境配置 ANDROID_HOME 后重启 Appium。"
+        elif "unauthorized" in message:
+            hint = "设备未授权。请在设备上允许 USB 调试后重试。"
+        elif "未找到 go-ios 二进制" in message:
+            hint = "缺少 go-ios。请恢复当前系统对应的 go-ios 工具后重试。"
+        elif "未找到 wda 测试运行器" in message or "上存在多个 wda 包" in message:
+            hint = "请在目标设备确认已安装并信任正确的 WDA 运行器，再选择该运行器重试。"
+        elif "本地无匹配本机芯片的 ddi" in message:
+            hint = "缺少匹配设备的开发者镜像。请补齐并挂载镜像后重试。"
+        elif "用户已取消" in message or "设备准备已取消" in message:
+            hint = "设备准备已取消。"
+        elif _platform_key(platform) == "ios":
+            hint = "iOS 自动化会话建立失败。请确认设备已解锁并信任电脑，检查 WDA 运行状态后重试。"
+        else:
+            hint = "Android 自动化会话建立失败。请检查 Appium 服务和设备连接后重试。"
+        raise KeywordError(hint) from None
 
 
 # noinspection PyShadowingBuiltins,PyPep8Naming
@@ -89,7 +117,7 @@ def app_start(ctx: ExecutionContext, type: str = "Android",
     # 目标设备：优先 udid 参数，其次 ctx 变量 __device_udid__（多设备/真机用）
     _apply_ios_backend_mode(ctx, type, **_kw)
     device = _device_for_platform(ctx, type, udid)
-    get_manager(ctx).create(type, packageName, activityName, device)
+    _open_mobile_session(ctx, type, packageName, activityName, device)
     from ...engine.app_watch import remember_target_package
 
     remember_target_package(ctx, packageName)
@@ -481,9 +509,12 @@ def _ios_app_installed(bundle_id: str, udid: str = "") -> bool:
     if not bundle_id:
         return False
     try:
+        from pymobiledevice3.exceptions import PyMobileDevice3Exception
         from pymobiledevice3.lockdown import create_using_usbmux
         from pymobiledevice3.services.installation_proxy import InstallationProxyService
-
+    except ImportError:
+        return False
+    try:
         async def _check() -> bool:
             async with await create_using_usbmux(serial=udid or None) as lockdown:
                 async with InstallationProxyService(lockdown) as svc:
@@ -576,7 +607,7 @@ def app_install_and_open(ctx: ExecutionContext, appFile: str = "",
     override = str(ctx.variables.get("__app_build_path__") or "").strip()
     if override:
         if appFile and os.path.abspath(str(appFile).strip()) != os.path.abspath(override):
-            ctx.log(f"使用管理台应用资源覆盖 appFile：{override}（原={appFile}）")
+            ctx.log("使用管理台指定的应用资源")
         appFile = override
     low = str(appFile).lower()
     if low.endswith(".ipa"):
@@ -607,20 +638,20 @@ def app_install_and_open(ctx: ExecutionContext, appFile: str = "",
         activity = ""
         if not pkg:
             raise KeywordError(
-                f"无法从 IPA 解析 Bundle ID，请检查安装包是否完整：{appFile}"
+                "无法从 IPA 解析 Bundle ID，请检查安装包是否完整。"
             )
         if _ios_app_installed(pkg, serial):
-            backend = _ios_uninstall_app(pkg, serial, log=ctx.log)
-            ctx.log(f"已卸载旧 iOS 应用：{pkg}（{backend}）")
-        backend = ios_install_app(appFile, udid=serial, log=ctx.log)
-        ctx.log(f"安装完成：{appFile}（{backend}）")
+            _ios_uninstall_app(pkg, serial)
+            ctx.log("已卸载旧 iOS 应用")
+        ios_install_app(appFile, udid=serial)
+        ctx.log("已安装 iOS 应用")
         device = _device_for_platform(ctx, "iOS", serial)
-        ctx.log(f"准备创建 iOS Appium/WDA 会话，设备: {device or '默认'}")
-        get_manager(ctx).create("iOS", pkg, activity, device)
+        ctx.log("正在建立 iOS 自动化会话")
+        _open_mobile_session(ctx, "iOS", pkg, activity, device)
         from ...engine.app_watch import remember_target_package
 
         remember_target_package(ctx, pkg)
-        ctx.log(f"已启动并建立移动会话: {pkg}/{activity}" if pkg else "已建立移动会话")
+        ctx.log("已建立移动会话")
         from ...mobile.ios.alert import ios_alert_after_session
         ios_alert_after_session(ctx, "after_install_and_open")
         return
@@ -638,22 +669,22 @@ def app_install_and_open(ctx: ExecutionContext, appFile: str = "",
     installed = bool(pkg and _app_installed(pkg, serial))
     if installed and not keep:
         run_adb(["uninstall", pkg], serial=serial, timeout=120)
-        ctx.log(f"已卸载旧应用(不保留数据): {pkg}")
-        out = install_android_package(appFile, serial=serial, replace=False)
+        ctx.log("已卸载旧应用并清除原有数据")
+        install_android_package(appFile, serial=serial, replace=False)
     elif installed and keep:
-        out = install_android_package(appFile, serial=serial, replace=True)
+        install_android_package(appFile, serial=serial, replace=True)
     else:
-        out = install_android_package(appFile, serial=serial, replace=False)
-    ctx.log(f"已安装应用: {appFile}\n{out}")
+        install_android_package(appFile, serial=serial, replace=False)
+    ctx.log("已安装 Android 应用")
     # 建立 Appium 会话（带包名/Activity 时由 Appium 直接拉起 App），供后续元素操作使用
     typ = "Android"
     device = _device_for_platform(ctx, "Android", serial)
-    ctx.log(f"准备创建 Android Appium 会话，设备: {device or '默认'}")
-    get_manager(ctx).create(typ, pkg, activity, device)
+    ctx.log("正在建立 Android 自动化会话")
+    _open_mobile_session(ctx, typ, pkg, activity, device)
     from ...engine.app_watch import remember_target_package
 
     remember_target_package(ctx, pkg)
-    ctx.log(f"已启动并建立移动会话: {pkg}/{activity}" if pkg else "已建立移动会话")
+    ctx.log("已建立移动会话")
 
 
 # 解析安装包关键字：默认输出变量名（用户只需填 appFile）
@@ -761,14 +792,17 @@ def app_adb_uninstall(ctx: ExecutionContext, type: str = "android",
     if not str(packageName).strip():
         raise ValueError("卸载移动应用失败：packageName 不能为空")
 
-    packageName = require_android_package(packageName)
     platform = str(type or "").strip().lower()
     explicit_udid = str(_kw.get("udid") or _kw.get("deviceUdid") or "").strip()
     if platform.startswith("ios"):
+        from ...mobile.adb import require_ios_bundle_id
+
+        bundle_id = require_ios_bundle_id(packageName)
         serial = _device_for_platform(ctx, type, explicit_udid) or _serial(ctx)
-        backend = _ios_uninstall_app(packageName, serial, log=ctx.log)
-        ctx.log(f"已卸载 iOS 应用 {packageName}（{backend}）")
+        backend = _ios_uninstall_app(bundle_id, serial, log=ctx.log)
+        ctx.log(f"已卸载 iOS 应用 {bundle_id}（{backend}）")
         return
+    packageName = require_android_package(packageName)
     serial = _device_for_platform(ctx, type, explicit_udid) or _serial(ctx)
     # cacheSave=是 时保留数据/缓存目录(pm uninstall -k)
     keep = str(cacheSave).strip() in ("是", "true", "True", "1", "yes")
@@ -842,7 +876,7 @@ def get_device_ip(ctx: ExecutionContext, outVar: str = "", **_kw) -> dict:
         ip = str((driver_device_info(drv) or {}).get("ip") or "").strip()
         if not ip:
             raise KeywordError("无法从 iOS 设备状态读取 WIFI IP（WDA /status 无 ip 字段）")
-        ctx.log(f"设备 WIFI IP: {ip}")
+        ctx.log("已获取设备 Wi-Fi 地址")
         return {outVar: ip} if outVar else {}
     serial = _serial(ctx)
     ip = ""
@@ -861,7 +895,7 @@ def get_device_ip(ctx: ExecutionContext, outVar: str = "", **_kw) -> dict:
         if not m:
             raise RuntimeError("WIFI 连接异常，请检查WIFI连接！")
         ip = m.group(1)
-    ctx.log(f"设备 WIFI IP: {ip}")
+    ctx.log("已获取设备 Wi-Fi 地址")
     return {outVar: ip} if outVar else {}
 
 
@@ -934,6 +968,7 @@ def performance_data_capture(ctx: ExecutionContext, **_kw) -> dict:
         pkg = focus.split("/")[0] if focus else ""
     if not pkg:
         raise RuntimeError("性能采集失败：无法确定目标包名")
+    pkg = require_android_package(pkg)
     meminfo = adb_shell(f"dumpsys meminfo {pkg}", serial=serial, timeout=60)
     cpuinfo = adb_shell(f"dumpsys cpuinfo {pkg}", serial=serial, timeout=60)
     # 解析 TOTAL 内存(KB)
@@ -963,12 +998,22 @@ def intent_to_mini_program(ctx: ExecutionContext, urlPath: str = "", **_kw) -> N
     if not str(urlPath).strip():
         raise KeywordError("缺少 urlPath（URL Scheme），无法跳转")
     serial = _serial(ctx)
-    import shlex as _shlex
-
-    raw_url = str(urlPath).strip()
-    if any(ch in raw_url for ch in ("\r", "\n", "\0")) or "://" not in raw_url:
-        raise KeywordError("非法的 URL Scheme，无法跳转")
-    adb_shell(f"am start -a android.intent.action.VIEW -d {_shlex.quote(raw_url)}", serial=serial)
+    try:
+        safe = require_url_scheme(urlPath)
+    except ValueError as exc:
+        raise KeywordError(str(exc)) from exc
+    run_adb(
+        [
+            "shell",
+            "am",
+            "start",
+            "-a",
+            "android.intent.action.VIEW",
+            "-d",
+            shlex.quote(safe),
+        ],
+        serial=serial,
+    )
     ctx.log(f"已通过 URL Scheme 跳转: {urlPath}")
 
 
@@ -1508,14 +1553,14 @@ def browser_open(ctx: ExecutionContext, type: str = "Chrome", **_kw) -> None:
     # 侧管理 chromedriver，无需本工具本地部署 adb forward/chromedriver）。已有会话则复用。
     mgr = get_manager(ctx)
     if mgr.has_driver:
-        ctx.log(f"浏览器会话已存在，类型 {type}")
+        ctx.log("移动端浏览器会话已存在")
         return
     browser = (type or "Chrome").strip() or "Chrome"
     device = _device_for_platform(ctx, "Android")
     # browserName 走会话 caps；不设 appPackage/appActivity（浏览器会话与被测 App 互斥）
     mgr.extra_caps = {**mgr.extra_caps, "browserName": browser}
-    mgr.create("Android", "", "", device)
-    ctx.log(f"已打开移动端浏览器会话: {browser}")
+    _open_mobile_session(ctx, "Android", "", "", device)
+    ctx.log("已打开移动端浏览器会话")
 
 
 # noinspection PyProtectedMember

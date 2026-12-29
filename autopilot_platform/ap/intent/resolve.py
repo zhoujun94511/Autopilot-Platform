@@ -192,15 +192,14 @@ def _mobile_candidates(
         )
         return cands
     if action == "open":
-        # 移动端「打开」通常已在会话里；降级为等待
-        cands.append(
-            {
-                "keyword_id": "web_common_sleep",
-                "params": {"millis": "500"},
-                "locator": "",
-                "score": 0.4,
-            }
-        )
+        app_id = v or t
+        if re.fullmatch(r"[A-Za-z][\w-]*(?:\.[A-Za-z0-9_][\w-]*)+", app_id):
+            cands.append({
+                "keyword_id": "mobile_app_start",
+                "params": {"type": "iOS" if platform == "ios" else "Android", "packageName": app_id},
+                "locator": app_id,
+                "score": 1.0,
+            })
         return cands
     if not t:
         return cands
@@ -418,6 +417,12 @@ def resolve_candidates(
     else:
         cands = _web_candidates(action, target, value)
         default_resolver = "dom"
+    if plat in ("android", "ios") and action == "open":
+        # Starting an application needs an executable package/bundle ID. Screen and
+        # element hints cannot establish that the requested app was opened.
+        for candidate in cands:
+            candidate["resolver"] = "heuristic"
+        return filter_safe_candidates(cands, blocked_out=blocked_out)
     for c in cands:
         if isinstance(c, dict) and not c.get("resolver"):
             c["resolver"] = "heuristic" if float(c.get("score") or 0) < 0.55 else default_resolver

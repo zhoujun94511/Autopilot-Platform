@@ -36,7 +36,9 @@ _log = logging.getLogger(__name__)
 # getprop 键、组件名等：单 token，禁止空白与 shell 元字符
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/=@+\-]+$")
 _ANDROID_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._]*$")
+_IOS_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
 _INPUT_META_RE = re.compile(r"[;&|`$<>\n\r]")
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+\-.]*://[^\s'\"\\]+$")
 _BUNDLE_DIR = _REPO_ROOT / "resources" / "re_adb"
 _EXTRACT_DIR = _REPO_ROOT / "resources" / "runpath"
 
@@ -73,7 +75,7 @@ def _extract_bundle() -> Optional[Path]:
         _log.warning("adb: bundle 缺失: %s", archive)
         return None
     _EXTRACT_DIR.mkdir(parents=True, exist_ok=True)
-    from autopilot_platform.ap.runtime.safe_zip import safe_extractall
+    from ..runtime.safe_zip import safe_extractall
 
     with zipfile.ZipFile(archive) as zf:
         safe_extractall(zf, _EXTRACT_DIR)
@@ -150,6 +152,14 @@ def require_android_package(value: str) -> str:
     return s
 
 
+def require_ios_bundle_id(value: str) -> str:
+    """校验 iOS CFBundleIdentifier（RFC 1034 UTI，允许字母、数字、点、下划线与连字符 '-'）。"""
+    s = str(value or "").strip()
+    if not s or not _IOS_BUNDLE_ID_RE.fullmatch(s):
+        raise ValueError(f"非法 iOS Bundle ID（AUD-2026-10）: {s[:80]!r}")
+    return s
+
+
 def require_adb_input_safe_text(value: str) -> str:
     """``input text`` 载荷：允许空格（转 %s），拒绝 shell 元字符。"""
     s = "" if value is None else str(value)
@@ -157,6 +167,18 @@ def require_adb_input_safe_text(value: str) -> str:
         raise ValueError(
             f"adb 输入文本含 shell 元字符（AUD-2026-10）: {s[:80]!r}"
         )
+    return s
+
+
+def require_url_scheme(value: str, *, what: str = "urlPath") -> str:
+    """校验 URL Scheme（``am start -d``）；配合 ``run_adb`` 参数列表，禁止引号/控制符。"""
+    s = str(value or "").strip()
+    if not s:
+        raise ValueError(f"{what} 不能为空（AUD-2026-10）")
+    if re.search(r"[\x00-\x1f'\"\\]", s):
+        raise ValueError(f"{what} 含非法字符（AUD-2026-10）: {s[:80]!r}")
+    if not _URL_SCHEME_RE.fullmatch(s):
+        raise ValueError(f"{what} 不是合法 URL Scheme（AUD-2026-10）: {s[:80]!r}")
     return s
 
 
@@ -202,7 +224,9 @@ def run_adb(args: list[str], serial: str = "", timeout: int = 30) -> str:
     if serial:
         cmd += ["-s", serial]
     cmd += args
-    proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    from ..runtime.subproc import run as _run
+
+    proc = _run(cmd, capture_output=True, timeout=timeout)
     out = proc.stdout.decode("utf-8", "replace")
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace")

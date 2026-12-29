@@ -209,7 +209,7 @@ def load_keyword(path: str) -> KeywordDef:
     形参定义可出现在 <params>/<localparams> 下，也可能直接是 root 的 <param>（含 <name> 等子节点）；
     步骤序列在 <steps> 下。容错解析：缺失部分按空处理。
     """
-    root = etree.parse(path).getroot()
+    root = etree.parse(path, parser=_safe_xml_parser()).getroot()
     kd = KeywordDef(
         ks_id=_text(root.find("id")) or os.path.splitext(os.path.basename(path))[0],
         data_id=root.get("db_id", ""),
@@ -234,7 +234,7 @@ def load_keyword(path: str) -> KeywordDef:
 
 def load_testplan(path: str) -> TestPlan:
     """加载 .tp 测试计划（解析本地执行配置 + 成员相对路径，容错）。"""
-    root = etree.parse(path).getroot()
+    root = etree.parse(path, parser=_safe_xml_parser()).getroot()
     plan_el = root.find("testplan") if root.find("testplan") is not None else root
     local = plan_el.find("local")
     src = local if local is not None else plan_el
@@ -315,7 +315,7 @@ def _parse_map_element(el: etree._Element) -> MapElement:
 
 
 def load_mapfile(path: str) -> MapFile:
-    root = etree.parse(path).getroot()
+    root = etree.parse(path, parser=_safe_xml_parser()).getroot()
     mf = MapFile(
         name=os.path.splitext(os.path.basename(path))[0],
         source_path=path,

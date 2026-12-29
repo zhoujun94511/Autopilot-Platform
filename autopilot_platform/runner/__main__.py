@@ -6,8 +6,7 @@ import argparse
 import os
 
 from autopilot_platform.core.constants import DEFAULT_API_TOKEN
-
-from autopilot_platform.platform.core.urls import platform_base_url
+from autopilot_platform.core.urls import platform_base_url
 
 from .agent import run_forever
 from .devices import format_probe_report

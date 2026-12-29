@@ -7,6 +7,7 @@ import { storeToRefs } from "pinia";
 import { useProjectsStore } from "../../stores/projectsStore";
 import { useShellStore } from "../../stores/shellStore";
 import { useExecStore } from "../../stores/execution";
+import { ApiHttpError } from "../../api";
 import { confirmDialog } from "../../composables/useNotify";
 import {
   batchDeleteLogicalCases,
@@ -87,6 +88,18 @@ const searchQuery = ref("");
 const automationFilter = ref("");
 const reviewFilter = ref("");
 const selectedIds = ref<string[]>([]);
+const entryChoices = ref<Record<string, string[]>>({});
+const chosenEntries = ref<Record<string, string>>({});
+const enqueueScope = computed(() => JSON.stringify([
+  filterOrgId.value, filterProjectId.value, form.value?.artifact_id, selectedIds.value,
+]));
+watch(enqueueScope, () => {
+  entryChoices.value = {};
+  chosenEntries.value = {};
+});
+const entriesSelected = computed(() => Object.keys(entryChoices.value).every(
+  id => entryChoices.value[id].includes(chosenEntries.value[id]),
+));
 const editingCase = ref<LogicalCase | null>(null);
 
 const hasActiveFilter = computed(() => Boolean(searchQuery.value || reviewFilter.value || automationFilter.value));
@@ -182,18 +195,25 @@ function closeTool() {
 
 let caseRequest = 0;
 let statsRequest = 0;
+let panelActive = true;
+let dirtyWhileInactive = false;
 
 async function loadDesignStats(projectId: string | undefined) {
   const request = ++statsRequest;
   try {
     const stats = await fetchDesignStats(projectId);
-    if (request === statsRequest) designStats.value = stats;
+    if (panelActive && request === statsRequest) designStats.value = stats;
   } catch {
-    if (request === statsRequest) designStats.value = null;
+    if (panelActive && request === statsRequest) designStats.value = null;
   }
 }
 
 async function loadCases(refreshStats = true) {
+  if (!panelActive) {
+    dirtyWhileInactive = true;
+    return;
+  }
+  dirtyWhileInactive = false;
   const request = ++caseRequest;
   const projectId = filterProjectId.value?.trim() || undefined;
   loading.value = true;
@@ -390,7 +410,7 @@ async function setReviewStatus(row: LogicalCase, status: string) {
   busy.value = true;
   error.value = "";
   try {
-    await patchLogicalCase(row.logical_case_id, { review_status: status });
+    await patchLogicalCase(row.logical_case_id, { review_status: status, expected_revision_id: row.revision_id });
     await loadCases();
   } catch (e: any) {
     error.value = e?.message || String(e);
@@ -488,6 +508,7 @@ async function onSaveCase(payload: {
   notice.value = "";
   try {
     await patchLogicalCase(row.logical_case_id, {
+      expected_revision_id: row.revision_id,
       title: payload.title,
       priority: payload.priority,
       intent_steps: payload.intent_steps,
@@ -600,6 +621,7 @@ async function onEnqueueApproved() {
     error.value = "请在下方的「批跑配置」中勾选执行设备";
     return;
   }
+  const scope = enqueueScope.value;
   const ids = selectedIds.value.length > 0 ? [...selectedIds.value] : [];
   if (!selectedIds.value.length && approvedEnqueueCount.value <= 0) {
     error.value = "项目内没有可入队的已通过用例";
@@ -630,6 +652,7 @@ async function onEnqueueApproved() {
       project_id: projectId,
       artifact_id: artifactId,
       logical_case_ids: ids,
+      entry_paths_by_case: { ...chosenEntries.value },
       name: `approved-${projectId.slice(0, 8)}`,
       app_build_id: String(form.value?.app_build_id || "").trim(),
       platform,
@@ -655,6 +678,13 @@ async function onEnqueueApproved() {
     shell.activeTab = "jobs";
     await shell.refreshScopes(["jobs", "devices"]);
   } catch (e: any) {
+    if (scope !== enqueueScope.value) return;
+    if (e instanceof ApiHttpError && e.status === 409 && e.details && typeof e.details === "object"
+        && "entry_choices" in e.details && e.details.entry_choices && typeof e.details.entry_choices === "object") {
+      for (const [cid, paths] of Object.entries(e.details.entry_choices)) {
+        if (Array.isArray(paths) && paths.every((p) => typeof p === "string")) entryChoices.value[cid] = paths;
+      }
+    }
     error.value = e?.message || String(e);
   } finally {
     busy.value = false;
@@ -668,7 +698,7 @@ async function onAutomationStatus(row: LogicalCase, status: string) {
   busy.value = true;
   error.value = "";
   try {
-    await patchLogicalCase(row.logical_case_id, { automation_status: status });
+    await patchLogicalCase(row.logical_case_id, { automation_status: status, expected_revision_id: row.revision_id });
   } catch (e: any) {
     row.automation_status = prev;
     error.value = e?.message || String(e);
@@ -680,14 +710,17 @@ async function onAutomationStatus(row: LogicalCase, status: string) {
 let _skipActivateReload = false;
 useManualPageRefresh("design-cases", loadCases);
 onMounted(() => {
+  panelActive = true;
   _skipActivateReload = true;
   void loadCases();
 });
 onActivated(() => {
-  if (_skipActivateReload) {
+  panelActive = true;
+  if (_skipActivateReload && !dirtyWhileInactive) {
     _skipActivateReload = false;
     return;
   }
+  _skipActivateReload = false;
   void loadCases();
 });
 watch(
@@ -705,10 +738,18 @@ watch(
     automationFilter.value = "";
     casePage.value = 1;
     universeEmpty.value = false;
-    void loadCases();
+    if (panelActive) {
+      void loadCases();
+    } else {
+      dirtyWhileInactive = true;
+    }
   },
 );
 onDeactivated(() => {
+  panelActive = false;
+  caseRequest += 1;
+  statsRequest += 1;
+  loading.value = false;
   closeCase();
   activeTool.value = null;
 });
@@ -803,11 +844,21 @@ watch(canEdit, (ok) => {
           :approved-count="approvedEnqueueCount"
           :disabled="busy || !!ctx?.missing"
         />
+        <label v-for="(paths, cid) in entryChoices" :key="cid" class="field-label">
+          {{ cases.find(c => c.logical_case_id === cid)?.title || cid }} · 执行入口
+          <ApSelect
+            :model-value="chosenEntries[cid] || ''"
+            :options="paths.map(path => ({ value: path, label: path }))"
+            :disabled="busy"
+            placeholder="请选择入口"
+            @update:model-value="chosenEntries[cid] = $event"
+          />
+        </label>
         <div class="enqueue-action-row">
           <button
             type="button"
             class="primary"
-            :disabled="loading || busy || !!ctx?.missing || !approvedEnqueueCount"
+            :disabled="loading || busy || !!ctx?.missing || !approvedEnqueueCount || !entriesSelected"
             @click="onEnqueueApproved"
           >
             入队已通过批跑

@@ -3,7 +3,7 @@
 from .claim import claim_job, claim_job_wait
 from .creation import create_job, get_job, list_jobs, retry_job
 from .lifecycle import cancel_job, complete_job, mark_job_running, nack_job
-from .logs import append_job_log, job_is_terminal, job_log_exists, read_job_log, read_job_log_since
+from .logs import append_job_log, job_is_terminal, job_log_exists, read_job_log, read_job_log_event, read_job_log_since
 from .recovery import reclaim_stale_jobs
 
 __all__ = [
@@ -21,6 +21,7 @@ __all__ = [
     "nack_job",
     "read_job_log",
     "read_job_log_since",
+    "read_job_log_event",
     "reclaim_stale_jobs",
     "retry_job",
 ]

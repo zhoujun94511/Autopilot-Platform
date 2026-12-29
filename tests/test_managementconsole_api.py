@@ -324,6 +324,8 @@ def test_cancel_job_and_device_busy(client: TestClient):
     assert body["cleared"] is False
     r = client.get("/api/v1/devices", headers=TOKEN)
     assert page_items(r.json())[0]["busy"] is True
+    assert client.post("/api/v1/jobs/reclaim", headers=ah).status_code == 200
+    assert page_items(client.get("/api/v1/devices", headers=TOKEN).json())[0]["busy"] is True
     # release 联动取消任务，但等 Runner ACK 后才清 busy
     r = client.get(f"/api/v1/jobs/{job_id}", headers=TOKEN)
     assert r.json()["status"] == "cancelled"
@@ -1777,6 +1779,7 @@ def test_ops_config_runtime_override(client: TestClient, monkeypatch):
     providers = catalog.json()["providers"]
     assert {p["id"] for p in providers} == {
         "openai",
+        "anthropic",
         "deepseek",
         "qwen",
         "gemini",
@@ -2220,6 +2223,8 @@ def test_reports_project_filter_and_offset(client: TestClient):
 
 
 def test_project_member_remove_and_last_owner_protection(client: TestClient):
+    from autopilot_platform.platform.core import api_messages as msg
+
     admin = client.post(
         "/api/v1/auth/login", json={"username": "admin", "password": "admin"}
     ).json()
@@ -2243,6 +2248,25 @@ def test_project_member_remove_and_last_owner_protection(client: TestClient):
         f"/api/v1/projects/remove-test/members/{admin['user']['id']}", headers=headers
     )
     assert r.status_code == 400
+    org_members = "/api/v1/orgs/org-rm/members"
+    project_members = "/api/v1/projects/remove-test/members"
+    demotion = {"username": "admin", "role": "member"}
+    successor = {"username": "member", "role": "owner"}
+    assert client.post(org_members, headers=headers, json=demotion).status_code == 400
+    assert client.post(org_members, headers=headers, json=successor).status_code == 200
+    assert client.post(org_members, headers=headers, json=demotion).status_code == 200
+    assert client.post(project_members, headers=headers, json=demotion).status_code == 400
+    assert client.post(project_members, headers=headers, json=successor).status_code == 200
+    assert client.post(project_members, headers=headers, json=demotion).status_code == 200
+
+    account = f"/api/v1/auth/users/{user['id']}"
+    response = client.delete(account, headers=headers)
+    assert response.status_code == 400 and response.json()["message"] == msg.ORG_CANNOT_REMOVE_LAST_OWNER
+    assert client.post(org_members, headers=headers, json={"username": "admin", "role": "owner"}).is_success
+    response = client.delete(account, headers=headers)
+    assert response.status_code == 400 and response.json()["message"] == msg.PROJECT_CANNOT_REMOVE_LAST_OWNER
+    assert client.post(project_members, headers=headers, json={"username": "admin", "role": "owner"}).is_success
+    assert client.delete(account, headers=headers).status_code == 204
 
 
 def test_user_disable_password_reset_and_stream_token(client: TestClient):

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 
-from ..registry import keyword, KeywordError
+from ..registry import keyword, KeywordError, LocatorLookupError
 from ..context import ExecutionContext
 from .driver import find_element, get_manager, screen_locate, tap_xy
 from .picture_locator import accuracy_to_threshold, is_picture_locator
@@ -46,7 +46,7 @@ def element_click(ctx: ExecutionContext, locator=None, timeout="", accuracy="", 
     if is_picture_locator(locator if isinstance(locator, str) else ""):
         pos = screen_locate(ctx, locator, threshold=accuracy_to_threshold(accuracy))
         if pos is None:
-            raise KeywordError(f"图像未匹配: {locator!r}")
+            raise LocatorLookupError(f"图像未匹配: {locator!r}")
         tap_xy(ctx, pos[0], pos[1])
         return
     find_element(ctx, locator, timeout).click()

@@ -40,7 +40,7 @@ export const artMsgOk = ref(true);
 export const appBuildMsg = ref("");
 export const appBuildMsgOk = ref(true);
 
-export const form = reactive({
+const defaultForm = {
   name: "Suite",
   project_dir: "",
   artifact_id: "",
@@ -55,12 +55,13 @@ export const form = reactive({
   backend_mode: "auto",
   web_engine: "selenium",
   wda_bundle: "",
-  entry_paths: [] as string[],
-});
+};
+export const form = reactive({ ...defaultForm, entry_paths: [] as string[] });
 
 export const artifactEntries = ref<{ path: string; kind: string; name: string }[]>([]);
 export const artifactEntriesLoading = ref(false);
 export const artifactEntriesError = ref("");
+export const artifactEntriesFor = ref("");
 
 export const uploadName = ref("");
 export const uploadFile = ref<File | null>(null);
@@ -75,7 +76,7 @@ export const reportFilter = reactive({
   platform: "",
 });
 
-export const scheduleForm = reactive({
+const defaultScheduleForm = {
   name: "Nightly",
   delay_sec: 0,
   interval_sec: 0,
@@ -94,8 +95,8 @@ export const scheduleForm = reactive({
   webhook_url: "",
   parallel: false,
   parallel_workers: 0,
-  entry_paths: [] as string[],
-});
+};
+export const scheduleForm = reactive({ ...defaultScheduleForm, entry_paths: [] as string[] });
 export const scheduleEditId = ref("");
 export const scheduleMsg = ref("");
 export const scheduleMsgOk = ref(true);
@@ -151,29 +152,72 @@ export type JobFormSnapshot = {
 };
 export type JobTemplate = { name: string; saved_at: string; form: JobFormSnapshot };
 
-const JOB_TEMPLATES_KEY = "ap.mc.job.templates.v1";
-const JOB_LAST_KEY = "ap.mc.job.last.v1";
+// Browser-wide v1 values have no owner and cannot be restored safely.
+const JOB_TEMPLATES_KEY = "ap.mc.job.templates.v2";
+const JOB_LAST_KEY = "ap.mc.job.last.v2";
 
-function readJobTemplates(): JobTemplate[] {
-  try {
-    const raw = localStorage.getItem(JOB_TEMPLATES_KEY);
-    const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr) ? arr : [];
-  } catch {
-    return [];
-  }
+export const jobTemplates = ref<JobTemplate[]>([]);
+export const lastJobConfig = ref<JobFormSnapshot | null>(null);
+
+function accountStorageKey(key: string, userId: string): string {
+  return `${key}:${encodeURIComponent(userId)}`;
 }
 
-function readLastJobConfig(): JobFormSnapshot | null {
+function readAccountValue(key: string, userId: string): unknown {
+  if (!userId) return null;
   try {
-    const raw = localStorage.getItem(JOB_LAST_KEY);
-    return raw ? (JSON.parse(raw) as JobFormSnapshot) : null;
+    const raw = localStorage.getItem(accountStorageKey(key, userId));
+    return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
   }
 }
 
-export const JOB_TEMPLATES_STORAGE_KEY = JOB_TEMPLATES_KEY;
-export const JOB_LAST_STORAGE_KEY = JOB_LAST_KEY;
-export const jobTemplates = ref<JobTemplate[]>(readJobTemplates());
-export const lastJobConfig = ref<JobFormSnapshot | null>(readLastJobConfig());
+function saveAccountValue(key: string, userId: string, value: unknown) {
+  if (!userId) return;
+  try {
+    localStorage.setItem(accountStorageKey(key, userId), JSON.stringify(value));
+  } catch {
+    // Storage is optional in private browsers and when quota is exhausted.
+  }
+}
+
+export function restoreJobPreferences(userId: string) {
+  const templates = readAccountValue(JOB_TEMPLATES_KEY, userId);
+  jobTemplates.value = Array.isArray(templates) ? templates : [];
+  const last = readAccountValue(JOB_LAST_KEY, userId);
+  lastJobConfig.value = last && typeof last === "object" ? last as JobFormSnapshot : null;
+}
+
+export function persistJobTemplates(userId: string) {
+  saveAccountValue(JOB_TEMPLATES_KEY, userId, jobTemplates.value);
+}
+
+export function persistLastJobConfig(userId: string, snapshot: JobFormSnapshot) {
+  lastJobConfig.value = snapshot;
+  saveAccountValue(JOB_LAST_KEY, userId, snapshot);
+}
+
+export function resetExecutionDrafts() {
+  resetJobDraft();
+  resetScheduleDraft();
+  submitting.value = false;
+  Object.assign(compareForm, { left: "", right: "" });
+  compareResult.value = null;
+  compareMsg.value = "";
+  compareOk.value = true;
+  Object.assign(reportFilter, { app_build_id: "", artifact_id: "", platform: "" });
+}
+
+export function resetJobDraft(projectId = "") {
+  Object.assign(form, { ...defaultForm, project_id: projectId, entry_paths: [] });
+  jobMsg.value = "";
+  jobMsgOk.value = true;
+}
+
+export function resetScheduleDraft(projectId = "") {
+  Object.assign(scheduleForm, { ...defaultScheduleForm, project_id: projectId, entry_paths: [] });
+  scheduleEditId.value = "";
+  scheduleMsg.value = "";
+  scheduleMsgOk.value = true;
+}

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import tempfile
 import threading
 import time
 import uuid
-from dataclasses import replace as dc_replace
+from dataclasses import dataclass, replace as dc_replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import httpx
+from pydantic import ValidationError
 
 from autopilot_platform.core.constants import (
     DEFAULT_API_TOKEN, JOB_CLAIM_GENERATION_CAPABILITY, JOB_LEASE_HEARTBEAT_CAPABILITY, JobStatus,
@@ -31,11 +34,42 @@ from .pending_results import result_directory, stage_result
 _HTTP_ERRS = (
     OSError,
     RuntimeError,
-    ValueError,
+    json.JSONDecodeError,
     TypeError,
     AttributeError,
     httpx.HTTPError,
 )
+_PERMANENT_EVIDENCE_REJECTION = frozenset({400, 403, 404, 409, 413, 422})
+_EVIDENCE_RETRY_INTERVAL = 30.0
+
+
+def _normalize_claim_time(claim_time: Any) -> str:
+    return claim_time.isoformat() if hasattr(claim_time, "isoformat") else str(claim_time or "")
+
+
+def _same_claim_generation(left: Any, right: Any) -> bool:
+    s_left = _normalize_claim_time(left)
+    s_right = _normalize_claim_time(right)
+    if s_left == s_right:
+        return True
+    if not s_left or not s_right:
+        return False
+    try:
+        dt_left = datetime.fromisoformat(s_left.replace("Z", "+00:00"))
+        dt_right = datetime.fromisoformat(s_right.replace("Z", "+00:00"))
+        if dt_left.tzinfo is not None:
+            dt_left = dt_left.astimezone(timezone.utc)
+        if dt_right.tzinfo is not None:
+            dt_right = dt_right.astimezone(timezone.utc)
+        return dt_left == dt_right
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True)
+class ReportDelivery:
+    documents_uploaded: bool = False
+    evidence_pending: bool = False
 
 
 def _http_status_code(exc: httpx.HTTPStatusError) -> int | None:
@@ -69,10 +103,10 @@ def _upload_report_bundle(
     *,
     attempts: int = 3,
     claimed_at=None,
-) -> bool:
-    """上传 report.html 与 result.json（若存在）；evidence.zip 尽力而为。"""
+) -> ReportDelivery:
+    """Track the report documents and evidence independently."""
     if not report_path or not os.path.isfile(report_path):
-        return False
+        return ReportDelivery()
     report_dir = os.path.dirname(os.path.abspath(report_path))
     claim = {"claimed_at": claimed_at} if claimed_at else {}
 
@@ -82,13 +116,25 @@ def _upload_report_bundle(
             try:
                 fn()
                 return True
+            except httpx.HTTPStatusError as exc:
+                last = exc
+                code = _http_status_code(exc)
+                print(
+                    f"[runner] {label} upload failed attempt={i + 1}: {exc}",
+                    flush=True,
+                )
+                if code in _PERMANENT_EVIDENCE_REJECTION:
+                    break
+                if i + 1 < attempts:
+                    time.sleep(0.35 * (i + 1))
             except _HTTP_ERRS as exc:
                 last = exc
                 print(
                     f"[runner] {label} upload failed attempt={i + 1}: {exc}",
                     flush=True,
                 )
-                time.sleep(0.35 * (i + 1))
+                if i + 1 < attempts:
+                    time.sleep(0.35 * (i + 1))
         if last is not None:
             print(f"[runner] {label} upload gave up: {last}", flush=True)
         return False
@@ -110,13 +156,16 @@ def _upload_report_bundle(
         if json_ok:
             print(f"[runner] upload result.json job={job_id}", flush=True)
     evidence_zip = os.path.join(report_dir, "evidence.zip")
+    evidence_pending = False
     if os.path.isfile(evidence_zip):
         if _retry(
             "evidence.zip",
             lambda: client.upload_evidence_zip(job_id, runner_id, evidence_zip, **claim),
         ):
             print(f"[runner] upload evidence.zip job={job_id}", flush=True)
-    return bool(html_ok and json_ok)
+        else:
+            evidence_pending = True
+    return ReportDelivery(html_ok and json_ok, evidence_pending)
 
 
 class RunnerAgent:
@@ -136,7 +185,13 @@ class RunnerAgent:
         self.hostname = hostname or socket.gethostname()
         self._slots = JobSlotTracker()
         self._result_directory = result_directory(server, self.runner_id)
+        self._next_evidence_retry = 0.0
+        self._stop_requested = threading.Event()
+        stop_file = os.environ.get("MC_RUNNER_STOP_FILE")
+        self._stop_file = Path(stop_file) if stop_file else None
         self._cancel: dict[str, threading.Event] = {}
+        self.remote_cancelled_ids: set[str] = set()
+        self._claim_revoked_ids: set[str] = set()
         self._job_claim_generations: dict[str, str] = {}
         self._job_udids: dict[str, list[str]] = {}
         self._offline_jobs: set[str] = set()
@@ -152,13 +207,22 @@ class RunnerAgent:
         # Platform 暂不可达时仍沿用最近一次持久化 allowlist。
         self._device_policy = load_device_policy(self.runner_id)
 
-    def _heartbeat_once(self, client: PlatformClient) -> None:
+    def _heartbeat_once(self, client: PlatformClient) -> list[Any]:
         with self._state_lock:
             policy = sync_exclude_udids(self.runner_id, self._device_policy)
             self._device_policy = policy
         inventory = list_local_devices()
         devices = policy.filter(inventory)
         caps, host_backends = probe_host_capabilities()
+        active_jobs = self._slots.job_ids()
+        with self._state_lock:
+            claim_generations = self._job_claim_generations.copy()
+        active_claims = {
+            job_id: norm
+            for job_id in active_jobs
+            if job_id in claim_generations
+            and (norm := _normalize_claim_time(claim_generations[job_id]))
+        }
         body = HeartbeatIn(
             runner_id=self.runner_id,
             devices=devices,
@@ -166,13 +230,15 @@ class RunnerAgent:
             policy_revision=policy.revision,
             capabilities=[*caps, JOB_CLAIM_GENERATION_CAPABILITY, JOB_LEASE_HEARTBEAT_CAPABILITY],
             host_backends=host_backends,
-            active_job_ids=self._slots.job_ids(),
+            active_job_ids=active_jobs,
+            active_job_claims=active_claims,
         )
         try:
             response = client.heartbeat(body)
             self._device_policy = update_device_policy(
                 self.runner_id, self._device_policy, response
             )
+            return inventory
         except httpx.HTTPStatusError as exc:
             # 兜底：Platform 仍返回 404（旧版）时补注册再心跳一次
             if _http_status_code(exc) == 404:
@@ -181,7 +247,7 @@ class RunnerAgent:
                 self._device_policy = update_device_policy(
                     self.runner_id, self._device_policy, response
                 )
-                return
+                return inventory
             raise
 
     def _sync_remote_sessions(self, client: PlatformClient) -> None:
@@ -234,43 +300,58 @@ class RunnerAgent:
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
 
-    def _signal_missing_devices(self) -> None:
-        present = {d.udid for d in list_local_devices()}
-        for jid, ev in list(self._cancel.items()):
+    def _signal_missing_devices(self, inventory: list[Any] | None = None) -> None:
+        devices = list_local_devices() if inventory is None else inventory
+        present = {d.udid for d in devices}
+        with self._state_lock:
+            items = [
+                (jid, ev, list(self._job_udids.get(jid, [])))
+                for jid, ev in self._cancel.items()
+            ]
+        for jid, ev, udids in items:
             if ev.is_set():
                 continue
-            missing = [uid for uid in self._job_udids.get(jid, []) if uid not in present]
+            missing = [uid for uid in udids if uid not in present]
             if not missing:
                 continue
-            self._offline_jobs.add(jid)
+            with self._state_lock:
+                self._offline_jobs.add(jid)
             ev.set()
             print(f"[runner] job {jid} device offline: {','.join(missing)}", flush=True)
 
     def _poll_cancel(self, client: PlatformClient) -> None:
-        items = list(self._cancel.items())
+        with self._state_lock:
+            items = [
+                (jid, ev, self._job_claim_generations.get(jid))
+                for jid, ev in self._cancel.items()
+            ]
         if not items:
             return
-        for jid, ev in items:
+        for jid, ev, claimed_at in items:
             if ev is None or ev.is_set():
                 continue
-            claimed_at = self._job_claim_generations.get(jid)
             try:
                 job = client.get_job(jid)
             except (*_HTTP_ERRS,) as exc:
                 print(f"[runner] cancel-poll: {exc}", flush=True)
                 continue
-            if self._cancel.get(jid) is not ev:
-                continue
+            with self._state_lock:
+                if self._cancel.get(jid) is not ev:
+                    continue
             st = job.status
             val = getattr(st, "value", st)
             if val == JobStatus.CANCELLED.value:
+                with self._state_lock:
+                    self.remote_cancelled_ids.add(jid)
                 ev.set()
                 print(f"[runner] job {jid} cancelled remotely; signaling stop", flush=True)
             elif claimed_at and (
                 job.runner_id != self.runner_id
-                or job.claimed_at != claimed_at
+                or not _same_claim_generation(job.claimed_at, claimed_at)
                 or val not in (JobStatus.CLAIMED.value, JobStatus.RUNNING.value)
             ):
+                with self._state_lock:
+                    self._claim_revoked_ids.add(jid)
                 ev.set()
                 print(f"[runner] job {jid} claim is no longer active; signaling stop", flush=True)
 
@@ -287,10 +368,12 @@ class RunnerAgent:
                 try:
                     while not self._hb_stop.wait(self.poll_interval):
                         try:
-                            self._heartbeat_once(hb_client)
-                            self._signal_missing_devices()
+                            inventory = self._heartbeat_once(hb_client)
+                            self._signal_missing_devices(inventory)
                             self._sync_remote_sessions(hb_client)
                             self._poll_cancel(hb_client)
+                        except ValidationError:
+                            raise
                         except (*_HTTP_ERRS,) as exc:
                             print(f"[runner] exec-heartbeat: {exc}", flush=True)
                 finally:
@@ -324,23 +407,29 @@ class RunnerAgent:
 
     def _submit_result(
         self, client: PlatformClient, job_id: str, result: Any, *, claimed_at=None,
-        cleanup_report: str = "",
+        cleanup_report: str = "", evidence_report: str = "",
     ) -> None:
         body = result.to_dict() if hasattr(result, "to_dict") else result.model_dump(mode="json")
-        claim_time = claimed_at.isoformat() if hasattr(claimed_at, "isoformat") else claimed_at
+        claim_time: str | None = (
+            claimed_at.isoformat()
+            if claimed_at is not None and hasattr(claimed_at, "isoformat")
+            else (str(claimed_at) if claimed_at else None)
+        )
         try:
-            pending = stage_result(self._result_directory, job_id, claim_time, {
+            pending = stage_result(self._result_directory, job_id, claim_time or "", {
                 "job_id": job_id,
                 "claimed_at": claim_time,
                 "result": body,
                 "cleanup_report": cleanup_report,
+                "evidence_report": evidence_report,
             })
         except OSError as exc:
             print(f"[runner] could not persist result for {job_id}: {exc}", flush=True)
             client.complete(job_id, self.runner_id, result, **({"claimed_at": claimed_at} if claimed_at else {}))
-            self._cleanup_uploaded_report(cleanup_report)
+            if not evidence_report:
+                self._cleanup_uploaded_report(cleanup_report)
             return
-        self._deliver_result(client, pending, result, job_id, claim_time, cleanup_report)
+        self._deliver_result(client, pending, result, job_id, claim_time, cleanup_report, evidence_report)
 
     @staticmethod
     def _cleanup_uploaded_report(report_path: str) -> None:
@@ -353,7 +442,7 @@ class RunnerAgent:
 
     def _deliver_result(
         self, client: PlatformClient, path: Path, result, job_id: str,
-        claimed_at: str | None, cleanup_report: str,
+        claimed_at: str | None, cleanup_report: str, evidence_report: str,
     ) -> None:
         claim = {"claimed_at": claimed_at} if claimed_at else {}
         try:
@@ -369,8 +458,11 @@ class RunnerAgent:
         except (httpx.RequestError, OSError) as exc:
             print(f"[runner] result pending for {job_id}: {exc}", flush=True)
             return
-        path.unlink(missing_ok=True)
-        self._cleanup_uploaded_report(cleanup_report)
+        if evidence_report:
+            path.replace(path.with_suffix(".evidence"))
+        else:
+            path.unlink(missing_ok=True)
+            self._cleanup_uploaded_report(cleanup_report)
 
     def _retry_pending_results(self, client: PlatformClient) -> None:
         active = set(self._slots.job_ids())
@@ -381,11 +473,47 @@ class RunnerAgent:
                 result = JobResultIn.model_validate(pending["result"])
                 claimed_at = pending.get("claimed_at")
                 cleanup_report = str(pending.get("cleanup_report") or "")
+                evidence_report = str(pending.get("evidence_report") or "")
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 print(f"[runner] invalid pending result {path.name}: {exc}", flush=True)
                 continue
             if job_id not in active:
-                self._deliver_result(client, path, result, job_id, claimed_at, cleanup_report)
+                self._deliver_result(client, path, result, job_id, claimed_at, cleanup_report, evidence_report)
+
+    def _retry_pending_evidence(self, client: PlatformClient, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now < self._next_evidence_retry:
+            return
+        self._next_evidence_retry = now + _EVIDENCE_RETRY_INTERVAL
+        active = set(self._slots.job_ids())
+        for path in self._result_directory.glob("*.evidence"):
+            try:
+                pending = json.loads(path.read_text(encoding="utf-8"))
+                job_id = str(pending["job_id"])
+                report_path = Path(pending["evidence_report"])
+                evidence_path = report_path.with_name("evidence.zip")
+                claimed_at = pending.get("claimed_at")
+                if job_id in active:
+                    continue
+                if not evidence_path.is_file():
+                    raise FileNotFoundError(evidence_path)
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                path.replace(path.with_suffix(".evidence.rejected"))
+                print(f"[runner] local evidence record retained: {exc}", flush=True)
+                continue
+            try:
+                claim = {"claimed_at": claimed_at} if claimed_at else {}
+                client.upload_evidence_zip(job_id, self.runner_id, str(evidence_path), **claim)
+            except httpx.HTTPStatusError as exc:
+                if _http_status_code(exc) in _PERMANENT_EVIDENCE_REJECTION:
+                    path.replace(path.with_suffix(".evidence.rejected"))
+                print(f"[runner] evidence retained for {job_id}: {exc}", flush=True)
+            except (httpx.RequestError, OSError) as exc:
+                print(f"[runner] evidence retry pending for {job_id}: {exc}", flush=True)
+            else:
+                path.unlink(missing_ok=True)
+                self._cleanup_uploaded_report(str(pending.get("cleanup_report") or ""))
+                print(f"[runner] replayed evidence for {job_id}", flush=True)
 
     def _fail_claimed(self, client: PlatformClient, job_id: str, error: str, *, claimed_at=None) -> None:
         try:
@@ -409,14 +537,33 @@ class RunnerAgent:
         except (*_HTTP_ERRS,) as exc:
             print(f"[runner] nack failed for {job_id}: {exc}", flush=True)
 
+    def _interrupted_by_runner_shutdown(self, job_id: str) -> bool:
+        with self._state_lock:
+            return (
+                self._stop_requested.is_set()
+                and job_id not in self.remote_cancelled_ids
+                and job_id not in self._claim_revoked_ids
+                and job_id not in self._offline_jobs
+            )
+
     def _run_claimed_job(self, job, cancel_ev: threading.Event) -> None:
         claimed_at = getattr(job, "claimed_at", None)
         claim = {"claimed_at": claimed_at} if claimed_at else {}
         with PlatformClient(self.server, self.token) as client:
             try:
+                if self._interrupted_by_runner_shutdown(job.id):
+                    self._nack_claimed(
+                        client, job.id, "runner shutting down", claimed_at=claimed_at
+                    )
+                    return
                 try:
                     client.mark_running(job.id, self.runner_id, **claim)
                 except (*_HTTP_ERRS, PermissionError) as exc:
+                    if self._interrupted_by_runner_shutdown(job.id):
+                        self._nack_claimed(
+                            client, job.id, "runner shutting down", claimed_at=claimed_at
+                        )
+                        return
                     print(f"[runner] skip job {job.id}: {exc}", flush=True)
                     self._fail_claimed(client, job.id, f"标记运行失败：{exc}", claimed_at=claimed_at)
                     return
@@ -424,6 +571,11 @@ class RunnerAgent:
                 try:
                     result = execute_job(job, client, cancel_event=cancel_ev)
                 except Exception as exc:  # noqa: BLE001 — 防止执行线程未交卷崩溃导致任务卡死
+                    if self._interrupted_by_runner_shutdown(job.id):
+                        self._nack_claimed(
+                            client, job.id, "runner shutting down", claimed_at=claimed_at
+                        )
+                        return
                     print(f"[runner] execute job={job.id} crashed: {exc}", flush=True)
                     self._fail_claimed(
                         client, job.id, f"执行器异常：{exc}", claimed_at=claimed_at
@@ -437,17 +589,34 @@ class RunnerAgent:
                 status_val = (
                     result.status.value if hasattr(result.status, "value") else str(result.status)
                 )
+                report_path = (
+                    (result.report.report_path if result.report else "") or ""
+                )
+                if (
+                    status_val != JobStatus.SUCCEEDED.value
+                    and cancel_ev.is_set()
+                    and self._interrupted_by_runner_shutdown(job.id)
+                ):
+                    self._cleanup_uploaded_report(report_path)
+                    print(
+                        f"[runner] job={job.id} interrupted by runner shutdown; nacking back to queue",
+                        flush=True,
+                    )
+                    self._nack_claimed(
+                        client, job.id, "runner shutting down", claimed_at=claimed_at
+                    )
+                    return
                 if job.id in self._offline_jobs and status_val != JobStatus.SUCCEEDED.value:
                     result = result.with_error(DEVICE_OFFLINE_ERROR)
                 elif cancel_ev.is_set() and not (result.error or "").strip():
                     result = result.with_error("任务执行中被取消")
-                report_path = (
-                    (result.report.report_path if result.report else "") or ""
-                )
-                report_uploaded = False
+                if (result.error or "").startswith("device_offline:"):
+                    self._submit_result(client, job.id, dc_replace(result, report=None), claimed_at=claimed_at)
+                    return
+                delivery = ReportDelivery()
                 try:
                     if report_path:
-                        report_uploaded = _upload_report_bundle(
+                        delivery = _upload_report_bundle(
                             client, job.id, self.runner_id, report_path, **claim
                         )
                 except (*_HTTP_ERRS,) as exc:
@@ -455,7 +624,10 @@ class RunnerAgent:
                         f"[runner] report upload failed; local files retained: {exc}",
                         flush=True,
                     )
-                if report_path and os.path.isfile(report_path) and not report_uploaded:
+                if delivery.evidence_pending:
+                    note = "证据包未能上传到平台（本地文件已保留）"
+                    result = dc_replace(result, log=(result.log or "") + f"\n[runner] {note}\n")
+                if report_path and os.path.isfile(report_path) and not delivery.documents_uploaded:
                     note = "报告或 result.json 未能上传到平台（本地文件已保留）"
                     err = (result.error or "").strip()
                     merged = f"{err}; {note}" if err else note
@@ -474,28 +646,44 @@ class RunnerAgent:
                     )
                 self._submit_result(
                     client, job.id, result, claimed_at=claimed_at,
-                    cleanup_report=report_path if report_uploaded else "",
+                    cleanup_report=report_path if delivery.documents_uploaded else "",
+                    evidence_report=report_path if delivery.evidence_pending else "",
                 )
             finally:
-                self._cancel.pop(job.id, None)
-                self._job_claim_generations.pop(job.id, None)
-                self._job_udids.pop(job.id, None)
-                self._offline_jobs.discard(job.id)
+                with self._state_lock:
+                    self._cancel.pop(job.id, None)
+                    self.remote_cancelled_ids.discard(job.id)
+                    self._claim_revoked_ids.discard(job.id)
+                    self._job_claim_generations.pop(job.id, None)
+                    self._job_udids.pop(job.id, None)
+                    self._offline_jobs.discard(job.id)
                 self._slots.release(job.id)
                 self._maybe_stop_exec_heartbeat()
 
     def run_once(self, client: PlatformClient) -> bool:
+        if self._stop_requested.is_set():
+            return False
         self._retry_pending_results(client)
+        self._retry_pending_evidence(client)
         self._heartbeat_once(client)
         self._ensure_remote_sync()
         self._sync_remote_sessions(client)
         self._reap_job_threads()
 
+        if self._stop_requested.is_set():
+            return False
         t_claim = time.monotonic()
         wait_sec = 0 if self._slots.has_any() else min(25, max(0, int(self.poll_interval * 8)))
+        if self._stop_file is not None:
+            wait_sec = min(wait_sec, 2)
         job = client.claim(self.runner_id, wait_sec=wait_sec)
         if job is None:
             return self._slots.has_any()
+        if self._stop_requested.is_set():
+            self._nack_claimed(
+                client, job.id, "runner shutting down", claimed_at=getattr(job, "claimed_at", None)
+            )
+            return False
         print(
             f"[runner] claim job={job.id} name={job.name!r} "
             f"({time.monotonic() - t_claim:.2f}s)",
@@ -508,8 +696,19 @@ class RunnerAgent:
             return True
         cancel_ev = threading.Event()
         with self._state_lock:
+            if self._stop_requested.is_set():
+                self._slots.release(job.id)
+                self._nack_claimed(
+                    client,
+                    job.id,
+                    "runner shutting down",
+                    claimed_at=getattr(job, "claimed_at", None),
+                )
+                return False
             if claim_time := getattr(job, "claimed_at", None):
-                self._job_claim_generations[job.id] = claim_time
+                norm_claim = _normalize_claim_time(claim_time)
+                if norm_claim:
+                    self._job_claim_generations[job.id] = norm_claim
             self._cancel[job.id] = cancel_ev
             self._job_udids[job.id] = [
                 str(u).strip() for u in (getattr(job, "device_udids", None) or []) if str(u).strip()
@@ -524,6 +723,28 @@ class RunnerAgent:
         self._job_threads[job.id] = th
         th.start()
         return True
+
+    def request_stop(self) -> None:
+        self._stop_requested.set()
+        with self._state_lock:
+            for cancel in self._cancel.copy().values():
+                cancel.set()
+
+    def _watch_stop_file(self, path: Path) -> None:
+        while not self._stop_requested.is_set():
+            if path.exists():
+                self.request_stop()
+                return
+            self._stop_requested.wait(0.2)
+
+    def drain(self, client: PlatformClient) -> None:
+        self.request_stop()
+        for thread in tuple(self._job_threads.values()):
+            thread.join()
+        self._reap_job_threads()
+        self._maybe_stop_exec_heartbeat()
+        self._retry_pending_results(client)
+        self._retry_pending_evidence(client, force=True)
 
     def register(self, client: PlatformClient) -> None:
         caps, host_backends = probe_host_capabilities()
@@ -576,22 +797,51 @@ def run_forever(
     except RunnerInstanceBusyError as exc:
         print(f"[runner] abort: {exc}", flush=True)
         raise SystemExit(2) from exc
+    prev_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_stop_signal(_signum: int, _frame: Any) -> None:
+            agent.request_stop()
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _handle_stop_signal)
+                except (OSError, ValueError):
+                    pass
     try:
         with PlatformClient(server, token) as client:
+            if agent._stop_file is not None:
+                if agent._stop_file.exists():
+                    return
+                threading.Thread(
+                    target=agent._watch_stop_file,
+                    args=(agent._stop_file,),
+                    name=f"runner-stop-{agent.runner_id}",
+                    daemon=True,
+                ).start()
             agent.register(client)
             print(f"[runner] id={agent.runner_id} server={server}", flush=True)
-            while True:
-                try:
-                    did = agent.run_once(client)
-                    if not did:
-                        # claim 已 wait；仅短退避，避免双重空闲等待
-                        time.sleep(min(0.5, agent.poll_interval))
-                except KeyboardInterrupt:
-                    print("[runner] stopped", flush=True)
-                    break
-                except Exception as exc:
-                    print(f"[runner] error: {exc}", flush=True)
-                    time.sleep(agent.poll_interval)
+            try:
+                while not agent._stop_requested.is_set():
+                    try:
+                        if not agent.run_once(client):
+                            agent._stop_requested.wait(min(0.5, agent.poll_interval))
+                    except Exception as exc:
+                        print(f"[runner] error: {exc}", flush=True)
+                        agent._stop_requested.wait(agent.poll_interval)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                agent.drain(client)
+                print("[runner] stopped", flush=True)
     finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        agent._stop_requested.set()
         agent.stop_remote_sync()
         lock.release()

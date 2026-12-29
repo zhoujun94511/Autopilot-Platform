@@ -12,8 +12,7 @@ import logging
 from pathlib import Path
 from typing import Any, Callable
 
-from .binding_coverage import status_for_passed_case
-from .case_trace import has_mapping_required, logical_case_id_from_path
+from ..report.result_json import cases_from_suite
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +50,17 @@ def collect_status_targets(
     优先级：MAPPING_REQUIRED > DEBUGGING > PENDING_VERIFY > BINDING_PARTIAL > EXECUTABLE
     """
     buckets: dict[str, list[str]] = {k: [] for k in _STATUS_KEYS}
-    chosen: dict[str, str] = {}
+    for cid, (status, _revision) in _run_evidence(suite, project_dir).items():
+        if cid not in buckets[status]:
+            buckets[status].append(cid)
+    return buckets
+
+
+def _run_evidence(
+    suite: Any, project_dir: str | None
+) -> dict[str, tuple[str, str]]:
+    """按 logical_case_id 聚合多修订运行证据，采用最坏状态优先（DEBUGGING > EXECUTABLE）。"""
+    chosen: dict[str, tuple[str, str]] = {}
     priority = {
         "EXECUTABLE": 1,
         "BINDING_PARTIAL": 2,
@@ -59,45 +68,24 @@ def collect_status_targets(
         "DEBUGGING": 4,
         "MAPPING_REQUIRED": 5,
     }
-    root = project_dir or _project_dir_from_suite(suite)
-
-    for rr in getattr(suite, "results", None) or []:
-        path = str(getattr(rr, "source_path", "") or "")
-        cid = logical_case_id_from_path(path)
-        if not cid:
+    root = project_dir or _project_dir_from_suite(suite) or ""
+    for row in cases_from_suite(suite, project_dir=root):
+        cid = str(row.get("logical_case_id") or "").strip()
+        status = row.get("automation_status_evidence")
+        if not cid or status not in priority:
             continue
-        if bool(getattr(rr, "passed", False)):
-            status = status_for_passed_case(
-                tc_path=path,
-                logical_case_id=cid,
-                project_dir=root,
-            )
-            if status in ("EXECUTABLE", "BINDING_PARTIAL") and _suite_case_missing_verification(rr):
-                status = "PENDING_VERIFY"
-        elif has_mapping_required(path):
-            status = "MAPPING_REQUIRED"
-        else:
-            status = "DEBUGGING"
-        prev = chosen.get(cid)
-        if prev is None or priority[status] >= priority[prev]:
-            chosen[cid] = status
-
-    for cid, status in chosen.items():
-        buckets.setdefault(status, []).append(cid)
-    return buckets
-
-
-def _suite_case_missing_verification(rr: Any) -> bool:
-    for sr in getattr(rr, "results", None) or []:
-        iid = str(getattr(sr, "intent_id", "") or "")
-        hit = str(getattr(sr, "binding_hit", "") or "")
-        if not (iid or hit):
+        rev = str(row.get("revision_id") or "")
+        if cid not in chosen:
+            chosen[cid] = (status, rev)
             continue
-        if str(getattr(sr, "status", "") or "") != "PASS":
-            continue
-        if str(getattr(sr, "verification_status", "") or "") == "missing":
-            return True
-    return False
+        prev_status, prev_rev = chosen[cid]
+        if priority[status] > priority[prev_status]:
+            chosen[cid] = (status, rev or prev_rev)
+        elif priority[status] == priority[prev_status]:
+            chosen[cid] = (status, rev or prev_rev)
+        elif not prev_rev and rev:
+            chosen[cid] = (prev_status, rev)
+    return chosen
 
 
 def collect_logical_ids_by_outcome(suite: Any) -> tuple[list[str], list[str]]:
@@ -132,7 +120,11 @@ def sync_statuses_after_run(
     """回写各 automation_status。返回 {status: (ok, failed)}。"""
     from .status_sync import patch_automation_status
 
-    targets = collect_status_targets(suite, project_dir=project_dir)
+    evidence = _run_evidence(suite, project_dir)
+    targets = {
+        s: [cid for cid, (value, _) in evidence.items() if value == s]
+        for s in _STATUS_KEYS
+    }
     out: dict[str, tuple[int, int]] = {k: (0, 0) for k in _STATUS_KEYS}
     total = sum(len(v) for v in targets.values())
     if client is None:
@@ -144,7 +136,14 @@ def sync_statuses_after_run(
     for status, ids in targets.items():
         if not ids:
             continue
-        ok, bad = patch_automation_status(client, ids, status)
+        records = [
+            (cid, rev) for cid, (value, rev) in evidence.items() if value == status
+        ]
+        ok = bad = 0
+        for cid, rev in records:
+            passed, failed = patch_automation_status(client, [cid], status, revisions={cid: rev})
+            ok += passed
+            bad += failed
         out[status] = (ok, bad)
         if log:
             log(
@@ -159,6 +158,7 @@ def try_sync_run_statuses_with_session(
     *,
     log: Callable[[str], None] | None = None,
     project_dir: str | None = None,
+    context_is_current: Callable[[], bool] | None = None,
 ) -> dict[str, tuple[int, int]]:
     """有用户会话则回写通过/失败状态；否则跳过。"""
     from .client import MgmtClientError
@@ -176,7 +176,9 @@ def try_sync_run_statuses_with_session(
                 log("跳过状态回写（未选择管理台项目空间）")
             return empty
         has_user = bool(
-            settings.mc_jwt() or (settings.mc_username() and settings.mc_password())
+            settings.mc_jwt()
+            or settings.mc_refresh()
+            or (settings.mc_username() and settings.mc_password())
         )
         if not has_user:
             if log:
@@ -184,7 +186,7 @@ def try_sync_run_statuses_with_session(
             return empty
         from .auth_api import ensure_user_session
 
-        client, _ = ensure_user_session(require=False)
+        client, _ = ensure_user_session(require=True)
     except (MgmtClientError, Exception) as exc:  # noqa: BLE001
         logger.debug("ensure_user_session skipped: %s", exc)
         if log:
@@ -195,6 +197,10 @@ def try_sync_run_statuses_with_session(
             log("跳过状态回写（无管理台会话）")
         return empty
     try:
+        if context_is_current is not None and not context_is_current():
+            if log:
+                log("管理台上下文已切换，已保留原工程报告")
+            return empty
         out = sync_statuses_after_run(
             suite, client=client, log=log, project_dir=project_dir
         )

@@ -582,12 +582,23 @@ async function onSend(retryText?: string) {
         if (ev.stream_mode === "token" || ev.stream_mode === "buffered") {
           streamMode.value = ev.stream_mode;
         }
-        if (ev.type === "chunk" || ev.type === "end") {
-          streamingText.value = ev.full_response || ev.content || "";
+        if (ev.type === "chunk") {
+          if (typeof ev.full_response === "string") {
+            streamingText.value = ev.full_response;
+          } else if (ev.content) {
+            streamingText.value += ev.content;
+          }
           await scrollToBottom();
-        }
-        if (ev.type === "end" && Array.isArray(ev.suggestions)) {
-          gotSuggestions = ev.suggestions;
+        } else if (ev.type === "end") {
+          if (typeof ev.full_response === "string") {
+            streamingText.value = ev.full_response;
+          } else if (ev.content && !streamingText.value) {
+            streamingText.value = ev.content;
+          }
+          await scrollToBottom();
+          if (Array.isArray(ev.suggestions)) {
+            gotSuggestions = ev.suggestions;
+          }
         }
         if (ev.type === "error") {
           const err = new Error(ev.message || ev.content || "流式对话失败");
@@ -683,12 +694,21 @@ async function onSendEphemeral(text: string, isRetry: boolean) {
         if (ev.stream_mode === "token" || ev.stream_mode === "buffered") {
           streamMode.value = ev.stream_mode;
         }
-        if (ev.type === "chunk" || ev.type === "end") {
-          streamingText.value = ev.full_response || ev.content || "";
+        if (ev.type === "chunk") {
+          if (typeof ev.full_response === "string") {
+            streamingText.value = ev.full_response;
+          } else if (ev.content) {
+            streamingText.value += ev.content;
+          }
           await scrollToBottom();
-        }
-        if (ev.type === "end") {
-          finalText = ev.full_response || ev.content || "";
+        } else if (ev.type === "end") {
+          finalText = ev.full_response || streamingText.value || ev.content || "";
+          if (typeof ev.full_response === "string") {
+            streamingText.value = ev.full_response;
+          } else if (ev.content && !streamingText.value) {
+            streamingText.value = ev.content;
+          }
+          await scrollToBottom();
           if (Array.isArray(ev.suggestions)) gotSuggestions = ev.suggestions;
         }
         if (ev.type === "error") {

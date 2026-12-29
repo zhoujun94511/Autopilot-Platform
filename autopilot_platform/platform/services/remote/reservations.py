@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from autopilot_platform.core.constants import DEVICE_STATES_SCHEDULABLE
 from autopilot_platform.core.schemas import (
     DeviceReservationCreate,
     DeviceReservationOut,
@@ -24,6 +25,7 @@ from ...core.models import (
     new_id,
 )
 from ...core.list_page import slice_page
+from ...core.settings import managed_runner_id
 from ...tenancy.projects import is_platform_admin
 from ...tenancy.organizations import org_member_role
 
@@ -58,11 +60,13 @@ def can_user_manage_runner(
 ) -> bool:
     """平台管理员，或共享节点所属组织的 owner/admin，可管理设备选择策略。
 
-    私人 IDE 节点只由平台管理员管理，组织管理员看不到也不能操作。
+    私人 IDE 节点与托管 managed-local 节点只由平台管理员管理，组织管理员不能操作。
     """
     if is_platform_admin(auth):
         return True
     if runner_is_private(runner):
+        return False
+    if runner_source(runner) == "managed" or (runner.runner_id or "").strip() == managed_runner_id():
         return False
     if getattr(auth, "kind", "") != "user":
         return False
@@ -108,7 +112,11 @@ def username_can_use_runner(db: Session, username: str, runner: RunnerRow) -> bo
 
 
 def expire_reservations(
-    db: Session, *, device_id: str = "", commit: bool = True
+    db: Session,
+    *,
+    device_id: str = "",
+    runner_id: str = "",
+    commit: bool = True,
 ) -> list[str]:
     now = utcnow()
     q = select(DeviceReservationRow).where(
@@ -118,6 +126,14 @@ def expire_reservations(
     did = (device_id or "").strip()
     if did:
         q = q.where(DeviceReservationRow.device_id == did)
+    rid = (runner_id or "").strip()
+    if rid:
+        q = q.where(
+            DeviceReservationRow.device_id.in_(
+                select(DeviceRow.id).where(DeviceRow.runner_id == rid)
+            )
+        )
+    q = q.order_by(DeviceReservationRow.device_id, DeviceReservationRow.id)
     rows = list(db.scalars(q).all())
     expired_ids: list[str] = []
     for row in rows:
@@ -215,16 +231,42 @@ def create_reservation(
     if not can_user_use_device(db, auth, device):
         raise PermissionError("无权使用该设备")
     # 直连 API 也必须满足现有 org/project/resource-pool 可见性，不能只凭 device_id 绕过列表。
-    from ..execution.devices.board import list_tr_devices  # 延迟：board → scheduling → reservations
+    from ..execution.devices.board import visible_tr_device_ids  # 延迟：board → scheduling → reservations
+    from ..execution.devices.scheduling import (
+        _active_device_hold,
+        _runner_security_domain,
+    )
 
-    visible_ids = {
-        str(item.get("id") or "")
-        for item in list_tr_devices(db, auth=auth)[0]
-    }
+    visible_ids = visible_tr_device_ids(db, auth=auth)
     if device.id not in visible_ids:
         raise PermissionError("设备不在当前用户可用资源范围内")
+    if bool(getattr(device, "admin_disabled", False)):
+        raise ValueError("设备已停用维护，不能创建独立占用")
+    dev_state = (getattr(device, "state", None) or "ready").strip().lower()
+    if dev_state not in DEVICE_STATES_SCHEDULABLE:
+        raise ValueError("设备当前不可调度或存在冲突，不能创建独立占用")
     active_reservation(db, device.id)
     now = utcnow()
+    self_hold_kind, _, _ = _active_device_hold(db, device, now=now)
+    if self_hold_kind == "remote":
+        raise ValueError("设备正在远控中，不能创建独立占用")
+    self_runner = db_get(db, RunnerRow, device.runner_id)
+    self_domain = _runner_security_domain(self_runner)
+    peer_devices = list(
+        db.scalars(
+            select(DeviceRow).where(
+                DeviceRow.udid == device.udid,
+                DeviceRow.id != device.id,
+            )
+        ).all()
+    )
+    for peer in peer_devices:
+        peer_runner = db_get(db, RunnerRow, peer.runner_id)
+        if _runner_security_domain(peer_runner) != self_domain:
+            continue
+        peer_hold_kind, _, _ = _active_device_hold(db, peer, now=now)
+        if peer_hold_kind:
+            raise ValueError("设备在其他节点上已被占用或存在远控会话")
     reservation_id = new_id()
     locked = db.execute(
         update(DeviceRow)
@@ -313,12 +355,9 @@ def active_reservations_for_auth(
 ) -> tuple[list[DeviceReservationOut], int]:
 
     expire_reservations(db)
-    from ..execution.devices.board import list_tr_devices  # 延迟：board → scheduling → reservations
+    from ..execution.devices.board import visible_tr_device_ids  # 延迟：board → scheduling → reservations
 
-    visible_ids = {
-        str(item.get("id") or "")
-        for item in list_tr_devices(db, auth=auth)[0]
-    }
+    visible_ids = visible_tr_device_ids(db, auth=auth)
     rows = list(
         db.scalars(
             select(DeviceReservationRow)

@@ -6,7 +6,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import tempfile
+import threading
+from pathlib import Path
+from typing import Iterator
+
+
+def contracts_dir() -> Path:
+    """定位契约目录：wheel 安装态优先包内 ``autopilot/contracts``，源码态回退仓库根 ``contracts``。"""
+    pkg_contracts = Path(__file__).resolve().parent.parent / "contracts"
+    if pkg_contracts.is_dir():
+        return pkg_contracts
+    return Path(__file__).resolve().parent.parent.parent / "contracts"
 
 _SKIP_WALK_DIRS = {
     ".git",
@@ -110,9 +123,143 @@ def safe_path_under_project(project_dir: str, rel: str) -> str:
     if not root_abs or not os.path.isdir(root_abs):
         raise ValueError(f"project root not found: {project_dir!r}")
     path = os.path.normpath(os.path.join(root_abs, to_native(rel_n)))
-    if path != root_abs and not path.startswith(root_abs + os.sep):
+    path_nc = os.path.normcase(path)
+    root_nc = os.path.normcase(root_abs)
+    if path_nc != root_nc and not path_nc.startswith(root_nc + os.sep):
         raise ValueError(f"path escapes project: {rel!r}")
     return path
+
+
+_RUNNER_STAGING_PREFIXES = ("mc-art-", "mc-app-", "autopilot_")
+
+
+def _is_under_root(target_nc: str, root_path: str) -> bool:
+    root_real = os.path.realpath(to_native(root_path))
+    root_nc = os.path.normcase(root_real)
+    return target_nc == root_nc or target_nc.startswith(root_nc + os.sep)
+
+
+def _is_temp_staging_dir(path_str: str) -> bool:
+    if not path_str:
+        return False
+    temp_real = os.path.realpath(tempfile.gettempdir())
+    temp_nc = os.path.normcase(temp_real)
+    cand_real = os.path.realpath(to_native(path_str))
+    cand_nc = os.path.normcase(cand_real)
+    if not cand_nc.startswith(temp_nc + os.sep):
+        return False
+    rel = cand_real[len(temp_real) :].lstrip(os.sep)
+    first = rel.split(os.sep, 1)[0]
+    return first.startswith(_RUNNER_STAGING_PREFIXES)
+
+
+def _runner_allowed_roots(sandbox_root: str, project_dir: str = "") -> list[str]:
+    roots: list[str] = [sandbox_root]
+    extra = (os.environ.get("MC_RUNNER_ALLOWED_ROOTS") or "").strip()
+    if extra:
+        for item in extra.split(os.pathsep):
+            item = item.strip()
+            if item:
+                roots.append(item)
+    if project_dir and _is_temp_staging_dir(project_dir):
+        roots.append(project_dir)
+    return roots
+
+
+def assert_contained_path(
+    resolved_path: str,
+    *,
+    raw_path: str = "",
+    project_dir: str = "",
+) -> str:
+    """校验运行期解析出的目标路径未越过沙箱根或工程根（防 ../ 与符号链接逃逸）。"""
+    target_real = os.path.realpath(to_native(resolved_path))
+    target_nc = os.path.normcase(target_real)
+
+    sandbox_root = (os.environ.get("MC_RUNNER_PROJECT_ROOT") or "").strip()
+    if sandbox_root:
+        allowed_roots = _runner_allowed_roots(sandbox_root, project_dir=project_dir)
+        in_allowed = any(_is_under_root(target_nc, root) for root in allowed_roots)
+        if not in_allowed and not project_dir and _is_temp_staging_dir(target_real):
+            in_allowed = True
+        if not in_allowed:
+            raise ValueError(f"路径越出 Runner 工程沙箱: {raw_path or resolved_path!r}")
+
+    raw_native = to_native(raw_path or "")
+    if project_dir and (not raw_native or not os.path.isabs(raw_native)):
+        proj_real = os.path.realpath(to_native(project_dir))
+        proj_nc = os.path.normcase(proj_real)
+        if target_nc != proj_nc and not target_nc.startswith(proj_nc + os.sep):
+            raise ValueError(f"相对路径越出工程根目录: {raw_path or resolved_path!r}")
+    return resolved_path
+
+
+def _is_truthy(raw: str | None) -> bool:
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+_RUNNER_SANDBOX_LOCK = threading.Lock()
+_RUNNER_SANDBOX_DEPTH = 0
+
+
+def is_runner_sandbox_active() -> bool:
+    """返回当前进程是否处于 Runner 强制路径沙箱作用域内。"""
+    return _RUNNER_SANDBOX_DEPTH > 0
+
+
+@contextlib.contextmanager
+def runner_sandbox_scope() -> Iterator[None]:
+    """在 Runner 执行任务期间强制开启工程目录路径约束（支持并发任务与多线程工作池）。"""
+    global _RUNNER_SANDBOX_DEPTH
+    with _RUNNER_SANDBOX_LOCK:
+        _RUNNER_SANDBOX_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _RUNNER_SANDBOX_LOCK:
+            _RUNNER_SANDBOX_DEPTH = max(0, _RUNNER_SANDBOX_DEPTH - 1)
+
+
+def resolve_keyword_file(
+    path: str,
+    project_dir: str = "",
+    *,
+    allow_outside_when_local: bool = True,
+) -> str:
+    """解析关键字文件路径并强制沙箱边界校验。
+
+    - 相对路径基于 ``project_dir`` 解析（若为空则基于 ``os.getcwd()``），禁止 ``..`` 逃逸。
+    - Runner 沙箱模式（``runner_sandbox_scope()`` 或设置了 ``MC_RUNNER_PROJECT_ROOT`` 或
+      ``MC_DISABLE_LOCAL_PROJECT_DIR`` 为真值）始终强制 containment 校验，禁止访问工程外任意绝对路径。
+    - 本机 IDE/CLI 模式（未启用 Runner 沙箱）且 ``allow_outside_when_local=True``（默认）时，
+      允许用户显式选择的工程外绝对路径。
+    """
+    p = to_native(path)
+    if not p:
+        return ""
+    proj = to_native(project_dir or "")
+    if os.path.isabs(p):
+        resolved = p
+    elif proj:
+        resolved = join_project(proj, p)
+    else:
+        resolved = os.path.normpath(os.path.join(os.getcwd(), p))
+
+    sandbox_root = (os.environ.get("MC_RUNNER_PROJECT_ROOT") or "").strip()
+    disable_local = _is_truthy(os.environ.get("MC_DISABLE_LOCAL_PROJECT_DIR"))
+    if (
+        allow_outside_when_local
+        and os.path.isabs(p)
+        and not is_runner_sandbox_active()
+        and not sandbox_root
+        and not disable_local
+    ):
+        return resolved
+
+    assert_contained_path(resolved, raw_path=p, project_dir=proj)
+    if proj and os.path.isabs(p):
+        assert_contained_path(resolved, raw_path="", project_dir=proj)
+    return resolved
 
 
 def project_relative_or_abs(project_dir: str, abs_path: str) -> str:

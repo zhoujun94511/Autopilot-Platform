@@ -92,25 +92,35 @@ def delete_requirement(db: Session, req_id: str, auth: AuthContext) -> None:
     db.commit()
 
 def batch_delete_requirements(db: Session, item_ids: list[str], auth: AuthContext) -> dict:
-    for iid in item_ids or []:
-        rid = (iid or '').strip()
-        if not rid:
-            continue
-        row = db_get(db, RequirementRow, rid)
-        if row is None:
-            continue
-        design_access.ensure_row_project_write(db, auth, row.project_id)
+    raw_ids = [str(iid or '').strip() for iid in (item_ids or [])]
+    non_empty = list(dict.fromkeys(rid for rid in raw_ids if rid))
+    rows_by_id: dict[str, RequirementRow] = {}
+    if non_empty:
+        rows = list(
+            db.scalars(
+                select(RequirementRow).where(RequirementRow.id.in_(non_empty))
+            ).all()
+        )
+        rows_by_id = {str(r.id): r for r in rows}
+    checked_projects: set[str] = set()
+    for row in rows_by_id.values():
+        pid = str(row.project_id or '')
+        if pid not in checked_projects:
+            design_access.ensure_row_project_write(db, auth, pid)
+            checked_projects.add(pid)
     deleted = 0
     failed = 0
     errors: list[str] = []
-    for iid in item_ids or []:
-        try:
-            delete_requirement(db, iid, auth)
-            deleted += 1
-        except LookupError as exc:
+    seen_deleted: set[str] = set()
+    for rid in raw_ids:
+        row = rows_by_id.get(rid) if rid else None
+        if row is None or rid in seen_deleted:
             failed += 1
-            errors.append(str(exc))
-        except Exception as exc:
-            failed += 1
-            errors.append(f'{iid}: {exc}')
+            errors.append(f'需求不存在：{rid}')
+            continue
+        seen_deleted.add(rid)
+        db.delete(row)
+        deleted += 1
+    if deleted > 0:
+        db.commit()
     return {'success': failed == 0 and deleted > 0, 'deleted_count': deleted, 'failed_count': failed, 'message': f'已删除 {deleted} 条，失败 {failed} 条', 'errors': errors[:20]}

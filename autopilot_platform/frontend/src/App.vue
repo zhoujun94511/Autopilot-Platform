@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, computed, ref, onBeforeUnmount, watch } from "vue";
+import { nextTick, onMounted, onUnmounted, computed, defineAsyncComponent, ref, onBeforeUnmount, watch } from "vue";
 import { RouterLink, RouterView, useRoute } from "vue-router";
 import { storeToRefs } from "pinia";
 import { theme as antdThemeApi } from "ant-design-vue";
@@ -29,11 +29,13 @@ import {
   RotateCw,
   LogOut,
   AlertCircle,
+  WifiOff,
 } from "lucide-vue-next";
 import { useCapabilities } from "./composables/useCapabilities";
 import { useAuthStore } from "./stores/auth";
 import { useShellStore } from "./stores/shellStore";
 import { useTheme } from "./composables/useTheme";
+import { useI18n } from "./composables/useI18n";
 import { labelForTab, pathForTab, sectionIdForTab, sectionLabelForTab } from "./router/tabs";
 import { refreshPageFromToolbar } from "./composables/useManualPageRefresh";
 import { apiErrorMessage } from "./api";
@@ -46,17 +48,26 @@ import ProjectSelect from "./components/projects/ProjectSelect.vue";
 import InviteAcceptCard from "./components/projects/InviteAcceptCard.vue";
 import { platformRoleLabel } from "./components/projects/roleLabels";
 import AppNotifyHost from "./components/AppNotifyHost.vue";
+import ErrorBoundary from "./components/ErrorBoundary.vue";
 import ReserveDeviceDialog from "./components/ReserveDeviceDialog.vue";
-import RemoteDeviceDialog from "./components/RemoteDeviceDialog.vue";
 import JobReportViewer from "./components/JobReportViewer.vue";
 import ThemeToggle from "./components/ThemeToggle.vue";
-import DesignChatPanel from "./components/design/DesignChatPanel.vue";
 import VbenTabBar from "./components/layout/VbenTabBar.vue";
 import VbenCommandSearch from "./components/layout/VbenCommandSearch.vue";
+import { remoteDialogState } from "./composables/useRemoteSession";
+import { notify } from "./composables/useNotify";
+
+const RemoteDeviceDialog = defineAsyncComponent(() => import("./components/RemoteDeviceDialog.vue"));
+const DesignChatPanel = defineAsyncComponent(() => import("./components/design/DesignChatPanel.vue"));
 
 const auth = useAuthStore();
 const shell = useShellStore();
 const { isDark } = useTheme();
+const { locale, setLocale, t } = useI18n();
+
+function toggleLocale() {
+  setLocale(locale.value === "zh-CN" ? "en-US" : "zh-CN");
+}
 const {
   loggedIn,
   sessionHydrating,
@@ -90,6 +101,7 @@ const sidebarToggle = ref<HTMLButtonElement | null>(null);
 const mainContent = ref<HTMLElement | null>(null);
 const refreshingPage = ref(false);
 const userMenuOpen = ref(false);
+const isOnline = ref(typeof navigator !== "undefined" ? navigator.onLine : true);
 const keepaliveInclude = KEEPALIVE_INCLUDE;
 const NAV_OPEN_KEY = "ap-mc-nav-open-v1";
 const navOpen = ref<Record<string, boolean>>({
@@ -102,6 +114,18 @@ const navOpen = ref<Record<string, boolean>>({
 
 function onVisibilityChange() {
   shell.setPageVisible(document.visibilityState !== "hidden");
+}
+
+function onNetworkOnline() {
+  const wasOffline = !isOnline.value;
+  isOnline.value = true;
+  if (wasOffline) {
+    notify(t("network.reconnected"), "success", { toast: true });
+  }
+}
+
+function onNetworkOffline() {
+  isOnline.value = false;
 }
 
 function syncViewport() {
@@ -183,6 +207,8 @@ onMounted(() => {
   readNavOpen();
   guardAdminTabs();
   window.addEventListener("resize", syncViewport);
+  window.addEventListener("online", onNetworkOnline);
+  window.addEventListener("offline", onNetworkOffline);
   document.addEventListener("visibilitychange", onVisibilityChange);
   document.addEventListener("click", onGlobalClick);
   document.addEventListener("keydown", onGlobalKeydown);
@@ -207,6 +233,8 @@ watch(
 
 onUnmounted(() => {
   shell.stopPolling();
+  window.removeEventListener("online", onNetworkOnline);
+  window.removeEventListener("offline", onNetworkOffline);
   document.removeEventListener("visibilitychange", onVisibilityChange);
   document.removeEventListener("click", onGlobalClick);
   document.removeEventListener("keydown", onGlobalKeydown);
@@ -341,6 +369,11 @@ const userInitials = computed(() => (user.value?.username || "U").slice(0, 2).to
 
 <template>
   <a-config-provider :locale="zhCN" :theme="antdTheme">
+    <div v-if="!isOnline" class="vben-offline-banner" role="status" aria-live="polite">
+      <WifiOff :size="15" aria-hidden="true" />
+      <span>{{ t("network.offlineBanner") }}</span>
+    </div>
+
     <a v-if="loggedIn && !sessionHydrating" class="skip-link" href="#page-main" :inert="mobileDrawerOpen">
       跳到主内容
     </a>
@@ -591,6 +624,18 @@ const userInitials = computed(() => (user.value?.username || "U").slice(0, 2).to
 
             <div class="vben-utility-group">
               <VbenCommandSearch />
+              <button
+                type="button"
+                class="vben-locale-btn"
+                data-testid="locale-toggle"
+                :title="t('shell.switchLocale')"
+                :aria-label="t('shell.switchLocale')"
+                @click="toggleLocale"
+              >
+                <span :class="{ 'is-active': locale === 'zh-CN' }">中</span>
+                <span class="vben-locale-sep" aria-hidden="true">/</span>
+                <span :class="{ 'is-active': locale === 'en-US' }">EN</span>
+              </button>
               <ThemeToggle />
 
               <button
@@ -660,14 +705,16 @@ const userInitials = computed(() => (user.value?.username || "U").slice(0, 2).to
         <!-- Main Deep Canvas Workspace -->
         <main id="page-main" ref="mainContent" class="vben-page-body" tabindex="-1">
           <div class="content-wrapper">
-            <RouterView v-slot="{ Component }">
-              <KeepAlive :include="keepaliveInclude" :max="16">
-                <component
-                  :is="Component"
-                  :key="String(route.meta.tab || route.path)"
-                />
-              </KeepAlive>
-            </RouterView>
+            <ErrorBoundary :reset-key="String(route.meta.tab || route.path)">
+              <RouterView v-slot="{ Component }">
+                <KeepAlive :include="keepaliveInclude" :max="16">
+                  <component
+                    :is="Component"
+                    :key="String(route.meta.tab || route.path)"
+                  />
+                </KeepAlive>
+              </RouterView>
+            </ErrorBoundary>
           </div>
         </main>
       </div>
@@ -676,7 +723,7 @@ const userInitials = computed(() => (user.value?.username || "U").slice(0, 2).to
     <AppNotifyHost />
     <template v-if="loggedIn">
       <ReserveDeviceDialog />
-      <RemoteDeviceDialog />
+      <RemoteDeviceDialog v-if="remoteDialogState" />
       <JobReportViewer />
     </template>
   </a-config-provider>
@@ -1066,6 +1113,45 @@ const userInitials = computed(() => (user.value?.username || "U").slice(0, 2).to
   gap: 4px;
 }
 
+.vben-locale-btn {
+  appearance: none;
+  border: 1px solid var(--vben-border);
+  background: transparent;
+  color: var(--vben-fg-muted);
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.vben-locale-btn:hover {
+  background: var(--vben-bg-hover);
+  border-color: var(--vben-primary);
+  color: var(--vben-fg-strong);
+}
+
+.vben-locale-btn:focus-visible {
+  outline: 2px solid var(--vben-primary);
+  outline-offset: 2px;
+}
+
+.vben-locale-btn .is-active {
+  color: var(--vben-primary);
+  font-weight: 600;
+}
+
+.vben-locale-sep {
+  opacity: 0.45;
+}
+
 /* User Avatar Dropdown */
 .vben-user-menu-wrap {
   position: relative;
@@ -1214,6 +1300,25 @@ const userInitials = computed(() => (user.value?.username || "U").slice(0, 2).to
   align-items: center;
   gap: 10px;
   font-size: 13px;
+}
+
+.vben-offline-banner {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1200;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: #b45309;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  pointer-events: auto;
 }
 
 .vben-error-text {

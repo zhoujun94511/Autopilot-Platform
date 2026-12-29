@@ -41,6 +41,9 @@
       "properties": {
         "logical_case_count": { "type": "integer", "minimum": 0 },
         "binding_file_count": { "type": "integer", "minimum": 0 },
+        "intent_step_count": { "type": "integer", "minimum": 0 },
+        "bound_intent_step_count": { "type": "integer", "minimum": 0 },
+        "incomplete_binding_case_ids": { "type": "array", "items": { "type": "string" } },
         "missing_binding_case_ids": {
           "type": "array",
           "items": { "type": "string" }
@@ -55,6 +58,7 @@
         "required": ["relative_path"],
         "properties": {
           "relative_path": { "type": "string" },
+          "revision_id": { "type": "string" },
           "automation_case_id": { "type": "string" },
           "logical_case_id": { "type": "string" },
           "case_key": { "type": "string" }

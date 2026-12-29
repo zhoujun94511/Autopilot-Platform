@@ -130,22 +130,47 @@ def _ping_chat(*, base_url: str, api_key: str, model: str) -> dict[str, Any]:
     except ImportError:
         return {"ok": False, "detail": "httpx 未安装"}
 
-    url = f"{base_url.rstrip('/')}/chat/completions"
-    body = {
-        "model": model,
-        "messages": [
-            {"role": "user", "content": "Reply with exactly: ok"},
-        ],
-        "max_tokens": 8,
-    }
+    from .config import ai_provider_env
+    from .provider_profile import (
+        ANTHROPIC_API_VERSION,
+        anthropic_messages_url,
+        extract_anthropic_text,
+        is_native_anthropic_endpoint,
+    )
+
+    use_anthropic = is_native_anthropic_endpoint(ai_provider_env(), model, base_url)
+    if use_anthropic:
+        url = anthropic_messages_url(base_url)
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": ANTHROPIC_API_VERSION,
+            "Content-Type": "application/json",
+        }
+        body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
+        }
+    else:
+        url = f"{base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "user", "content": "Reply with exactly: ok"},
+            ],
+        }
+        from .provider_profile import apply_max_output_tokens
+
+        apply_max_output_tokens(body, model, 8)
     try:
         with httpx.Client(timeout=min(20.0, float(vision_timeout_sec() or 20))) as client:
             resp = client.post(
                 url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=headers,
                 json=body,
             )
         if resp.status_code >= 400:
@@ -155,8 +180,11 @@ def _ping_chat(*, base_url: str, api_key: str, model: str) -> dict[str, Any]:
             }
         data = resp.json()
         try:
-            content = str(data["choices"][0]["message"]["content"] or "")
-        except (KeyError, IndexError, TypeError):
+            if use_anthropic and isinstance(data, dict):
+                content = extract_anthropic_text(data)
+            else:
+                content = str(data["choices"][0]["message"]["content"] or "")
+        except (KeyError, IndexError, TypeError, ValueError):
             content = json.dumps(data, ensure_ascii=False)[:120]
         return {"ok": True, "detail": f"HTTP {resp.status_code}; content={content[:80]!r}"}
     except httpx.HTTPError as exc:

@@ -2,78 +2,94 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 
-def count_intent_steps_in_tc(tc_path: str | Path) -> int:
-    """统计 .tc.yaml 中 intent_act 步骤数（含 shells.case）。"""
-    path = Path(tc_path)
-    if not path.is_file():
-        return 0
-    try:
-        # noinspection PyUnresolvedReferences
-        import yaml
-    except ImportError:
-        return 0
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, TypeError, ValueError, UnicodeError, yaml.YAMLError):
-        return 0
-    if not isinstance(data, dict):
-        return 0
-    shells = data.get("shells") if isinstance(data.get("shells"), dict) else {}
-    case_steps = shells.get("case") if isinstance(shells.get("case"), list) else []
-    n = 0
-    for step in case_steps:
-        if not isinstance(step, dict):
-            continue
-        kid = str(step.get("step") or step.get("keyword") or "").strip()
-        remark = str(step.get("remark") or "")
-        if kid == "intent_act" or remark.startswith("intent:"):
-            n += 1
-    return n
+def active_steps(data: dict[str, Any], *, include_mapping_placeholders: bool = False):
+    """Yield enabled steps in every shell, including nested groups and condition bodies."""
+    def walk(nodes, ancestors):
+        if not isinstance(nodes, list) or id(nodes) in ancestors:
+            return
+        seen = ancestors | {id(nodes)}
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            if node.get("is_run") is False:
+                # Legacy Inspector drafts use a disabled placeholder specifically to indicate missing mapping.
+                if (include_mapping_placeholders and node.get("step") == "web_common_sleep"
+                        and "mapping_required" in str(node.get("remark") or "")):
+                    yield node
+                continue
+            yield node
+            yield from walk(node.get("children") or node.get("steps"), seen)
+
+    shells = data.get("shells")
+    if isinstance(shells, dict):
+        for shell in ("before", "case", "after", "fault"):
+            yield from walk(shells.get(shell), set())
 
 
-def count_bound_steps(project_dir: str | Path, logical_case_id: str) -> int:
-    """Binding 中已有 keyword_id 的步数。"""
+def binding_coverage(project_dir: str | Path, logical_case_id: str, data: dict[str, Any]) -> tuple[int, int]:
     from ..intent.bindings import load_binding
 
-    lid = (logical_case_id or "").strip()
-    if not lid:
-        return 0
-    doc = load_binding(project_dir, lid)
-    steps = doc.get("steps") if isinstance(doc.get("steps"), dict) else {}
-    n = 0
-    for entry in steps.values():
-        if isinstance(entry, dict) and str(entry.get("keyword_id") or "").strip():
-            n += 1
-    return n
+    total, ready, _ = binding_counts(logical_case_id, data, lambda lid: load_binding(project_dir, lid))
+    return total, ready
+
+
+def binding_counts(logical_case_id: str, data: dict[str, Any], read_binding: Callable[[str], dict]) -> tuple[int, int, int]:
+    """Count enabled, confirmed and provisional steps using project or archive bindings."""
+    from ..intent.bindings import binding_matches_intent, intent_signature
+    from ..intent.resolve import normalize_channel
+
+    total = ready = provisional = 0
+    documents = {}
+    for step in active_steps(data):
+        if step.get("step") != "intent_act":
+            continue
+        total += 1
+        params = step.get("params")
+        if not isinstance(params, dict):
+            continue
+        lid = str(params.get("logical_case_id") or logical_case_id)
+        if not lid:
+            continue
+        if lid not in documents:
+            documents[lid] = read_binding(lid)
+        doc = documents[lid]
+        revision = str(data.get("revision_id") or params.get("revision_id") or "")
+        if revision and params.get("revision_id") not in (None, "", revision):
+            continue
+        entries = doc.get("steps")
+        entry = entries.get(str(params.get("intent_id") or "s1")) if isinstance(entries, dict) else None
+        if (not isinstance(entry, dict) or not entry.get("keyword_id")
+                or (revision and doc.get("revision_id") != revision)):
+            continue
+        signature = intent_signature(str(params.get("action") or "custom"), str(params.get("target") or ""),
+                                     str(params.get("value") or ""), str(params.get("text") or ""),
+                                     normalize_channel(str(params.get("channel") or "ui")))
+        if binding_matches_intent(entry, revision, signature):
+            if entry.get("provisional"):
+                provisional += 1
+            else:
+                ready += 1
+    return total, ready, provisional
 
 
 def status_for_passed_case(
-    *,
-    tc_path: str,
-    logical_case_id: str,
-    project_dir: str | Path | None = None,
+    *, tc_path: str, logical_case_id: str, project_dir: str | Path | None = None,
 ) -> str:
-    """通过用例：全绑定 → EXECUTABLE；部分 → BINDING_PARTIAL；无意图步 → EXECUTABLE。"""
-    intent_n = count_intent_steps_in_tc(tc_path)
-    if intent_n <= 0:
-        return "EXECUTABLE"
-    root = project_dir
-    if root is None:
-        root = Path(tc_path).resolve().parent
-        # 常见：imported_logical/xxx.tc.yaml → 工程根为其父
-        if root.name in ("imported_logical", "testcases", "cases"):
-            root = root.parent
-    bound_n = count_bound_steps(root, logical_case_id)
-    if bound_n >= intent_n:
-        return "EXECUTABLE"
-    if bound_n > 0:
-        return "BINDING_PARTIAL"
-    # 全绿但未落 Binding（异常或解析未写回）→ 仍标部分绑定，提示需再跑/固化
-    return "BINDING_PARTIAL"
+    from .case_trace import load_tc_yaml
+
+    data = load_tc_yaml(str(tc_path))
+    if not data:
+        return "PENDING_VERIFY"
+    root = Path(project_dir) if project_dir else Path(tc_path).resolve().parent
+    if not project_dir and root.name in ("imported_logical", "testcases", "cases"):
+        root = root.parent
+    total, ready = binding_coverage(root, logical_case_id, data)
+    return "EXECUTABLE" if ready == total else "BINDING_PARTIAL"
 
 
 def enrich_failed_row_with_binding(

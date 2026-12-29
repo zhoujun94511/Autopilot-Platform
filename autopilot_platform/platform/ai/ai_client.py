@@ -7,11 +7,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import random
+import threading
 import time
-from typing import Any, Iterator
+import weakref
+from typing import Any, AsyncIterator, Iterator
 
 import httpx
 
@@ -28,6 +31,50 @@ from .provider_profile import (
 log = logging.getLogger("autopilot_platform.platform.ai")
 
 _ANTHROPIC_VERSION = "2023-06-01"
+
+_ORIG_HTTPX_CLIENT = httpx.Client
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_POOL_LIMITS = httpx.Limits(max_connections=64, max_keepalive_connections=16)
+_MAX_POOLED_CLIENTS = 16
+_SYNC_CLIENTS_LOCK = threading.Lock()
+_SYNC_CLIENTS: dict[float, httpx.Client] = {}
+_ASYNC_CLIENTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[float, httpx.AsyncClient]
+] = weakref.WeakKeyDictionary()
+
+
+def _get_sync_client(timeout_s: float) -> tuple[httpx.Client, bool]:
+    """返回 (client, should_close)。真实 httpx.Client 走连接池复用，monkeypatch 时走短生命周期。"""
+    if httpx.Client is not _ORIG_HTTPX_CLIENT:
+        return httpx.Client(timeout=timeout_s), True
+    key = round(float(timeout_s), 3)
+    with _SYNC_CLIENTS_LOCK:
+        client = _SYNC_CLIENTS.get(key)
+        if client is not None and not client.is_closed:
+            return client, False
+        if len(_SYNC_CLIENTS) >= _MAX_POOLED_CLIENTS:
+            # 避免直接 close() 正在被其他线程使用的客户端；仅从池中逐出等待 GC，或直接返回短生命周期客户端
+            return httpx.Client(timeout=timeout_s, limits=_POOL_LIMITS), True
+        client = httpx.Client(timeout=timeout_s, limits=_POOL_LIMITS)
+        _SYNC_CLIENTS[key] = client
+        return client, False
+
+
+def _get_async_client(timeout_s: float) -> tuple[httpx.AsyncClient, bool]:
+    """按当前事件循环复用 httpx.AsyncClient（loop 关闭后自动随 WeakKeyDictionary 释放）。"""
+    if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+        return httpx.AsyncClient(timeout=timeout_s), True
+    loop = asyncio.get_running_loop()
+    bucket = _ASYNC_CLIENTS.setdefault(loop, {})
+    key = round(float(timeout_s), 3)
+    client = bucket.get(key)
+    if client is not None and not client.is_closed:
+        return client, False
+    if len(bucket) >= _MAX_POOLED_CLIENTS:
+        return httpx.AsyncClient(timeout=timeout_s, limits=_POOL_LIMITS), True
+    client = httpx.AsyncClient(timeout=timeout_s, limits=_POOL_LIMITS)
+    bucket[key] = client
+    return client, False
 
 
 def _is_anthropic_provider(model: str | None = None) -> bool:
@@ -80,6 +127,35 @@ def _to_anthropic_content(content: Any) -> Any:
     return blocks or ""
 
 
+_HARD_MAX_OUTPUT_TOKENS = 32768
+
+
+def _clamp_max_tokens(max_tokens: int | None) -> int:
+    configured = ai_config.ai_max_tokens()
+    if max_tokens is None:
+        return configured
+    ceiling = max(configured, _HARD_MAX_OUTPUT_TOKENS)
+    return max(1, min(int(max_tokens), ceiling))
+
+
+def _merge_anthropic_content(left: Any, right: Any) -> Any:
+    if isinstance(left, str) and isinstance(right, str):
+        if left and right:
+            return "\n\n".join((left, right))
+        return left or right
+    left_blocks = (
+        list(left)
+        if isinstance(left, list)
+        else ([{"type": "text", "text": str(left)}] if str(left or "") else [])
+    )
+    right_blocks = (
+        list(right)
+        if isinstance(right, list)
+        else ([{"type": "text", "text": str(right)}] if str(right or "") else [])
+    )
+    return left_blocks + right_blocks or ""
+
+
 def _build_anthropic_body(
     *,
     messages: list[dict[str, Any]],
@@ -88,11 +164,7 @@ def _build_anthropic_body(
     max_tokens: int | None = None,
 ) -> dict[str, Any]:
     resolved_model = (model or "").strip() or ai_config.ai_model()
-    resolved_max = (
-        max(1, int(max_tokens))
-        if max_tokens is not None
-        else ai_config.ai_max_tokens()
-    )
+    resolved_max = _clamp_max_tokens(max_tokens)
     system_parts: list[str] = []
     converted: list[dict[str, Any]] = []
     for msg in messages:
@@ -103,9 +175,15 @@ def _build_anthropic_body(
                 system_parts.append(raw_content.strip())
             continue
         norm_role = "assistant" if role == "assistant" else "user"
-        converted.append(
-            {"role": norm_role, "content": _to_anthropic_content(raw_content)}
-        )
+        content_val = _to_anthropic_content(raw_content)
+        if not converted and norm_role == "assistant":
+            continue
+        if converted and converted[-1]["role"] == norm_role:
+            converted[-1]["content"] = _merge_anthropic_content(
+                converted[-1]["content"], content_val
+            )
+        else:
+            converted.append({"role": norm_role, "content": content_val})
 
     body: dict[str, Any] = {
         "model": resolved_model,
@@ -176,11 +254,7 @@ def _build_chat_body(
     if hint:
         log.warning("%s", hint)
 
-    resolved_max = (
-        max(1, int(max_tokens))
-        if max_tokens is not None
-        else ai_config.ai_max_tokens()
-    )
+    resolved_max = _clamp_max_tokens(max_tokens)
     body: dict[str, Any] = {
         "model": resolved_model,
         "messages": messages,
@@ -287,7 +361,11 @@ def chat_completions(
 
     for attempt in range(1, attempts + 1):
         try:
-            with httpx.Client(timeout=timeout_s) as client:
+            client, should_close = _get_sync_client(timeout_s)
+            if should_close:
+                with client:
+                    resp = client.post(url, headers=headers, json=body)
+            else:
                 resp = client.post(url, headers=headers, json=body)
             if resp.status_code >= 500:
                 raise httpx.HTTPStatusError(
@@ -392,24 +470,39 @@ def _extract_stream_usage(data: dict[str, Any]) -> dict[str, int]:
     return ai_usage.extract_usage(data)
 
 
-def chat_completions_stream(
+def _merge_stream_usage(
+    prev: dict[str, int] | None, cur: dict[str, int]
+) -> dict[str, int]:
+    """合并流式分片 usage（如 Anthropic message_start 携带 input/cache，message_delta 仅带 output）。"""
+    if prev is None:
+        return dict(cur)
+    merged = dict(prev)
+    for k in (
+        "prompt_tokens",
+        "cached_tokens",
+        "cache_miss_tokens",
+        "cache_write_tokens",
+    ):
+        val = int(cur.get(k) or 0)
+        if val > 0:
+            merged[k] = val
+    comp = int(cur.get("completion_tokens") or 0)
+    if comp > 0:
+        merged["completion_tokens"] = max(int(prev.get("completion_tokens") or 0), comp)
+    merged["total_tokens"] = max(
+        int(cur.get("total_tokens") or 0),
+        int(merged.get("prompt_tokens") or 0) + int(merged.get("completion_tokens") or 0),
+    )
+    return merged
+
+
+def _prepare_stream_request(
     messages: list[dict[str, Any]],
     *,
-    timeout: float | None = None,
     model: str | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
-) -> Iterator[str]:
-    """POST /chat/completions?stream=true，按 token/增量 yield content 文本。
-
-    对齐 OpenAI-compatible SSE（DeepSeek / Gemini OpenAI 兼容层 / Qwen 等）。
-    上游不支持或协议异常时抛出，由调用方决定是否降级到非流式。
-    """
-    if not ai_config.ai_enabled():
-        raise RuntimeError("AI API Key 未配置")
-
-    ai_usage.check_budget_before_call()
-
+) -> tuple[str, dict[str, str], dict[str, Any]]:
     use_anthropic = _is_anthropic_provider(model)
     if use_anthropic:
         url = _anthropic_messages_url(ai_config.ai_base_url())
@@ -438,62 +531,222 @@ def chat_completions_stream(
             temperature=temperature,
             max_tokens=max_tokens,
         )
+    if not use_anthropic:
+        body["stream_options"] = {"include_usage": True}
     body["stream"] = True
+    return url, headers, body
+
+
+def _emit_stream_usage(last_usage: dict[str, int] | None, model_name: str) -> None:
+    usage_for_record = last_usage or {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }
+    ai_usage.record_usage(
+        usage_for_record,
+        source="chat_stream",
+        model=model_name,
+    )
+    try:
+        from ..core import metrics as mc_metrics
+
+        if (
+            usage_for_record.get("total_tokens")
+            or usage_for_record.get("prompt_tokens")
+            or usage_for_record.get("cached_tokens")
+        ):
+            kind_to_key = {
+                "prompt": "prompt_tokens",
+                "completion": "completion_tokens",
+                "cached": "cached_tokens",
+                "cache_miss": "cache_miss_tokens",
+                "total": "total_tokens",
+            }
+            for kind, key in kind_to_key.items():
+                amount = float(usage_for_record.get(key) or 0)
+                if amount:
+                    mc_metrics.inc(
+                        "mc_ai_tokens_total",
+                        labels={"kind": kind},
+                        amount=amount,
+                    )
+        mc_metrics.inc("mc_ai_chat_calls_total", amount=1.0)
+    except (ImportError, AttributeError, TypeError, ValueError, RuntimeError):
+        pass
+
+
+def chat_completions_stream(
+    messages: list[dict[str, Any]],
+    *,
+    timeout: float | None = None,
+    model: str | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> Iterator[str]:
+    """POST /chat/completions?stream=true，按 token/增量 yield content 文本。
+
+    对齐 OpenAI-compatible SSE（DeepSeek / Gemini OpenAI 兼容层 / Qwen 等）。
+    上游不支持或协议异常时抛出，由调用方决定是否降级到非流式。
+    """
+    if not ai_config.ai_enabled():
+        raise RuntimeError("AI API Key 未配置")
+
+    ai_usage.check_budget_before_call()
+    url, headers, body = _prepare_stream_request(
+        messages, model=model, temperature=temperature, max_tokens=max_tokens
+    )
     timeout_s = float(timeout if timeout is not None else ai_config.ai_timeout_sec())
 
     yielded = False
     last_usage: dict[str, int] | None = None
-    with httpx.Client(timeout=timeout_s) as client:
-        with client.stream("POST", url, headers=headers, json=body) as resp:
-            if resp.status_code >= 400:
-                # 读完 body 便于错误信息；流式 4xx 通常不重试
-                detail = ""
+
+    try:
+        client, should_close = _get_sync_client(timeout_s)
+        try:
+            for attempt in range(2):
+                with client.stream("POST", url, headers=headers, json=body) as resp:
+                    if resp.status_code >= 400:
+                        detail = ""
+                        try:
+                            detail = (resp.read() or b"").decode("utf-8", errors="replace")[:500]
+                        except (OSError, httpx.HTTPError, TypeError, ValueError, AttributeError):
+                            pass
+                        if (
+                            attempt == 0
+                            and resp.status_code == 400
+                            and "stream_options" in body
+                            and "stream_options" in detail.lower()
+                        ):
+                            body = dict(body)
+                            body.pop("stream_options", None)
+                            continue
+                        raise httpx.HTTPStatusError(
+                            f"stream error {resp.status_code}: {detail}",
+                            request=resp.request,
+                            response=resp,
+                        )
+                    for line in resp.iter_lines():
+                        if not line:
+                            continue
+                        raw = line.strip()
+                        if raw.startswith("data:"):
+                            raw = raw[5:].strip()
+                        if not raw or raw == "[DONE]":
+                            if raw == "[DONE]":
+                                break
+                            continue
+                        try:
+                            payload = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(payload, dict):
+                            continue
+                        u = _extract_stream_usage(payload)
+                        if any(u.values()):
+                            last_usage = _merge_stream_usage(last_usage, u)
+                        piece = _extract_stream_delta(payload)
+                        if piece:
+                            yielded = True
+                            yield piece
+                break
+        finally:
+            if should_close:
                 try:
-                    detail = (resp.read() or b"").decode("utf-8", errors="replace")[:500]
-                except (OSError, httpx.HTTPError, TypeError, ValueError, AttributeError):
+                    client.close()
+                except Exception:  # noqa: BLE001
                     pass
-                raise httpx.HTTPStatusError(
-                    f"stream error {resp.status_code}: {detail}",
-                    request=resp.request,
-                    response=resp,
-                )
-            for line in resp.iter_lines():
-                if not line:
-                    continue
-                raw = line.strip()
-                if raw.startswith("data:"):
-                    raw = raw[5:].strip()
-                if not raw or raw == "[DONE]":
-                    if raw == "[DONE]":
-                        break
-                    continue
+
+        if not yielded:
+            raise ValueError("empty_stream_content")
+    finally:
+        if yielded or last_usage:
+            _emit_stream_usage(last_usage, str(body.get("model") or ""))
+
+
+async def chat_completions_stream_async(
+    messages: list[dict[str, Any]],
+    *,
+    timeout: float | None = None,
+    model: str | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> AsyncIterator[str]:
+    """异步版 POST /chat/completions?stream=true（基于复用 httpx.AsyncClient.stream）。"""
+    if not ai_config.ai_enabled():
+        raise RuntimeError("AI API Key 未配置")
+
+    ai_usage.check_budget_before_call()
+    url, headers, body = _prepare_stream_request(
+        messages, model=model, temperature=temperature, max_tokens=max_tokens
+    )
+    timeout_s = float(timeout if timeout is not None else ai_config.ai_timeout_sec())
+
+    yielded = False
+    last_usage: dict[str, int] | None = None
+
+    try:
+        client, should_close = _get_async_client(timeout_s)
+        try:
+            for attempt in range(2):
+                async with client.stream("POST", url, headers=headers, json=body) as resp:
+                    if resp.status_code >= 400:
+                        detail = ""
+                        try:
+                            raw_err = await resp.aread()
+                            detail = (raw_err or b"").decode("utf-8", errors="replace")[:500]
+                        except (OSError, httpx.HTTPError, TypeError, ValueError, AttributeError):
+                            pass
+                        if (
+                            attempt == 0
+                            and resp.status_code == 400
+                            and "stream_options" in body
+                            and "stream_options" in detail.lower()
+                        ):
+                            body = dict(body)
+                            body.pop("stream_options", None)
+                            continue
+                        raise httpx.HTTPStatusError(
+                            f"stream error {resp.status_code}: {detail}",
+                            request=resp.request,
+                            response=resp,
+                        )
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        raw = line.strip()
+                        if raw.startswith("data:"):
+                            raw = raw[5:].strip()
+                        if not raw or raw == "[DONE]":
+                            if raw == "[DONE]":
+                                break
+                            continue
+                        try:
+                            payload = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(payload, dict):
+                            continue
+                        u = _extract_stream_usage(payload)
+                        if any(u.values()):
+                            last_usage = _merge_stream_usage(last_usage, u)
+                        piece = _extract_stream_delta(payload)
+                        if piece:
+                            yielded = True
+                            yield piece
+                break
+        finally:
+            if should_close:
                 try:
-                    payload = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(payload, dict):
-                    continue
-                u = _extract_stream_usage(payload)
-                if u["total_tokens"] or u["prompt_tokens"] or u["completion_tokens"]:
-                    last_usage = u
-                piece = _extract_stream_delta(payload)
-                if piece:
-                    yielded = True
-                    yield piece
+                    await client.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
 
-    if last_usage:
-        ai_usage.record_usage(
-            last_usage,
-            source="chat_stream",
-            model=str(body.get("model") or ""),
-        )
-    else:
-        # 流式无 usage 时记一次 0，便于 calls 计数与排查
-        ai_usage.record_usage(
-            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            source="chat_stream",
-            model=str(body.get("model") or ""),
-        )
+        if not yielded:
+            raise ValueError("empty_stream_content")
+    finally:
+        if yielded or last_usage:
+            _emit_stream_usage(last_usage, str(body.get("model") or ""))
 
-    if not yielded:
-        raise ValueError("empty_stream_content")
+
+_ORIG_CHAT_COMPLETIONS_STREAM = chat_completions_stream

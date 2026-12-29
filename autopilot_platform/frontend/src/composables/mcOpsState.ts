@@ -60,7 +60,7 @@ const defaultOpsConfig = {
   MC_REQUIRE_ARTIFACT_MANIFEST: "0",
 };
 
-export const opsConfig = reactive({ ...defaultOpsConfig });
+export const opsConfig = reactive<Record<string, string | null>>({ ...defaultOpsConfig });
 
 export const opsConfigSources = ref<Record<string, string>>({});
 export const opsConfigMsg = ref("");

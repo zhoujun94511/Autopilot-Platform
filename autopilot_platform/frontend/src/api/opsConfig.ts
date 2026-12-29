@@ -128,14 +128,16 @@ export const CATEGORY_FIELD_GROUPS: Record<string, ConfigFieldGroup[]> = {
     {
       id: "inference",
       title: "推理参数",
-      subtitle: "超时、Token、温度与重试",
+      subtitle: "超时、Token、温度、推理强度与重试",
       keys: [
         "AP_AI_TIMEOUT_SEC",
         "AP_AI_MAX_TOKENS",
         "AP_AI_CODEGEN_MAX_TOKENS",
         "AP_AI_TEMPERATURE",
+        "AP_AI_REASONING_EFFORT",
         "AP_AI_CHAT_MAX_ATTEMPTS",
         "AP_AI_CODEGEN_MAX_ATTEMPTS",
+        "AP_AI_REJECT_DEGRADED",
       ],
       collapsed: true,
     },
@@ -247,7 +249,12 @@ export const CATEGORY_FIELD_GROUPS: Record<string, ConfigFieldGroup[]> = {
       keys: [
         "MC_JOB_STALE_SEC",
         "MC_ARTIFACT_RETENTION_DAYS",
+        "MC_ARTIFACT_MAX_MB",
         "MC_APP_BUILD_RETENTION_DAYS",
+        "MC_JOB_REPORT_RETENTION_DAYS",
+        "MC_JOB_REPORT_MAX_MB",
+        "MC_JOB_LOG_RETENTION_DAYS",
+        "MC_AUDIT_LOG_RETENTION_DAYS",
         "MC_APP_BUILD_MAX_MB",
         "MC_APP_BUILD_MAX_COUNT",
         "MC_APP_BUILD_MAX_TOTAL_MB",
@@ -279,6 +286,7 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
   AP_AI_MAX_TOKENS: "最大 Token 数",
   AP_AI_CODEGEN_MAX_TOKENS: "AI 编写单次最大输出 Token",
   AP_AI_TEMPERATURE: "采样温度",
+  AP_AI_REASONING_EFFORT: "通用推理强度",
   AP_AI_DEEPSEEK_THINKING: "DeepSeek 思考模式",
   AP_AI_DEEPSEEK_REASONING_EFFORT: "DeepSeek 推理强度",
   AP_AI_CHAT_MAX_ATTEMPTS: "对话最大重试次数",
@@ -287,6 +295,7 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
   AP_AI_PROJECT_DAILY_TOKEN_BUDGET: "单项目每日 Token 预算",
   AP_AI_ORG_DAILY_TOKEN_BUDGET: "单组织每日 Token 预算",
   AP_AI_ENFORCE_TOKEN_BUDGET: "超预算硬拦截",
+  AP_AI_REJECT_DEGRADED: "拒绝降级生成结果",
   AP_AI_EMBEDDING_MODEL: "嵌入模型",
   AP_RAG_EMBEDDER: "RAG 嵌入器",
   AP_RAG_TOP_K: "召回条数 Top-K",
@@ -320,7 +329,12 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
   MC_ALERT_ON_DEVICE_EMPTY: "没有可用设备时告警",
   MC_JOB_STALE_SEC: "任务卡住超时（秒）",
   MC_ARTIFACT_RETENTION_DAYS: "工程制品保留（天）",
+  MC_ARTIFACT_MAX_MB: "工程制品单包上限（MB，0=不限）",
   MC_APP_BUILD_RETENTION_DAYS: "应用资源保留（天）",
+  MC_JOB_REPORT_RETENTION_DAYS: "测试报告保留（天）",
+  MC_JOB_REPORT_MAX_MB: "单份报告上传上限（MB，0=不限）",
+  MC_JOB_LOG_RETENTION_DAYS: "执行日志保留（天）",
+  MC_AUDIT_LOG_RETENTION_DAYS: "操作审计保留（天）",
   MC_APP_BUILD_MAX_MB: "单包上限（MB，0=不限）",
   MC_APP_BUILD_MAX_COUNT: "单项目条数上限（0=不限）",
   MC_APP_BUILD_MAX_TOTAL_MB: "单项目容量上限（MB，0=不限）",
@@ -372,7 +386,9 @@ export function fieldKind(key: string, secretKeys: string[]): FieldKind {
   }
   if (key === "AP_RAG_EMBEDDER") return "select";
   if (key === "MC_ALERT_CHANNEL") return "select";
-  if (key === "AP_AI_DEEPSEEK_REASONING_EFFORT") return "select";
+  if (key === "AP_AI_REASONING_EFFORT" || key === "AP_AI_DEEPSEEK_REASONING_EFFORT") {
+    return "select";
+  }
   if (
     key.startsWith("AP_ENABLE_") ||
     key === "AP_RAG_HYBRID" ||
@@ -381,7 +397,10 @@ export function fieldKind(key: string, secretKeys: string[]): FieldKind {
     key.startsWith("MC_REQUIRE_") ||
     key.startsWith("MC_ENFORCE_") ||
     key === "MC_METRICS_ENABLED" ||
-    key === "MC_DESIGN_WEBHOOK_USE_JOB_URL"
+    key === "MC_DESIGN_WEBHOOK_USE_JOB_URL" ||
+    key === "MC_WEBHOOK_ALLOW_LOOPBACK" ||
+    key === "AP_AI_ENFORCE_TOKEN_BUDGET" ||
+    key === "AP_AI_REJECT_DEGRADED"
   ) {
     return "toggle";
   }
@@ -501,6 +520,16 @@ export function fieldOptions(
       { value: "slack", label: "Slack" },
     ];
   }
+  if (key === "AP_AI_REASONING_EFFORT") {
+    return [
+      { value: "none", label: "关闭 (none)" },
+      { value: "minimal", label: "minimal" },
+      { value: "low", label: "low" },
+      { value: "medium", label: "medium" },
+      { value: "high", label: "high" },
+      { value: "max", label: "max" },
+    ];
+  }
   if (key === "AP_AI_DEEPSEEK_REASONING_EFFORT") {
     return [
       { value: "", label: "默认" },
@@ -559,7 +588,9 @@ export async function getAiProviders(): Promise<AiProvidersResponse> {
   return await api<AiProvidersResponse>("/api/v1/ops/config/ai-providers");
 }
 
-export async function saveOpsConfig(values: Record<string, string>): Promise<OpsConfigResponse> {
+export async function saveOpsConfig(
+  values: Record<string, string | null>,
+): Promise<OpsConfigResponse> {
   return await api<OpsConfigResponse>("/api/v1/ops/config", {
     method: "PUT",
     body: JSON.stringify({ values }),

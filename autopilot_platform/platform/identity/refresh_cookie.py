@@ -22,9 +22,12 @@ def _cookie_secure(request: Request) -> bool:
         return True
     if raw in ("0", "false", "no", "off"):
         return False
-    xf = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    if xf == "https":
-        return True
+    from ..core.tls import behind_https_proxy
+
+    if behind_https_proxy():
+        xf = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if xf == "https":
+            return True
     return (request.url.scheme or "").lower() == "https"
 
 

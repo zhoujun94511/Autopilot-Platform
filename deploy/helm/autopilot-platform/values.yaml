@@ -1,0 +1,101 @@
+replicaCount: 2
+
+image:
+  repository: autopilot-platform
+  tag: "0.2.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8000
+  targetPort: 8000
+
+env:
+  MC_ENV: "production"
+  MC_HOST: "0.0.0.0"
+  MC_PORT: "8000"
+  MC_BEHIND_HTTPS_PROXY: "1"
+  MC_COOKIE_SECURE: "1"
+  MC_API_RATE_LIMIT_PER_MIN: "0"
+
+# Existing Kubernetes Secret names injected via envFrom.secretRef
+# (e.g., MC_API_TOKEN, MC_ADMIN_API_TOKEN, MC_JWT_SECRET, MC_DATABASE_URL, MC_REDIS_URL)
+envFromSecrets: []
+
+# Existing Kubernetes ConfigMap names injected via envFrom.configMapRef
+envFromConfigMaps: []
+
+probes:
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 15
+    periodSeconds: 20
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: 2000m
+    memory: 2Gi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 75
+  targetMemoryUtilizationPercentage: 80
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/websocket-services: "autopilot-platform"
+  hosts:
+    - host: autopilot.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: autopilot-platform-tls
+  #    hosts:
+  #      - autopilot.example.com
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

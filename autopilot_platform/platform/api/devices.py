@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from autopilot_platform.core.schemas import (
     DeviceListPage,
@@ -37,12 +37,37 @@ def _device_org_id(db: Session, device_id: str) -> str:
 def _assert_manage_udid(
     db: Session, auth: AuthContext, udid: str
 ) -> list[DeviceRow]:
-    rows = list(db.scalars(select(DeviceRow).where(DeviceRow.udid == udid)).all())
-    if not rows:
+    uid = (udid or "").strip()
+    all_rows = (
+        list(
+            db.scalars(
+                select(DeviceRow)
+                .where(DeviceRow.udid == uid)
+                .options(selectinload(DeviceRow.runner))
+            ).all()
+        )
+        if uid
+        else []
+    )
+    if not all_rows:
         raise LookupError("设备不存在")
-    if not all(reservations.can_user_manage_device(db, auth, row) for row in rows):
+    ctx_org = (auth.org_id or "").strip()
+    if ctx_org:
+        candidate_rows = [
+            row
+            for row in all_rows
+            if str(getattr(row.runner, "org_id", "") or "").strip() == ctx_org
+        ]
+    else:
+        candidate_rows = all_rows
+    manageable_rows = [
+        row
+        for row in candidate_rows
+        if reservations.can_user_manage_device(db, auth, row)
+    ]
+    if not manageable_rows:
         raise PermissionError("无权管理该设备")
-    return rows
+    return manageable_rows
 
 
 @router.get("/devices", response_model=DeviceListPage)
@@ -121,14 +146,22 @@ def api_release_device(
     """强制释放设备占用（僵死占用运维手段）。"""
     try:
         rows = _assert_manage_udid(db, auth, udid)
-        out = services.release_device(db, udid)
+        out = services.release_device(
+            db, udid, runner_ids=[r.runner_id for r in rows]
+        )
+        released_ids = out.get("released_job_ids")
+        released_detail = (
+            ",".join(str(x) for x in released_ids if x)
+            if isinstance(released_ids, list) and released_ids
+            else str(out.get("released_job_id") or "")
+        )
         audit_svc.write_audit_auth(
             db,
             auth,
             action="device.release",
             resource_type="device",
             resource_id=udid,
-            detail=f"released_job_id={out.get('released_job_id') or ''}",
+            detail=f"released_job_id={released_detail}",
             org_id=str(getattr(rows[0].runner, "org_id", "") or "").strip(),
         )
         return out
@@ -150,7 +183,13 @@ def api_set_device_maintenance(
     """设置/解除设备维护态（admin 运维）：停用后该设备不参与调度。"""
     try:
         rows = _assert_manage_udid(db, auth, udid)
-        out = services.set_device_maintenance(db, udid, body.disabled, release=body.release)
+        out = services.set_device_maintenance(
+            db,
+            udid,
+            body.disabled,
+            release=body.release,
+            runner_ids=[r.runner_id for r in rows],
+        )
         audit_svc.write_audit_auth(
             db,
             auth,

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, nextTick, watch } from "vue";
 import { useRemoteDeviceLogs } from "../../composables/remote/useRemoteDeviceLogs";
+import { useVirtualLines } from "../../composables/useVirtualLines";
 import ApSelect from "../common/ApSelect.vue";
 
 const props = defineProps<{ platform: string; readonly?: boolean }>();
@@ -45,6 +46,39 @@ const androidLevelOptions = computed(() =>
 );
 const iosLevelOptions = computed(() =>
   iosLevels.map((item) => ({ value: item.value, label: item.label })),
+);
+
+const {
+  visibleItems: virtualVisibleLines,
+  topSpacerHeight,
+  bottomSpacerHeight,
+  onScroll: onVirtualScroll,
+  scrollToBottom: virtualScrollToBottom,
+} = useVirtualLines({
+  items: visibleLines,
+  containerRef: viewEl,
+  rowHeight: 20,
+  overscan: 16,
+  defaultViewportHeight: 480,
+});
+
+function handleLogScroll() {
+  onVirtualScroll();
+  onScroll();
+}
+
+function handleJumpBottom() {
+  jumpBottom();
+  void nextTick(() => virtualScrollToBottom());
+}
+
+watch(
+  () => visibleLines.value.length,
+  () => {
+    if (autoscroll.value) {
+      void nextTick(() => virtualScrollToBottom());
+    }
+  },
 );
 </script>
 
@@ -172,7 +206,7 @@ const iosLevelOptions = computed(() =>
         ref="viewEl"
         class="remote-log-view"
         :class="{ nowrap: !wrap, android: android }"
-        @scroll="onScroll"
+        @scroll="handleLogScroll"
       >
         <div v-if="!sessionReady" class="muted remote-log-empty">远控会话尚未就绪。</div>
         <div v-else-if="!visibleLines.length && totalCount" class="muted remote-log-empty">
@@ -181,20 +215,32 @@ const iosLevelOptions = computed(() =>
         <div v-else-if="!visibleLines.length" class="muted remote-log-empty">
           {{ streaming ? "等待设备输出…" : "已暂停，点「继续」恢复。" }}
         </div>
-        <div
-          v-for="line in visibleLines"
-          :key="line.k"
-          class="remote-log-line"
-          :class="'lvl-' + line.lvl"
-          :title="line.raw"
-        >{{ displayMsg(line) }}</div>
+        <template v-else>
+          <div
+            v-if="topSpacerHeight > 0"
+            :style="{ height: `${topSpacerHeight}px` }"
+            aria-hidden="true"
+          ></div>
+          <div
+            v-for="line in virtualVisibleLines"
+            :key="line.k"
+            class="remote-log-line"
+            :class="'lvl-' + line.lvl"
+            :title="line.raw"
+          >{{ displayMsg(line) }}</div>
+          <div
+            v-if="bottomSpacerHeight > 0"
+            :style="{ height: `${bottomSpacerHeight}px` }"
+            aria-hidden="true"
+          ></div>
+        </template>
       </div>
       <button
         v-if="!atBottom && visibleCount"
         type="button"
         class="remote-log-jump"
         title="跳到底部"
-        @click="jumpBottom"
+        @click="handleJumpBottom"
       >
         ↓
       </button>

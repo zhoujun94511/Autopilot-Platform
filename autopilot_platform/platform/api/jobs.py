@@ -121,7 +121,7 @@ def api_get_job(
 
 
 @router.post("/jobs/claim", response_model=JobOut | None)
-def api_claim_job(
+async def api_claim_job(
     runner_id: str = Query(..., min_length=1),
     wait_sec: int = Query(
         0,
@@ -129,16 +129,36 @@ def api_claim_job(
         le=30,
         description="长轮询秒数；0=立即返回（默认，兼容旧 Runner）",
     ),
-    db: Session = Depends(get_session),
     auth: AuthContext = Depends(require_runner),
 ) -> JobOut | None:
-    """领取任务。``wait_sec>0`` 时服务端短轮询直到有任务或超时（B1-T）。"""
+    """领取任务。``wait_sec>0`` 时服务端异步短轮询直到有任务或超时（不占用线程与 DB 连接）。"""
     assert_runner_id_allowed(auth, runner_id)
-    try:
-        if wait_sec <= 0:
+    factory = session_factory()
+    if factory is None:
+        return None
+
+    def _attempt() -> JobOut | None:
+        db = factory()
+        try:
             return jobs_svc.claim_job(db, runner_id)
-        # 长等待用短会话循环，不占用本请求 Session 做 DB 扫描
-        return jobs_svc.claim_job_wait(runner_id, wait_sec=wait_sec)
+        finally:
+            db.close()
+
+    try:
+        sec = max(0, min(30, int(wait_sec or 0)))
+        if sec <= 0:
+            return await asyncio.to_thread(_attempt)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + sec
+        interval = 0.5
+        while True:
+            job = await asyncio.to_thread(_attempt)
+            if job is not None:
+                return job
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(interval, remaining))
     except PermissionError as exc:
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
@@ -238,20 +258,25 @@ async def api_upload_job_report(
 ) -> ReportIndex:
     temp_path = None
     try:
-        j = db_get(db, JobRow, job_id)
-        if j is None:
-            raise LookupError(msg.JOB_NOT_FOUND)
         rid = (runner_id or "").strip()
         if not rid:
             raise PermissionError(msg.JOB_RUNNER_ID_REQUIRED_REPORT)
         assert_runner_id_allowed(auth, rid)
-        assert_runner_scope_for_job(db, auth, str(j.project_id or ""))
-        current_claim = require_job_upload_claim(db, j, rid, claimed_at)
+
+        def _preflight() -> datetime | None:
+            j = db_get(db, JobRow, job_id)
+            if j is None:
+                raise LookupError(msg.JOB_NOT_FOUND)
+            assert_runner_scope_for_job(db, auth, str(j.project_id or ""))
+            return require_job_upload_claim(db, j, rid, claimed_at)
+
+        current_claim = await asyncio.to_thread(_preflight)
         max_mb = job_report_max_mb()
         temp_path, _ = await spool_upload(
             file, max_bytes=max_mb * 1024 * 1024 if max_mb > 0 else 0
         )
-        return reports_svc.store_job_report(
+        return await asyncio.to_thread(
+            reports_svc.store_job_report,
             db,
             job_id,
             source_path=temp_path,
@@ -259,17 +284,21 @@ async def api_upload_job_report(
             runner_id=rid,
             claimed_at=current_claim,
         )
+    except reports_svc.ReportStorageError as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     except LookupError as exc:
         raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except UploadTooLarge as exc:
-        raise HTTPException(status_code=http_status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)) from exc
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     finally:
         if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+            await asyncio.to_thread(temp_path.unlink, True)
 
 
 @router.get("/jobs/{job_id}/report")
@@ -298,6 +327,37 @@ def api_get_job_report(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return FileResponse(path, filename="report.html", media_type="text/html; charset=utf-8")
+
+
+@router.get("/jobs/{job_id}/report/junit.xml")
+def api_get_job_report_junit(
+    job_id: str,
+    db: Session = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+) -> Response:
+    """导出标准 JUnit XML 报告（供 Jenkins / GitLab CI / GitHub Actions 解析）。"""
+    j = db_get(db, JobRow, job_id)
+    if j is None:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=msg.JOB_NOT_FOUND)
+    try:
+        acl_svc.assert_can_access_resource(
+            db,
+            auth,
+            resource_type="job",
+            resource_id=job_id,
+            project_id=j.project_id or "",
+            owner_username=j.created_by or "",
+        )
+        xml_bytes = reports_svc.export_job_junit_xml(db, job_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return Response(
+        content=xml_bytes,
+        media_type="application/xml",
+        headers={"Content-Disposition": f'inline; filename="{job_id}-junit.xml"'},
+    )
 
 
 @router.get("/jobs/{job_id}/result")
@@ -400,6 +460,33 @@ def api_get_job_evidence_file(
     return FileResponse(path, filename=path.name, media_type=media)
 
 
+MAX_JOB_LOG_UPLOAD_BYTES = 8 * 1024 * 1024
+
+
+async def _read_bounded_request_body(request: Request, *, max_bytes: int) -> bytes:
+    cl_raw = (request.headers.get("content-length") or "").strip()
+    if cl_raw:
+        try:
+            if int(cl_raw) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"请求体过大：上限 {max_bytes // (1024 * 1024)} MB",
+                )
+        except ValueError:
+            pass
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"请求体过大：上限 {max_bytes // (1024 * 1024)} MB",
+            )
+    return bytes(buf)
+
+
 @router.post("/jobs/{job_id}/logs")
 async def api_upload_job_logs(
     job_id: str,
@@ -411,25 +498,40 @@ async def api_upload_job_logs(
     auth: AuthContext = Depends(require_runner),
 ) -> dict:
     """Runner 追加/覆盖任务执行日志（text/plain 或 JSON {\"text\":...}）。"""
-    j = db_get(db, JobRow, job_id)
-    if j is None:
-        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=msg.JOB_NOT_FOUND)
-    try:
+    def _preflight() -> tuple[str, datetime | None]:
+        j = db_get(db, JobRow, job_id)
+        if j is None:
+            raise LookupError(msg.JOB_NOT_FOUND)
         rid = (runner_id or auth.runner_id or j.runner_id or "").strip()
         assert_runner_id_allowed(auth, rid)
         assert_runner_scope_for_job(db, auth, str(j.project_id or ""))
         current_claim = require_job_upload_claim(db, j, rid, claimed_at)
+        return rid, current_claim
+
+    try:
+        rid, current_claim = await asyncio.to_thread(_preflight)
+        raw = await _read_bounded_request_body(request, max_bytes=MAX_JOB_LOG_UPLOAD_BYTES)
         ctype = (request.headers.get("content-type") or "").lower()
         if "application/json" in ctype:
-            body = await request.json()
-            text = str((body or {}).get("text") or "")
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("日志 JSON 格式无效") from exc
+            if not isinstance(body, dict):
+                raise ValueError("日志 JSON 须为对象")
+            text = str(body.get("text") or "")
         else:
-            raw = await request.body()
             text = raw.decode("utf-8", errors="replace")
-        lock_job_upload_claim(db, job_id, rid, current_claim)
-        result = jobs_svc.append_job_log(job_id, text, replace=replace)
-        db.commit()
-        return result
+
+        def _write_log() -> dict:
+            lock_job_upload_claim(db, job_id, rid, current_claim)
+            result = jobs_svc.append_job_log(job_id, text, replace=replace)
+            db.commit()
+            return result
+
+        return await asyncio.to_thread(_write_log)
+    except LookupError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ValueError as exc:
@@ -449,7 +551,7 @@ def api_get_job_logs(
     try:
         if auth.stream_job_id and auth.stream_job_id != job_id:
             raise PermissionError(msg.JOB_STREAM_TOKEN_SCOPED)
-        if auth.kind == "user":
+        if auth.kind == "user" or (auth.kind == "runner" and not auth.stream_job_id):
             acl_svc.assert_can_access_resource(
                 db,
                 auth,
@@ -466,7 +568,7 @@ def api_get_job_logs(
     return Response(
         content=text,
         media_type="text/plain; charset=utf-8",
-        headers={"X-MC-Log-Bytes": str(meta.get("bytes", 0))},
+        headers={"X-MC-Log-Bytes": str(meta["offset"])},
     )
 
 
@@ -546,7 +648,10 @@ async def api_stream_job_logs(
     finally:
         db.close()
 
-    start_offset = int(since or 0)
+    last_event_id = request.headers.get("Last-Event-ID", "")
+    start_offset = since
+    if last_event_id.isascii() and last_event_id.isdigit() and len(last_event_id) <= 20:
+        start_offset = int(last_event_id)
 
     async def _events():
         offset = start_offset
@@ -554,11 +659,12 @@ async def api_stream_job_logs(
         while True:
             if await request.is_disconnected():
                 return
-            text, offset = await asyncio.to_thread(jobs_svc.read_job_log_since, job_id, offset)
-            if text:
+            text, start, offset, reset = await asyncio.to_thread(jobs_svc.read_job_log_event, job_id, offset)
+            if text or reset:
                 idle_no_new = 0
-                payload = json.dumps({"offset": offset, "text": text}, ensure_ascii=False)
-                yield f"data: {payload}\n\n"
+                payload = json.dumps({"start": start, "offset": offset, "text": text}, ensure_ascii=False)
+                event = "event: reset\n" if reset else ""
+                yield f"id: {offset}\n{event}data: {payload}\n\n"
             else:
                 terminal = await asyncio.to_thread(jobs_svc.job_is_terminal, job_id)
                 if terminal:

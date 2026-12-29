@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from . import ai_config
 from ..design.design_schemas import LogicalCaseCreate
@@ -18,6 +18,7 @@ _CASE_PROMPT = """你是资深测试设计专家。根据需求生成最多 {max
 硬性约束：
 1. 输出业务意图步骤，禁止 Appium/Selenium/xpath/css/keyword/locator。
 2. 每条用例必须同时给出 logical_steps（自然语言展示）与 intent_steps（结构化可执行意图）。
+每项 expected_results 应由 action=assert 的步骤核验，expected_result 引用对应期望原文。channel 为 ui、http 或 auto。无法自动检查的期望保留原文供人核验。
 3. intent_steps.action 只能是：click|type|assert|swipe|open|wait|custom。
 4. type 必须带 value；click/assert/open 尽量带 target。
 5. 覆盖正常、异常、边界中至少两类（若需求允许）。
@@ -96,12 +97,18 @@ def _parse_intent_steps(raw: Any, logical_steps: list[str], expected: list[str])
         for i, item in enumerate(raw, start=1):
             if not isinstance(item, dict):
                 continue
+            raw_ch = item.get("channel")
+            ch: Literal["ui", "http", "auto"] = (
+                raw_ch if raw_ch in ("ui", "http", "auto") else "ui"
+            )
             out.append(
                 IntentStep(
                     id=str(item.get("id") or f"s{i}"),
                     action=str(item.get("action") or "custom").strip().lower() or "custom",
                     target=str(item.get("target") or ""),
                     value=str(item.get("value") or ""),
+                    channel=ch,
+                    expected_result=str(item.get("expected_result") or ""),
                     platform_hint=str(item.get("platform_hint") or "any"),
                     text=str(item.get("text") or item.get("target") or ""),
                 )

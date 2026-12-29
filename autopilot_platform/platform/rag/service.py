@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from ..design.design_models import KnowledgeItemRow
 from .context_format import build_context_text
 from .embedder_factory import get_embedder
-from .index_builder import ensure_index_vectors
+from .index_builder import ensure_index_vectors, is_index_fresh, mark_index_fresh
 from .keyword_retriever import retrieve_keyword
 from .types import RagHit, RagResult
-from .vector_index_sqlite import hybrid_search
+from .vector_index_sqlite import db_path, hybrid_search
 from .vector_retriever import retrieve_vector
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,51 @@ def _merge_hits(primary: list[RagHit], secondary: list[RagHit], *, top_k: int) -
     return merged[: max(1, min(int(top_k), 20))]
 
 
+def _project_fingerprint(db: Session, project_id: str) -> tuple[int, int, str, int, int, int, str]:
+    """轻量聚合指纹，避免每次查询无条件加载 2000 条完整 ORM 正文。"""
+    row = db.execute(
+        select(
+            func.count(KnowledgeItemRow.id),
+            func.coalesce(
+                func.sum(case((KnowledgeItemRow.confirmed.is_(True), 1), else_=0)),
+                0,
+            ),
+            func.max(KnowledgeItemRow.created_at),
+            func.coalesce(func.sum(func.length(KnowledgeItemRow.title)), 0),
+            func.coalesce(func.sum(func.length(KnowledgeItemRow.content)), 0),
+            func.coalesce(func.sum(func.length(KnowledgeItemRow.category)), 0),
+            func.max(KnowledgeItemRow.category),
+        ).where(KnowledgeItemRow.project_id == project_id)
+    ).one()
+    return (
+        int(row[0] or 0),
+        int(row[1] or 0),
+        str(row[2] or ""),
+        int(row[3] or 0),
+        int(row[4] or 0),
+        int(row[5] or 0),
+        str(row[6] or ""),
+    )
+
+
+def _load_rows_by_ids(
+    db: Session,
+    *,
+    project_id: str,
+    ids: list[str],
+    confirmed_only: bool,
+) -> dict[str, KnowledgeItemRow]:
+    if not ids:
+        return {}
+    q = select(KnowledgeItemRow).where(
+        KnowledgeItemRow.project_id == project_id,
+        KnowledgeItemRow.id.in_(ids),
+    )
+    if confirmed_only:
+        q = q.where(KnowledgeItemRow.confirmed.is_(True))
+    return {str(r.id): r for r in db.scalars(q).all()}
+
+
 def retrieve_knowledge_context(
     db: Session,
     *,
@@ -54,29 +99,52 @@ def retrieve_knowledge_context(
     if not pid:
         return RagResult(engine="none").to_dict()
 
-    rows = _load_rows(db, project_id=pid, confirmed_only=confirmed_only)
-    if not rows:
-        return RagResult(engine="vector_v2").to_dict()
-
-    prev_expire = db.expire_on_commit
-    db.expire_on_commit = False
-    try:
-        db.commit()
-    finally:
-        db.expire_on_commit = prev_expire
+    has_pending = bool(db.new or db.dirty or db.deleted)
+    if has_pending:
+        db.flush()
 
     embedder = get_embedder()
     embedder_name = str(getattr(embedder, "name", "") or "embedder")
-    rows_by_id = {str(r.id): r for r in rows}
+    db_key = str(db_path().resolve())
+
+    fp = _project_fingerprint(db, pid)
+    total_cnt, confirmed_cnt = fp[0], fp[1]
+    if total_cnt == 0 or (confirmed_only and confirmed_cnt == 0):
+        return RagResult(engine="vector_v2").to_dict()
+
+    all_rows: list[KnowledgeItemRow] | None = None
+    rows: list[KnowledgeItemRow] | None = None
+    rows_by_id: dict[str, KnowledgeItemRow] = {}
+    fresh = (not has_pending) and is_index_fresh(
+        pid, fingerprint=fp, embedder=embedder, db_key=db_key
+    )
 
     try:
         from . import health as rag_health
 
-        ensure_index_vectors(pid, rows, embedder)
+        if not fresh:
+            all_rows = _load_rows(db, project_id=pid, confirmed_only=False)
+            rows = (
+                [r for r in all_rows if bool(getattr(r, "confirmed", False))]
+                if confirmed_only
+                else all_rows
+            )
+            if not rows:
+                return RagResult(engine="vector_v2").to_dict()
+            rows_by_id = {str(r.id): r for r in rows}
+            ensure_index_vectors(pid, all_rows, embedder)
+            mark_index_fresh(pid, fingerprint=fp, embedder=embedder, db_key=db_key)
+
         q_vec = embedder.embed_query(query)
+        search_k = min(max(int(top_k) * 4, 20), 50) if confirmed_only else top_k
         raw_hits, engine_tag = hybrid_search(
-            pid, query=query, query_vector=q_vec, top_k=top_k
+            pid, query=query, query_vector=q_vec, top_k=search_k
         )
+        if fresh:
+            hit_ids = [str(h["id"]) for h in raw_hits if h.get("id")]
+            rows_by_id = _load_rows_by_ids(
+                db, project_id=pid, ids=hit_ids, confirmed_only=confirmed_only
+            )
         vector_hits = [
             RagHit(
                 id=str(h["id"]),
@@ -86,12 +154,20 @@ def retrieve_knowledge_context(
             )
             for h in raw_hits
         ]
-        vector_hits = [h for h in vector_hits if h.id in rows_by_id]
+        vector_hits = [h for h in vector_hits if h.id in rows_by_id][: max(1, int(top_k))]
         rag_health.record_success(embedder=f"{embedder_name}:{engine_tag}")
         engine = f"{embedder_name}+{engine_tag}"
         hits = vector_hits
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
         logger.warning("hybrid retrieve failed, fallback legacy: %s", exc)
+        if rows is None:
+            all_rows = _load_rows(db, project_id=pid, confirmed_only=False)
+            rows = (
+                [r for r in all_rows if bool(getattr(r, "confirmed", False))]
+                if confirmed_only
+                else all_rows
+            )
+            rows_by_id = {str(r.id): r for r in rows}
         try:
             from . import health as rag_health
 

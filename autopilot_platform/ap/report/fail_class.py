@@ -27,6 +27,7 @@ _REASON_TO_CLASS: dict[str, str] = {
     "stale_element": CLASS_LOCATOR,
     "wrong_page": CLASS_LOCATOR,
     "timeout": CLASS_TIMEOUT,
+    "dependency_unavailable": CLASS_ENVIRONMENT,
     "verify_mismatch": CLASS_ASSERTION,
     "app_crash": CLASS_OTHER,
     "evidence_missing": CLASS_OTHER,

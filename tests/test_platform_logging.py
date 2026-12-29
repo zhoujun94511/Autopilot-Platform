@@ -114,8 +114,10 @@ def test_purge_job_logs_removes_old_terminal_files(client: TestClient, tmp_path,
     from autopilot_platform.platform.core.models import JobRow, utcnow
     from autopilot_platform.platform.core.db import session_factory
     from autopilot_platform.platform.services.execution.jobs.lifecycle import (
-        append_job_log,
         purge_job_logs,
+    )
+    from autopilot_platform.platform.services.execution.jobs.logs import (
+        append_job_log,
     )
 
     monkeypatch.setenv("MC_JOB_LOG_RETENTION_DAYS", "30")

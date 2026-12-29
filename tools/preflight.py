@@ -472,8 +472,8 @@ def main() -> int:
     if _n_fail:
         print(f"  {_R}❌ 核心未就绪（{_n_fail} 项）——先 pip install -e . 再启动{_RESET}")
     elif _n_warn:
-        print(f"  {_Y}⚠ 核心就绪，可正常启动；{_n_warn} 项可选能力缺失（按需 "
-              f"pip install -e .[<能力>] 或 tools/preflight.py --install <能力>）{_RESET}")
+        print(f"  {_Y}⚠ 核心就绪，可正常启动；{_n_warn} 项可选检查需处理。"
+              f"使用相关功能时，请按上方对应项的提示处理。{_RESET}")
     else:
         print(f"  {_G}✅ 全部就位{_RESET}")
     if role in ("all", "platform") and not _n_fail:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from ..auth import AuthContext, require_auth, require_ops_admin
+from ..auth import AuthContext, is_ops_admin, require_auth, require_ops_admin
 from ..core.db import get_session
 from ..ops import audit as audit_svc
 from ..ops.runtime_config import (
@@ -37,6 +37,8 @@ def api_design_config_get(
     design_access.require_design_user(auth)
     full = describe_config()
     values = {k: full["values"].get(k, "") for k in DESIGN_CONFIG_KEYS}
+    if not is_ops_admin(auth):
+        values["AP_AI_BASE_URL"] = ""
     sources = {k: full["sources"].get(k, "default") for k in DESIGN_CONFIG_KEYS}
     return {
         "editable_keys": list(DESIGN_CONFIG_KEYS),
@@ -90,7 +92,11 @@ def api_design_config_export(
 ) -> dict:
     _ = db
     design_access.require_design_user(auth)
-    return export_design_config_payload()
+    payload = export_design_config_payload()
+    if not is_ops_admin(auth) and isinstance(payload.get("values"), dict):
+        payload["values"] = dict(payload["values"])
+        payload["values"]["AP_AI_BASE_URL"] = ""
+    return payload
 
 
 @router.post("/design/config/import")

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, useId, watch } from "vue";
+import { computed, ref, useId, watch } from "vue";
 import type { IntentStep, LogicalCase } from "../../api/designCases";
 import { automationStatusLabel, reviewStatusLabel } from "../../utils/designStatusLabels";
 import ApModal from "../ApModal.vue";
@@ -33,13 +33,26 @@ const formError = ref("");
 const invalidField = ref<"title" | "steps" | "">("");
 const id = useId();
 
+const channelOptions = [{ value: "ui", label: "界面" }, { value: "http", label: "HTTP" }, { value: "auto", label: "自动" }];
+const expectationOptions = computed(() => [
+  { value: "", label: "独立断言" },
+  ...(props.item?.expected_results || []).map(text => ({ value: text, label: text })),
+]);
+
+function setChannel(step: IntentStep, value: string) {
+  if (value === "ui" || value === "http" || value === "auto") step.channel = value;
+}
+
 function newStepId(): string {
   return `s-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function cloneSteps(raw: IntentStep[] | undefined): IntentStep[] {
   const list = (raw || []).map((s, i) => ({
+    ...s,
+    channel: s.channel ?? ("ui" as const),
     id: s.id || `s-${i + 1}`,
+    expected_result: s.expected_result || "",
     action: s.action || "custom",
     target: s.target || "",
     value: s.value || "",
@@ -86,18 +99,17 @@ function submit() {
     invalidField.value = "title";
     return;
   }
-  const cleaned = steps.value
-    .map((s) => ({
+  const cleaned = steps.value.map((s) => ({
       ...s,
       action: (s.action || "custom").trim() || "custom",
       text: (s.text || "").trim(),
       target: (s.target || "").trim(),
       value: (s.value || "").trim(),
       platform_hint: s.platform_hint || "any",
-    }))
-    .filter((s) => s.text);
-  if (!cleaned.length) {
-    formError.value = "请至少保留一步有效意图";
+      expected_result: s.action === "assert" ? s.expected_result || "" : "",
+    }));
+  if (!cleaned.length || cleaned.some((s) => !s.text)) {
+    formError.value = "请填写每个步骤的描述，或删除多余步骤";
     invalidField.value = "steps";
     return;
   }
@@ -177,6 +189,18 @@ function submit() {
             placeholder="步骤描述"
             @input="invalidField === 'steps' && (invalidField = '')"
           />
+          <div class="step-fields">
+            <label>执行通道
+              <ApSelect :model-value="step.channel || 'ui'" aria-label="执行通道" :disabled="readonly || busy"
+                :options="channelOptions" @update:model-value="value => setChannel(step, value)" />
+            </label>
+            <label>目标<input v-model="step.target" :readonly="readonly" :disabled="busy" /></label>
+            <label v-if="step.action === 'type' || step.channel === 'http' || step.value">参数值<input v-model="step.value" :readonly="readonly" :disabled="busy" /></label>
+            <label v-if="step.action === 'assert' && item.expected_results?.length">核验期望
+              <ApSelect :model-value="step.expected_result || ''" aria-label="核验期望" :disabled="readonly || busy"
+                :options="expectationOptions" @update:model-value="step.expected_result = $event" />
+            </label>
+          </div>
           <button
             v-if="!readonly"
             type="button"
@@ -189,6 +213,12 @@ function submit() {
           </button>
         </li>
       </ol>
+      <section v-if="item.expectation_coverage?.length">
+        <h4>已保存版本的期望覆盖</h4>
+        <ul><li v-for="check in item.expectation_coverage" :key="check.expected_result">
+          {{ check.expected_result }} · {{ check.status === "linked" ? check.step_id : check.status === "visible" ? "导入时生成可见性断言" : "待人工核验" }}
+        </li></ul>
+      </section>
       <p v-if="invalidField" :id="`${id}-error`" class="form-error" role="alert">{{ formError }}</p>
       <p v-if="saveError" class="form-error" role="alert">{{ saveError }}</p>
     </form>
@@ -259,6 +289,9 @@ function submit() {
   gap: var(--space-2);
   align-items: center;
 }
+.step-fields { grid-column: 2 / -1; grid-row: 2; display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.step-fields label { display: grid; gap: 4px; }
+.step-editor li > button { grid-column: -2; grid-row: 1; }
 .step-editor input {
   min-width: 0;
 }
@@ -274,13 +307,7 @@ function submit() {
   .step-editor li {
     grid-template-columns: 16px minmax(0, 1fr) auto;
   }
-  .step-editor input {
-    grid-column: 2;
-    grid-row: 2;
-  }
-  .step-editor button:not(.ap-select-trigger) {
-    grid-column: 3;
-    grid-row: 2;
-  }
+  .step-editor li > input { grid-column: 2; grid-row: 2; }
+  .step-fields { grid-column: 1 / -1; grid-row: 3; }
 }
 </style>

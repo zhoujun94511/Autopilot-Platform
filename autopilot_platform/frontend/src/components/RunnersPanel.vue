@@ -5,29 +5,35 @@ import { useShellStore } from "../stores/shellStore";
 import { useExecStore } from "../stores/execution";
 import { useContextStore } from "../stores/context";
 import { useCapabilities } from "../composables/useCapabilities";
+import { loggedIn } from "../composables/mcSessionState";
+import { workspaceScopeVersion } from "../composables/mcProjectsState";
 import { notify, showCopyDialog } from "../composables/useNotify";
 import { usePagedList } from "../composables/usePagedList";
 import { listRunnersPage, OPS_LIST_PAGE_SIZE } from "../api/opsLists";
-import { displayName, platformBadgeLabel, runnerSourceLabel, runnerDetailHeartbeatLabel, runnerHeartbeatHint, runnerHeartbeatTitle, runnerOnlineBadgeClass, runnerOnlineBadgeLabel } from "../utils/deviceDisplay";
 import {
-  filterInventoryByStatus,
-  isInventoryDeviceRegistered,
-  partitionCheckedUdids,
-  type InventoryStatusFilter,
-} from "../utils/inventoryRegister";
+  hiddenCapabilityCount,
+  visibleCapabilities,
+} from "../composables/useRunnersHelpers";
+import {
+  runnerHeartbeatHint,
+  runnerHeartbeatTitle,
+  runnerOnlineBadgeClass,
+  runnerOnlineBadgeLabel,
+  runnerSourceLabel,
+} from "../utils/deviceDisplay";
 import {
   api,
   apiErrorMessage,
-  type ManagedRunnerStatus,
+  getAuthSessionVersion,
   type Runner,
   type RunnerDeviceInventory,
-  type RunnerDeviceSelectionResult,
-  type RunnerInventoryDevice,
   type RunnerProvisionResult,
 } from "../api";
 import DataPager from "./common/DataPager.vue";
 import ApModal from "./ApModal.vue";
 import ApSelect from "./common/ApSelect.vue";
+import RunnerDetailDrawer from "./runners/RunnerDetailDrawer.vue";
+import RunnerDeviceManagerModal from "./runners/RunnerDeviceManagerModal.vue";
 
 const props = defineProps<{
   compact?: boolean;
@@ -41,7 +47,6 @@ const exec = useExecStore();
 const context = useContextStore();
 const { runnersListVersion, managedRunner, runners, devices } = storeToRefs(exec);
 const { filterOrgId, orgs } = storeToRefs(context);
-const registerOrgId = ref("");
 const provisionOrgId = ref("");
 
 const caps = useCapabilities();
@@ -50,17 +55,7 @@ const showManagedLogs = ref(false);
 const runnerFilter = ref<"online" | "all" | "offline">("online");
 const deviceManagerOpen = ref(false);
 const deviceManagerLoading = ref(false);
-const deviceManagerSaving = ref(false);
 const deviceInventory = ref<RunnerDeviceInventory | null>(null);
-const checkedUdids = ref<string[]>([]);
-const deviceActionResult = ref("");
-const NESTED_DEVICE_PAGE_SIZE = 20;
-const detailDevicePage = ref(1);
-const detailDevicePageSize = ref(NESTED_DEVICE_PAGE_SIZE);
-const inventoryPage = ref(1);
-const inventoryPageSize = ref(NESTED_DEVICE_PAGE_SIZE);
-const inventoryQuery = ref("");
-const inventoryStatusFilter = ref<InventoryStatusFilter>("pending");
 const provisionOpen = ref(false);
 const provisionSaving = ref(false);
 const provisionRunnerId = ref("");
@@ -79,9 +74,22 @@ const list = usePagedList<Runner>({
 const { items, total, page, pageSize, loading, hasLoaded, reload, setPage, setPageSize } = list;
 
 watch(runnersListVersion, () => void reload(false));
+watch(runnerFilter, () => {
+  if (page.value !== 1) setPage(1);
+});
+watch(workspaceScopeVersion, () => {
+  closeDetail();
+  runnerFilter.value = "online";
+  if (page.value !== 1) {
+    setPage(1);
+  } else {
+    void reload(true);
+  }
+});
 void reload(true);
 
 const canManageRunners = computed(() => caps.canManageRunners);
+const canManageOrgRunners = computed(() => caps.canManageOrgRunners);
 const managed = computed(() => managedRunner.value);
 const managedEnabled = computed(() => Boolean(managed.value?.enabled));
 const managedRunning = computed(() => Boolean(managed.value?.running));
@@ -116,54 +124,13 @@ const detailDevices = computed(() => {
   return devices.value.filter((d: { runner_id?: string }) => d.runner_id === r.runner_id);
 });
 
-function clampPage(total: number, page: number, pageSize: number) {
-  const pages = Math.max(1, Math.ceil(Math.max(0, total) / Math.max(1, pageSize)));
-  return Math.min(Math.max(1, page), pages);
-}
-
-function slicePage<T>(rows: T[], page: number, pageSize: number): T[] {
-  const size = Math.max(1, pageSize);
-  const start = (clampPage(rows.length, page, size) - 1) * size;
-  return rows.slice(start, start + size);
-}
-
-const pagedDetailDevices = computed(() =>
-  slicePage(detailDevices.value, detailDevicePage.value, detailDevicePageSize.value),
-);
-
-function setDetailDevicePage(next: number) {
-  detailDevicePage.value = clampPage(
-    detailDevices.value.length,
-    next,
-    detailDevicePageSize.value,
-  );
-}
-
-function setDetailDevicePageSize(next: number) {
-  detailDevicePageSize.value = Math.max(1, next);
-  detailDevicePage.value = 1;
-}
-
 function openDetail(r: Runner) {
   selectedRunner.value = r;
-  detailDevicePage.value = 1;
 }
 function closeDetail() {
   selectedRunner.value = null;
 }
 onDeactivated(closeDetail);
-
-function formatTime(iso?: string | null) {
-  if (!iso) return "-";
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
-}
-
-function occupancyKindLabel(kind?: string) {
-  if (kind === "job") return "任务占用";
-  if (kind === "reservation") return "设备预占";
-  return "占用";
-}
 
 function runnerPresenceContext(r: Runner) {
   return {
@@ -172,121 +139,17 @@ function runnerPresenceContext(r: Runner) {
   };
 }
 
-function visibleCapabilities(r: Runner) {
-  return (r.capabilities || []).slice(0, 4);
-}
-
-function hiddenCapabilityCount(r: Runner) {
-  return Math.max(0, (r.capabilities || []).length - 4);
-}
-
 function isManagedRow(r: Runner) {
   return Boolean(managed.value?.runner_id && r.runner_id === managed.value.runner_id);
 }
 
-function inventoryHaystack(d: RunnerInventoryDevice) {
-  return [d.udid, d.name, d.model, d.platform, d.os_version].join(" ").toLowerCase();
-}
-
-function deviceIsRegistered(d: RunnerInventoryDevice) {
-  return isInventoryDeviceRegistered(deviceInventory.value, d);
-}
-
-const searchedInventory = computed(() => {
-  const all = deviceInventory.value?.devices || [];
-  const q = inventoryQuery.value.trim().toLowerCase();
-  if (!q) return all;
-  return all.filter((d) => inventoryHaystack(d).includes(q));
-});
-
-const filteredInventory = computed(() =>
-  filterInventoryByStatus(
-    searchedInventory.value,
-    deviceInventory.value,
-    inventoryStatusFilter.value,
-  ),
-);
-
-const pagedInventory = computed(() =>
-  slicePage(filteredInventory.value, inventoryPage.value, inventoryPageSize.value),
-);
-
-const inventorySelectable = computed(() =>
-  filteredInventory.value.filter((d) => !d.rejection_reason),
-);
-
-const pendingInventoryCount = computed(
-  () =>
-    filterInventoryByStatus(searchedInventory.value, deviceInventory.value, "pending").length,
-);
-const registeredInventoryCount = computed(
-  () =>
-    filterInventoryByStatus(searchedInventory.value, deviceInventory.value, "registered")
-      .length,
-);
-
-const checkedPartition = computed(() =>
-  partitionCheckedUdids(deviceInventory.value, checkedUdids.value),
-);
-const checkedPendingUdids = computed(() => checkedPartition.value.pending);
-const checkedRegisteredUdids = computed(() => checkedPartition.value.registered);
-
-const allInventoryChecked = computed(() => {
-  const candidates = inventorySelectable.value;
-  return candidates.length > 0 && candidates.every((d) => checkedUdids.value.includes(d.udid));
-});
-
-const inventorySelectAllLabel = computed(() => {
-  if (allInventoryChecked.value) return "取消全选";
-  if (inventoryStatusFilter.value === "registered") return "全选已注册";
-  if (inventoryStatusFilter.value === "pending") return "全选待注册";
-  return "全选可用设备";
-});
-
-function setInventoryPage(next: number) {
-  inventoryPage.value = clampPage(
-    filteredInventory.value.length,
-    next,
-    inventoryPageSize.value,
-  );
-}
-
-function setInventoryPageSize(next: number) {
-  inventoryPageSize.value = Math.max(1, next);
-  inventoryPage.value = 1;
-}
-
-watch(inventoryQuery, () => {
-  inventoryPage.value = 1;
-});
-watch(inventoryStatusFilter, () => {
-  inventoryPage.value = 1;
-  checkedUdids.value = [];
-});
-watch(filteredInventory, (rows) => {
-  inventoryPage.value = clampPage(rows.length, inventoryPage.value, inventoryPageSize.value);
-});
-watch(detailDevices, (rows) => {
-  detailDevicePage.value = clampPage(rows.length, detailDevicePage.value, detailDevicePageSize.value);
-});
-
-function toggleInventoryDevice(udid: string, checked: boolean) {
-  const next = new Set(checkedUdids.value);
-  if (checked) next.add(udid);
-  else next.delete(udid);
-  checkedUdids.value = [...next];
-}
-
-function toggleAllInventory() {
-  const pool = inventorySelectable.value;
-  if (allInventoryChecked.value) {
-    const drop = new Set(pool.map((d) => d.udid));
-    checkedUdids.value = checkedUdids.value.filter((udid) => !drop.has(udid));
-    return;
-  }
-  const next = new Set(checkedUdids.value);
-  for (const d of pool) next.add(d.udid);
-  checkedUdids.value = [...next];
+function canManageRunnerRow(r: Runner) {
+  if (canManageRunners.value) return true;
+  if (!canManageOrgRunners.value) return false;
+  if (isManagedRow(r) || r.registration_source === "managed" || r.registration_source === "ide") return false;
+  const roid = (r.org_id || "").trim();
+  const curOrg = filterOrgId.value.trim();
+  return Boolean(roid && (!curOrg || roid === curOrg));
 }
 
 function findRunner(runnerId: string): Runner | undefined {
@@ -330,6 +193,15 @@ const boundDeviceOrgId = computed(() => {
   );
 });
 
+const defaultDeviceRegisterOrgId = computed(() => {
+  const inventory = deviceInventory.value;
+  if (!inventory) return defaultOrgId();
+  return defaultOrgId(
+    (inventory.org_id || "").trim() ||
+      (findRunner(inventory.runner_id)?.org_id || "").trim(),
+  );
+});
+
 const willStartManagedOnRegister = computed(() => {
   const inventory = deviceInventory.value;
   if (!inventory) return false;
@@ -339,26 +211,8 @@ const willStartManagedOnRegister = computed(() => {
   );
 });
 
-const needsOrgOnRegister = computed(
-  () =>
-    !caps.canOps &&
-    !boundDeviceOrgId.value &&
-    orgOptions.value.length > 0,
-);
-
-function resolvedRegisterOrgId(): string {
-  return boundDeviceOrgId.value || registerOrgId.value.trim();
-}
-
-function initRegisterOrg(runnerId: string, inventoryOrgId = "") {
-  registerOrgId.value = defaultOrgId(
-    (inventoryOrgId || "").trim() || (findRunner(runnerId)?.org_id || "").trim(),
-  );
-}
-
 async function loadDeviceInventory(runnerId: string, probe = false) {
   deviceManagerLoading.value = true;
-  deviceActionResult.value = "";
   try {
     const path = probe
       ? "/api/v1/runners/managed/device-probe"
@@ -366,96 +220,11 @@ async function loadDeviceInventory(runnerId: string, probe = false) {
     deviceInventory.value = await api<RunnerDeviceInventory>(path, {
       method: probe ? "POST" : "GET",
     });
-    checkedUdids.value = [];
-    inventoryQuery.value = "";
-    inventoryStatusFilter.value = "pending";
-    inventoryPage.value = 1;
-    initRegisterOrg(deviceInventory.value.runner_id, deviceInventory.value.org_id);
     deviceManagerOpen.value = true;
   } catch (e) {
     notify(apiErrorMessage(e), "error");
   } finally {
     deviceManagerLoading.value = false;
-  }
-}
-
-async function applyDeviceSelection(action: "register" | "unregister") {
-  const inventory = deviceInventory.value;
-  if (!inventory || !checkedUdids.value.length) {
-    deviceActionResult.value =
-      inventoryStatusFilter.value === "registered"
-        ? "请勾选要取消注册的设备"
-        : "请勾选待注册设备";
-    return;
-  }
-  const selected = checkedUdids.value;
-  const split = partitionCheckedUdids(inventory, selected);
-  const udids = action === "register" ? split.pending : split.registered;
-  if (!udids.length) {
-    deviceActionResult.value =
-      action === "register" ? "所选设备已注册，无需重复登记" : "所选设备尚未注册";
-    return;
-  }
-  const orgId = resolvedRegisterOrgId();
-  if (action === "register" && needsOrgOnRegister.value && !orgId) {
-    deviceActionResult.value = "请选择本机节点的归属组织";
-    return;
-  }
-  deviceManagerSaving.value = true;
-  try {
-    if (action === "register" && needsOrgOnRegister.value && orgId) {
-      await api(`/api/v1/runners/${encodeURIComponent(inventory.runner_id)}/scope`, {
-        method: "PATCH",
-        body: JSON.stringify({ org_id: orgId }),
-      });
-    }
-    const out = await api<RunnerDeviceSelectionResult>(
-      `/api/v1/runners/${encodeURIComponent(inventory.runner_id)}/device-selection`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({ action, udids }),
-      },
-    );
-    const rejected = Object.entries(out.rejected || {});
-    deviceActionResult.value = [
-      action === "register"
-        ? `已注册 ${out.registered.length} 台`
-        : `已取消 ${out.unregistered.length} 台`,
-      rejected.length ? `拒绝 ${rejected.length} 台：${rejected.map(([u, r]) => `${u}（${r}）`).join("；")}` : "",
-    ]
-      .filter(Boolean)
-      .join("。");
-    if (action === "register" && willStartManagedOnRegister.value) {
-      const started = await api<ManagedRunnerStatus>("/api/v1/runners/managed/start", {
-        method: "POST",
-        body: orgId ? JSON.stringify({ org_id: orgId }) : undefined,
-      });
-      managedRunner.value = started;
-    }
-    deviceInventory.value = await api<RunnerDeviceInventory>(
-      `/api/v1/runners/${encodeURIComponent(inventory.runner_id)}/device-inventory`,
-    );
-    checkedUdids.value = [];
-    await shell.refreshScopes(["runners", "devices", "managed-runner"]);
-    const registeredOk =
-      action === "register" && out.registered.length > 0 && rejected.length === 0;
-    if (registeredOk) {
-      const hints = [
-        deviceActionResult.value,
-        willStartManagedOnRegister.value
-          ? "已尝试启动本机托管，节点上线后即可调度"
-          : caps.canOps
-            ? "若在线设备仍看不到，请确认节点在线且心跳正常"
-            : "若在线设备仍看不到，请确认节点在线且已绑定组织",
-      ];
-      notify(hints.filter(Boolean).join("。"), "success");
-      deviceManagerOpen.value = false;
-      deviceActionResult.value = "";
-    }
-  } catch (e) {
-    deviceActionResult.value = apiErrorMessage(e);
-  } finally {
-    deviceManagerSaving.value = false;
   }
 }
 
@@ -467,6 +236,12 @@ function openProvision() {
 }
 
 async function provisionRunner() {
+  const authVersion = getAuthSessionVersion();
+  const workspace = workspaceScopeVersion.value;
+  const current = () =>
+    loggedIn.value &&
+    authVersion === getAuthSessionVersion() &&
+    workspace === workspaceScopeVersion.value;
   const runnerId = provisionRunnerId.value.trim();
   const orgId = provisionOrgId.value.trim();
   provisionError.value = "";
@@ -480,14 +255,22 @@ async function provisionRunner() {
       method: "POST",
       body: JSON.stringify({ runner_id: runnerId, org_id: orgId, project_ids: [] }),
     });
+    if (!current()) return;
     provisionOpen.value = false;
-    await showCopyDialog(out.command, {
-      title: "远程 Runner 启动命令",
-      text: "仅显示一次。请在插手机的那台电脑上执行，不要在 Platform 服务器上执行。关窗口会掉线，机房请做成开机自启。之后可在 Web 管理该节点设备。",
+    const tokenLine = out.api_token ? `MC_RUNNER_TOKEN=${out.api_token}` : "";
+    const copyBlock = [
+      tokenLine ? `# 一次性令牌（请先设置环境变量，仅显示这一次）\n${tokenLine}` : "",
+      `# 启动命令\n${out.command}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    await showCopyDialog(copyBlock, {
+      title: "远程 Runner 令牌与启动命令",
+      text: "以下 MC_RUNNER_TOKEN 为一次性密钥，关闭后无法再次查看！请先在插手机的那台电脑上设置环境变量 MC_RUNNER_TOKEN，再执行启动命令（不要在 Platform 服务器上执行）。关窗口会掉线，机房请做成开机自启。之后可在 Web 管理该节点设备。",
     });
-    await shell.refreshScopes(["runners"]);
+    if (current()) await shell.refreshScopes(["runners"]);
   } catch (e) {
-    notify(apiErrorMessage(e), "error");
+    if (current()) notify(apiErrorMessage(e), "error");
   } finally {
     provisionSaving.value = false;
   }
@@ -502,7 +285,7 @@ async function provisionRunner() {
       </div>
       <div class="page-hero-actions">
         <button
-          v-if="canManageRunners"
+          v-if="canManageOrgRunners"
           type="button"
           class="primary small"
           @click="openProvision"
@@ -620,7 +403,7 @@ async function provisionRunner() {
             <th>在线设备</th>
             <th>能力</th>
             <th>令牌</th>
-            <th v-if="canManageRunners" class="actions-col">操作</th>
+            <th v-if="canManageOrgRunners" class="actions-col">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -666,9 +449,10 @@ async function provisionRunner() {
                 {{ r.has_token ? "已签发" : "未签发" }}
               </span>
             </td>
-            <td v-if="canManageRunners" class="actions-col">
+            <td v-if="canManageOrgRunners" class="actions-col">
               <div class="runner-actions">
                 <button
+                  v-if="canManageRunnerRow(r)"
                   type="button"
                   class="small quiet-action"
                   @click="loadDeviceInventory(r.runner_id)"
@@ -676,6 +460,7 @@ async function provisionRunner() {
                   管理设备
                 </button>
                 <button
+                  v-if="canManageRunners"
                   type="button"
                   class="small quiet-action"
                   @click="exec.onIssueRunnerToken(r.runner_id)"
@@ -683,6 +468,7 @@ async function provisionRunner() {
                   {{ r.has_token ? "轮换令牌" : "签发令牌" }}
                 </button>
                 <button
+                  v-if="canManageRunnerRow(r)"
                   type="button"
                   class="small danger-link"
                   @click="exec.onDeregisterRunner(r)"
@@ -716,7 +502,7 @@ async function provisionRunner() {
         </template>
         <template v-else-if="!items.length">
           <p>暂无可用的执行节点。</p>
-          <p v-if="canManageRunners" class="hint">使用上方「接入新节点」或本机托管。</p>
+          <p v-if="canManageOrgRunners" class="hint">使用上方「接入新节点」或本机托管。</p>
           <p v-else class="hint">请联系管理员接入后再发起批跑。</p>
         </template>
         <template v-else>
@@ -738,280 +524,27 @@ async function provisionRunner() {
       @update:page-size="setPageSize"
     />
 
-    <ApModal
-      v-if="selectedRunner"
-      :title="`执行节点 · ${selectedRunner.runner_id}`"
-      variant="drawer"
+    <RunnerDetailDrawer
+      :runner="selectedRunner"
+      :devices="detailDevices"
+      :is-managed="selectedRunner ? isManagedRow(selectedRunner) : false"
+      :managed-running="managedRunning"
+      :org-label="selectedRunner ? orgLabel(selectedRunner.org_id || '') : ''"
       @close="closeDetail"
-    >
-      <div class="runner-detail-status">
-        <span
-          class="status-badge"
-          :class="runnerOnlineBadgeClass(selectedRunner, runnerPresenceContext(selectedRunner))"
-        >
-          {{ runnerOnlineBadgeLabel(selectedRunner, runnerPresenceContext(selectedRunner)) }}
-        </span>
-        <span
-          class="pill source-pill"
-          :class="{ ok: isManagedRow(selectedRunner) && managedRunning }"
-        >{{ runnerSourceLabel(selectedRunner.registration_source) }}</span>
-      </div>
-      <dl class="detail-grid">
-        <dt>主机名</dt>
-        <dd>{{ selectedRunner.hostname || "-" }}</dd>
-        <dt>来源</dt>
-        <dd>{{ runnerSourceLabel(selectedRunner.registration_source) }}</dd>
-        <template v-if="selectedRunner.registration_source === 'ide'">
-          <dt>使用范围</dt>
-          <dd>仅所有者与平台管理员，不进入公共设备池</dd>
-        </template>
-        <dt>归属组织</dt>
-        <dd>{{ orgLabel(selectedRunner.org_id || "") || "未绑定" }}</dd>
-        <dt>版本</dt>
-        <dd class="mono">{{ selectedRunner.version || "-" }}</dd>
-        <dt>最近心跳</dt>
-        <dd>{{ runnerDetailHeartbeatLabel(selectedRunner, runnerPresenceContext(selectedRunner)) }}</dd>
-        <dt>专属令牌</dt>
-        <dd>{{ selectedRunner.has_token ? "已授权" : "未签发" }}</dd>
-        <dt>能力</dt>
-        <dd>
-          <span v-for="cap in selectedRunner.capabilities" :key="cap" class="cap-tag">{{ cap }}</span>
-          <span v-if="!selectedRunner.capabilities || !selectedRunner.capabilities.length">-</span>
-        </dd>
-      </dl>
-      <p v-if="!isManagedRow(selectedRunner)" class="detail-empty remote-note">
-        平台共享节点：网页不能替你启动。请在插手机的那台电脑上执行启动命令，机房建议做成开机自启。
-      </p>
+    />
 
-      <h4 class="detail-subtitle">挂载设备（{{ detailDevices.length }}）</h4>
-      <p v-if="!detailDevices.length" class="detail-empty">
-        {{
-          selectedRunner.online
-            ? "该节点当前无在线设备。"
-            : isManagedRow(selectedRunner) && !managedRunning
-              ? "本机托管未运行；启动后设备会自动上报。"
-              : "节点未连接，无法获取其实时设备信息。"
-        }}
-      </p>
-      <div v-else class="detail-device-list">
-        <div v-for="d in pagedDetailDevices" :key="d.udid" class="detail-device-row">
-          <div class="ddr-main">
-            <span class="platform-mini-badge" :class="d.platform.toLowerCase()">
-              {{ platformBadgeLabel(d.platform) }}
-            </span>
-            <span class="ddr-name">{{ displayName(d) }}</span>
-            <span v-if="d.busy" class="st busy">占用中</span>
-            <span v-else-if="d.admin_disabled" class="st maint">维护中</span>
-            <span v-else class="st free">空闲</span>
-          </div>
-          <div class="ddr-meta mono">
-            <span :title="d.udid">{{ d.udid }}</span>
-            <span v-if="d.os_version">· {{ d.os_version }}</span>
-            <span v-if="d.backends?.length">· {{ d.backends.join(", ") }}</span>
-          </div>
-        </div>
-        <DataPager
-          v-if="detailDevices.length > NESTED_DEVICE_PAGE_SIZE || detailDevicePage > 1"
-          :total="detailDevices.length"
-          :page="detailDevicePage"
-          :page-size="detailDevicePageSize"
-          @update:page="setDetailDevicePage"
-          @update:page-size="setDetailDevicePageSize"
-        />
-      </div>
-      <template #actions>
-        <button type="button" class="ghost" @click="closeDetail">关闭详情</button>
-      </template>
-    </ApModal>
-
-    <ApModal
-      v-if="deviceManagerOpen"
-      title="管理测试设备"
-      description="默认只列出待注册设备。已注册的置灰保留在「已注册」里，不会再次提交；取消注册后后续心跳不会自动加回。"
-      wide
-      :close-on-backdrop="!deviceManagerSaving"
-      :close-on-esc="!deviceManagerSaving"
+    <RunnerDeviceManagerModal
+      :open="deviceManagerOpen"
+      :inventory="deviceInventory"
+      :bound-org-id="boundDeviceOrgId"
+      :default-org-id="defaultDeviceRegisterOrgId"
+      :org-options="orgOptions"
+      :can-ops="caps.canOps"
+      :will-start-managed="willStartManagedOnRegister"
+      :org-label-fn="orgLabel"
       @close="deviceManagerOpen = false"
-    >
-      <div class="device-manager-toolbar">
-        <button type="button" class="small" @click="toggleAllInventory">
-          {{ inventorySelectAllLabel }}
-        </button>
-        <label class="toolbar-search inventory-search">
-          <input
-            v-model="inventoryQuery"
-            type="search"
-            placeholder="搜索编号 / 型号…"
-            aria-label="搜索设备"
-          />
-        </label>
-        <span class="muted">
-          已选 {{ checkedUdids.length }} / {{ inventorySelectable.length }}
-          <template v-if="checkedPendingUdids.length || checkedRegisteredUdids.length">
-            （待注册 {{ checkedPendingUdids.length }} · 已注册 {{ checkedRegisteredUdids.length }}）
-          </template>
-          <template v-if="inventoryQuery.trim()">
-            · 筛选 {{ filteredInventory.length }} / {{ deviceInventory?.devices.length || 0 }}
-          </template>
-        </span>
-      </div>
-      <div
-        v-if="deviceInventory?.devices.length"
-        class="filter-chips inventory-status-chips"
-        role="tablist"
-        aria-label="设备注册状态筛选"
-      >
-        <button
-          type="button"
-          role="tab"
-          class="filter-chip"
-          :class="{ active: inventoryStatusFilter === 'pending' }"
-          :aria-selected="inventoryStatusFilter === 'pending'"
-          @click="inventoryStatusFilter = 'pending'"
-        >
-          待注册
-          <span class="chip-count">{{ pendingInventoryCount }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="filter-chip"
-          :class="{ active: inventoryStatusFilter === 'registered' }"
-          :aria-selected="inventoryStatusFilter === 'registered'"
-          @click="inventoryStatusFilter = 'registered'"
-        >
-          已注册
-          <span class="chip-count">{{ registeredInventoryCount }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="filter-chip"
-          :class="{ active: inventoryStatusFilter === 'all' }"
-          :aria-selected="inventoryStatusFilter === 'all'"
-          @click="inventoryStatusFilter = 'all'"
-        >
-          全部
-        </button>
-      </div>
-      <div class="device-org-box">
-        <p v-if="boundDeviceOrgId" class="hint">
-          将注册到组织 <strong>{{ orgLabel(boundDeviceOrgId) }}</strong>。设备进组织池，不绑某个项目。
-        </p>
-        <label v-else-if="needsOrgOnRegister" class="provision-field">
-          <span>归属组织</span>
-          <ApSelect
-            v-model="registerOrgId"
-            :options="orgOptions"
-            placeholder="选择本机节点归属组织"
-            aria-label="本机节点归属组织"
-          />
-          <small class="hint">本机节点尚未绑定组织。选定后随注册写入；设备不绑某个项目。</small>
-        </label>
-        <p v-else class="hint">该节点尚未绑定组织。注册后设备跟随节点，不绑某个项目。</p>
-      </div>
-      <template v-if="deviceInventory?.devices.length">
-      <div v-if="filteredInventory.length" class="inventory-list">
-        <div
-          v-for="d in pagedInventory"
-          :key="d.udid"
-          class="inventory-row"
-          :class="{
-            unavailable: Boolean(d.rejection_reason),
-            'inventory-row-registered': deviceIsRegistered(d),
-          }"
-        >
-          <label class="inventory-row-head">
-            <input
-              type="checkbox"
-              :checked="checkedUdids.includes(d.udid)"
-              :disabled="Boolean(d.rejection_reason)"
-              @change="toggleInventoryDevice(d.udid, ($event.target as HTMLInputElement).checked)"
-            />
-            <span class="platform-mini-badge" :class="d.platform.toLowerCase()">{{ platformBadgeLabel(d.platform) }}</span>
-            <span class="inventory-main">
-              <strong>{{ displayName(d) }}</strong>
-              <small class="mono">{{ d.udid }}</small>
-            </span>
-            <span class="pill" :class="{ ok: deviceIsRegistered(d) }">
-              {{ deviceIsRegistered(d) ? "已注册" : "未注册" }}
-            </span>
-          </label>
-          <aside v-if="d.occupancy_kind" class="occupancy-card">
-            <div class="occupancy-card-head">
-              <span class="occupancy-kind">{{ occupancyKindLabel(d.occupancy_kind) }}</span>
-              <strong>{{ d.occupancy_reason || "未填写名称或用途" }}</strong>
-            </div>
-            <dl class="occupancy-grid">
-              <div>
-                <dt>占用人</dt>
-                <dd>{{ d.occupancy_username || "未知" }}</dd>
-              </div>
-              <div>
-                <dt>开始时间</dt>
-                <dd>{{ formatTime(d.occupancy_start_at) }}</dd>
-              </div>
-              <div>
-                <dt>{{ d.occupancy_kind === "reservation" ? "预占到期" : "结束时间" }}</dt>
-                <dd>{{ d.occupancy_end_at ? formatTime(d.occupancy_end_at) : "任务完成时" }}</dd>
-              </div>
-              <div>
-                <dt>{{ d.occupancy_kind === "job" ? "任务名称" : "预占用途" }}</dt>
-                <dd>{{ d.occupancy_reason || "-" }}</dd>
-              </div>
-              <div class="occupancy-reference">
-                <dt>{{ d.occupancy_kind === "job" ? "任务 ID" : "预占 ID" }}</dt>
-                <dd class="mono" :title="d.occupancy_reference">{{ d.occupancy_reference || "-" }}</dd>
-              </div>
-            </dl>
-          </aside>
-          <small v-if="d.rejection_reason" class="managed-error">{{ d.rejection_reason }}</small>
-        </div>
-      </div>
-      <div v-else-if="inventoryQuery.trim()" class="detail-empty">无匹配设备，请调整搜索</div>
-      <div v-else-if="inventoryStatusFilter === 'pending'" class="detail-empty">
-        当前无待注册设备。若刚完成登记，可在「已注册」查看；需要取消时切换到该页勾选。
-      </div>
-      <div v-else-if="inventoryStatusFilter === 'registered'" class="detail-empty">尚无已注册设备。</div>
-      <div v-else class="detail-empty">未发现可管理设备。</div>
-      <DataPager
-        v-if="filteredInventory.length > NESTED_DEVICE_PAGE_SIZE || inventoryPage > 1"
-        :total="filteredInventory.length"
-        :page="inventoryPage"
-        :page-size="inventoryPageSize"
-        :loading="deviceManagerSaving"
-        @update:page="setInventoryPage"
-        @update:page-size="setInventoryPageSize"
-      />
-      </template>
-      <div v-else class="detail-empty">
-        未发现已授权的 Android / iOS 设备。请检查 USB、adb 授权或 iOS 信任状态后重新扫描。
-      </div>
-      <p v-if="deviceActionResult" class="device-action-result">{{ deviceActionResult }}</p>
-      <template #actions>
-        <button type="button" class="small" :disabled="deviceManagerSaving" @click="deviceManagerOpen = false">
-          关闭
-        </button>
-        <button
-          type="button"
-          class="danger small"
-          :disabled="deviceManagerSaving || !checkedRegisteredUdids.length"
-          :title="checkedRegisteredUdids.length ? '' : '请先在「已注册」或「全部」中勾选已登记设备'"
-          @click="applyDeviceSelection('unregister')"
-        >
-          取消所选注册
-        </button>
-        <button
-          type="button"
-          class="primary small"
-          :disabled="deviceManagerSaving || !checkedPendingUdids.length"
-          :title="checkedPendingUdids.length ? '' : '请勾选待注册设备；已登记设备不会重复提交'"
-          @click="applyDeviceSelection('register')"
-        >
-          {{ deviceManagerSaving ? "处理中…" : checkedPendingUdids.length ? `注册所选（${checkedPendingUdids.length}）` : "注册所选" }}
-        </button>
-      </template>
-    </ApModal>
+      @update:inventory="deviceInventory = $event"
+    />
 
     <ApModal
       v-if="provisionOpen"
@@ -1060,179 +593,6 @@ async function provisionRunner() {
 </template>
 
 <style scoped>
-.device-manager-toolbar,
-.inventory-row-head {
-  display: flex;
-  align-items: center;
-  gap: 0.65rem;
-}
-
-.device-manager-toolbar {
-  justify-content: space-between;
-  flex-wrap: wrap;
-  margin-bottom: 0.75rem;
-}
-
-.inventory-search {
-  flex: 1 1 10rem;
-  min-width: 8rem;
-}
-
-.inventory-search input {
-  width: 100%;
-  min-width: 0;
-  padding: 0.3rem 0.5rem;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--surface, var(--control-bg));
-  color: inherit;
-  font-size: 0.8rem;
-}
-
-.inventory-list {
-  display: grid;
-  max-height: min(52vh, 32rem);
-  overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-}
-
-.inventory-row {
-  display: grid;
-  gap: 0.55rem;
-  padding: 0.7rem 0.8rem;
-  border-bottom: 1px solid var(--line);
-}
-
-.inventory-row-head {
-  min-width: 0;
-  cursor: pointer;
-}
-
-.inventory-row:last-child {
-  border-bottom: 0;
-}
-
-.inventory-row:hover {
-  background: var(--surface-soft);
-}
-
-.inventory-row.unavailable {
-  cursor: not-allowed;
-  opacity: 0.68;
-}
-
-.inventory-row.unavailable .inventory-row-head {
-  cursor: not-allowed;
-}
-
-.inventory-row-registered {
-  opacity: 0.72;
-  background: var(--surface-soft, rgba(0, 0, 0, 0.02));
-}
-
-.inventory-row-registered .inventory-row-head {
-  cursor: pointer;
-}
-
-.inventory-status-chips {
-  margin-bottom: 0.65rem;
-}
-
-.inventory-main {
-  display: grid;
-  min-width: 0;
-  margin-right: auto;
-}
-
-.inventory-main strong,
-.inventory-main small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.inventory-main small,
-.muted {
-  color: var(--muted);
-}
-
-.occupancy-card {
-  display: grid;
-  gap: 0.65rem;
-  margin-left: 2rem;
-  padding: 0.7rem 0.8rem;
-  border: 1px solid var(--warning-soft-border);
-  border-radius: var(--radius-md);
-  background: var(--warning-soft-bg);
-}
-
-.occupancy-card-head {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
-  min-width: 0;
-}
-
-.occupancy-card-head strong {
-  overflow: hidden;
-  color: var(--warning-soft-fg);
-  font-size: 0.82rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.occupancy-kind {
-  flex: 0 0 auto;
-  padding: 0.16rem 0.42rem;
-  border: 1px solid var(--warning-soft-border);
-  border-radius: var(--radius-sm);
-  color: var(--warning-soft-fg);
-  background: var(--surface);
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-
-.occupancy-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
-  gap: 0.55rem 0.9rem;
-  margin: 0;
-}
-
-.occupancy-grid > div {
-  min-width: 0;
-}
-
-.occupancy-grid dt {
-  margin-bottom: 0.12rem;
-  color: var(--muted);
-  font-size: 0.68rem;
-}
-
-.occupancy-grid dd {
-  overflow: hidden;
-  margin: 0;
-  color: var(--text);
-  font-size: 0.76rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.occupancy-reference {
-  grid-column: 1 / -1;
-}
-
-.device-action-result {
-  margin: 0.75rem 0 0;
-  padding: 0.65rem 0.75rem;
-  border-radius: var(--radius-md);
-  background: var(--surface-soft);
-  font-size: 0.78rem;
-  line-height: 1.5;
-}
-
 .provision-field {
   display: grid;
   gap: 0.35rem;
@@ -1248,15 +608,6 @@ async function provisionRunner() {
   width: 100%;
 }
 
-.provision-field :deep(.ap-select) {
-  width: 100%;
-}
-
-.device-org-box {
-  margin: 0 0 0.75rem;
-}
-
-.device-org-box .hint,
 .provision-field .hint {
   margin: 0.35rem 0 0;
   color: var(--muted);
@@ -1359,10 +710,6 @@ async function provisionRunner() {
 .managed-pill {
   margin-left: 0.35rem;
   font-size: 0.68rem;
-}
-
-.remote-note {
-  margin: 0 0 1rem;
 }
 
 .capabilities-tags {
@@ -1553,109 +900,6 @@ async function provisionRunner() {
   cursor: pointer;
   text-decoration: underline;
 }
-
-.runner-detail-status {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  flex-wrap: wrap;
-  margin-bottom: 1rem;
-}
-
-.detail-grid {
-  display: grid;
-  grid-template-columns: 5rem 1fr;
-  gap: 0.5rem 1rem;
-  margin: 0 0 1.25rem;
-}
-
-.detail-grid dt {
-  color: var(--muted);
-  font-size: 0.8rem;
-  font-weight: 600;
-}
-
-.detail-grid dd {
-  margin: 0;
-  font-size: 0.82rem;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-}
-
-.detail-subtitle {
-  margin: 0 0 0.6rem;
-  font-size: 0.85rem;
-  font-weight: 700;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 0.35rem;
-}
-
-.detail-empty {
-  color: var(--muted);
-  font-size: 0.82rem;
-}
-
-.detail-device-list {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-}
-
-.detail-device-row {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  padding: 0.5rem 0.6rem;
-  background: var(--surface-soft, var(--control-bg));
-}
-
-.ddr-main {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.ddr-name {
-  font-weight: 600;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ddr-meta {
-  margin-top: 0.3rem;
-  font-size: 0.72rem;
-  color: var(--muted);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.3rem;
-}
-
-.platform-mini-badge {
-  display: inline-block;
-  min-width: 2.2em;
-  text-align: center;
-  font-size: 0.65rem;
-  font-weight: 800;
-  padding: 0.1rem 0.35rem;
-  border-radius: 3px;
-  border: 1px solid var(--line);
-}
-.platform-mini-badge.android { color: var(--ok-soft-fg, #2e7d32); }
-.platform-mini-badge.ios { color: var(--purple-soft-fg, #6a1b9a); }
-.platform-mini-badge.web { color: var(--info-soft-fg, #1565c0); }
-.platform-mini-badge.http { color: var(--accent-text, #6a1b9a); }
-
-.st {
-  font-size: 0.7rem;
-  font-weight: 700;
-  padding: 0.05rem 0.4rem;
-  border-radius: var(--radius-sm);
-}
-.st.busy { color: var(--bad); background: var(--danger-soft-bg); }
-.st.maint { color: var(--warning-soft-fg); background: var(--warning-soft-bg); }
-.st.free { color: var(--ok-soft-fg); background: var(--ok-soft-bg); }
 
 .panel.compact {
   border: none;

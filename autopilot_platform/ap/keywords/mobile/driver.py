@@ -9,13 +9,16 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
+
+from selenium.common.exceptions import WebDriverException
 from ...model.mapfile import Locator
 from ...runtime.paths import join_project, to_native
 from ..context import ExecutionContext
-from ..registry import KeywordError, NotImplementedKeyword
+from ..registry import DependencyUnavailable, KeywordError, LocatorLookupError, NotImplementedKeyword
 from ..web.driver import locator_to_by  # 复用 Web 的 8 种 locator → By 映射
 from .platform import is_ios, normalize_backend_mode, select_backend
 
@@ -24,7 +27,33 @@ logger = logging.getLogger("autopilot.appium")
 DEFAULT_APPIUM_SERVER = "http://127.0.0.1:4723"
 
 # KEEP_WDA 时跨用例复用（key = worker_slot:udid）
+_KEEP_WDA_LOCK = threading.Lock()
 _KEEP_WDA_MANAGERS: dict[str, "AppiumManager"] = {}
+
+
+class AppiumDriverUnavailable(DependencyUnavailable):
+    def __init__(self, driver_name: str):
+        self.driver_name = driver_name
+        super().__init__(
+            f"Appium 服务未加载 {driver_name} 驱动。在运行该服务的主机和账号下执行 "
+            f"appium driver list --installed --json，安装与服务版本兼容的 {driver_name} 驱动后重启 Appium。"
+        )
+
+
+def missing_appium_driver(exc: BaseException) -> str:
+    """仅识别服务端明确拒绝匹配的标准移动会话。"""
+    if isinstance(exc, AppiumDriverUnavailable):
+        return exc.driver_name
+    msg = getattr(exc, "msg", None) or str(exc)
+    match = re.search(
+        r"""could not find a driver for automationname\s+['"]([^'"]+)['"]\s+"""
+        r"""and platformname\s+['"]([^'"]+)['"]""", msg, re.IGNORECASE,
+    )
+    if match:
+        driver, platform = (part.lower() for part in match.groups())
+        if (driver, platform) in (("uiautomator2", "android"), ("xcuitest", "ios")):
+            return driver
+    return ""
 
 
 def default_appium_factory(os_type: str, package: str, activity: str, server: str,
@@ -35,8 +64,7 @@ def default_appium_factory(os_type: str, package: str, activity: str, server: st
     extra_caps 透传其它 desired capability（无 'appium:'/':' 前缀的自动补 'appium:'）。
     """
 
-    logger.info("[Appium Create] os_type=%s package=%s activity=%s udid=%s extra_caps=%s",
-                os_type, package, activity, udid, extra_caps)
+    logger.info("正在创建 Appium 会话")
 
     try:
         # noinspection PyUnresolvedReferences
@@ -46,9 +74,9 @@ def default_appium_factory(os_type: str, package: str, activity: str, server: st
         # noinspection PyUnresolvedReferences
         from appium.options.ios import XCUITestOptions
     except ImportError as e:  # pragma: no cover - 取决于环境
-        raise KeywordError(
-            "未安装 Appium-Python-Client，无法启动移动端会话。"
-            "请 pip install Appium-Python-Client"
+        raise DependencyUnavailable(
+            "无法加载 Appium Python 客户端。请在执行器的 Python 环境运行 "
+            "python -m pip install Appium-Python-Client，并核对客户端版本。"
         ) from e
 
     if (os_type or "Android").lower().startswith("ios"):
@@ -76,7 +104,13 @@ def default_appium_factory(os_type: str, package: str, activity: str, server: st
     for k, v in (extra_caps or {}).items():
         key = k if (":" in k) else f"appium:{k}"
         opts.set_capability(key, v)
-    return appium_webdriver.Remote(server, options=opts)
+    try:
+        return appium_webdriver.Remote(server, options=opts)
+    except WebDriverException as exc:
+        name = missing_appium_driver(exc)
+        if name:
+            raise AppiumDriverUnavailable(name) from exc
+        raise
 
 
 class AppiumManager:
@@ -121,11 +155,13 @@ class AppiumManager:
         if host not in ("127.0.0.1", "localhost", ""):
             self.server_running = True
             return
-        from .appium_server import acquire_local_appium
+        from .appium_server import AppiumCliMissing, acquire_local_appium
         try:
             self._server_mgr = acquire_local_appium(host or "127.0.0.1", port)
-        except RuntimeError as e:
-            raise KeywordError(str(e))
+        except AppiumCliMissing as exc:
+            raise DependencyUnavailable(str(exc)) from exc
+        except RuntimeError as exc:
+            raise KeywordError(str(exc)) from exc
         self.server_running = True
 
     def stop_server(self) -> None:
@@ -330,9 +366,10 @@ class AppiumManager:
             self.backend = ""
             return
         # 非 keep：从复用表移除本实例
-        for key, cached in list(_KEEP_WDA_MANAGERS.items()):
-            if cached is self:
-                _KEEP_WDA_MANAGERS.pop(key, None)
+        with _KEEP_WDA_LOCK:
+            for key, cached in list(_KEEP_WDA_MANAGERS.items()):
+                if cached is self:
+                    _KEEP_WDA_MANAGERS.pop(key, None)
         if self._ios_prep is not None:
             self._ios_prep.stop()
             self._ios_prep = None
@@ -396,12 +433,13 @@ def get_manager(ctx: ExecutionContext) -> AppiumManager:
             slot = str(ctx.get_var("__worker_slot__") if ctx.get_var("__worker_slot__") not in (None, "") else "0")
             udid = str(ctx.get_var("__device_udid__") or "").strip()
             key = f"{slot}:{udid}"
-            cached = _KEEP_WDA_MANAGERS.get(key)
-            if cached is not None:
-                mgr = cached
-            else:
-                mgr = AppiumManager()
-                _KEEP_WDA_MANAGERS[key] = mgr
+            with _KEEP_WDA_LOCK:
+                cached = _KEEP_WDA_MANAGERS.get(key)
+                if cached is not None:
+                    mgr = cached
+                else:
+                    mgr = AppiumManager()
+                    _KEEP_WDA_MANAGERS[key] = mgr
         else:
             mgr = AppiumManager()
         ctx.appium = mgr  # type: ignore[attr-defined]
@@ -584,8 +622,9 @@ def _ios_wda_client_from_driver(drv) -> Any | None:
     return getattr(drv, "_c", None)
 
 
-def mirror_control_sink(_mgr: "AppiumManager", _drv: Any) -> Any | None:
-    """Console Runner 无 IDE 镜像检视；保留 API，恒返回 None。"""
+def mirror_control_sink(mgr: AppiumManager, drv: Any) -> Any | None:
+    """Platform Runner 无 IDE 镜像检视 UI，保持无头 stub 返回 None。"""
+    _ = (mgr, drv)
     return None
 
 
@@ -601,7 +640,7 @@ def try_ios_alert_click(ctx: ExecutionContext, locator, timeout_ms: int,
                         *, wait_for_alert: bool | None = None) -> bool:
     """iOS 系统 Alert：仅用 WDA POST /alert/accept（真机实测 xpath/link text 均无效）。
 
-    前置条件：session 不得绑 bundleId，否则 Alert 不在 page_source（实测结论）。
+    前置条件：session 不得绑 bundleId，否则 Alert 不在 page_source（真机实测结论）。
 
     wait_for_alert：True 时在 timeout 内轮询等待弹窗出现；None 时按 ios_alert_locator_hint 推断。
     """
@@ -686,7 +725,7 @@ def find_element(ctx: ExecutionContext, locator, timeout=None):
         backend_hint = f" [{mgr.platform}/{mgr.backend or 'appium'}]" if mgr.platform else ""
         if backend_hint:
             detail = f"{backend_hint}{detail}"
-        raise KeywordError(
+        raise LocatorLookupError(
             f"未找到元素: {locator!r}"
             + (f"（已尝试 {len(strategies)} 种策略）{detail}" if detail else "")
         ) from exc

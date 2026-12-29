@@ -62,7 +62,15 @@ def test_device_board_is_org_view_not_project_filter():
     panel = (FE / "components" / "DevicesPanel.vue").read_text(encoding="utf-8")
     assert "组织在线设备" not in panel
     assert "不跟顶栏项目走" not in panel
-    runners = (FE / "components" / "RunnersPanel.vue").read_text(encoding="utf-8")
+    runners = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in (
+            FE / "components" / "RunnersPanel.vue",
+            FE / "components" / "runners" / "RunnerDetailDrawer.vue",
+            FE / "components" / "runners" / "RunnerDeviceManagerModal.vue",
+            FE / "composables" / "useRunnersHelpers.ts",
+        )
+    )
     assert "不绑某个项目" in runners
     assert "请先在顶栏选择设备归属组织" not in runners
     assert "filterProjectId" not in runners

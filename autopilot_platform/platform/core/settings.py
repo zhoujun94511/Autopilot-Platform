@@ -142,22 +142,46 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def allow_raw_project_dir() -> bool:
+    """是否允许非平台管理员在生产/对外监听/反代模式下提交裸 project_dir。"""
+    if _env_flag("MC_ALLOW_RAW_PROJECT_DIR"):
+        return True
+    from .tls import behind_https_proxy
+
+    if is_production() or is_exposed_bind_host() or behind_https_proxy():
+        return False
+    return True
+
+
+def assert_raw_project_dir_allowed(auth: object | None = None) -> None:
+    """生产 / 非 loopback / 反代模式下禁止非管理员提交裸 project_dir，要求 artifact_id。"""
+    if allow_raw_project_dir():
+        return
+    role = (getattr(auth, "role", "") or "") if auth is not None else ""
+    if role == "admin":
+        return
+    raise PermissionError("当前安全策略禁止直接使用本地 project_dir，请上传并指定 artifact_id")
+
+
 def allow_managed_runner() -> bool:
     """是否允许 Platform 进程托管本机 Runner（Web 启停）。
 
     Secure-by-default（AUD-P1-004）：
 
     - 须显式 ``MC_ALLOW_MANAGED_RUNNER=1|true|yes|on``（未设置 / ``0`` → 关）
+    - 生产环境或前置反向代理（``MC_BEHIND_HTTPS_PROXY=1``）一律禁止
     - 且 ``MC_HOST`` 为 loopback（``127.0.0.1`` / ``::1`` / ``localhost``）
     - 非 loopback 默认禁止，避免远程网页在服务器上拉起进程
     - 仅调试联调可再开 ``MC_DEV_LAN_MANAGED_RUNNER=1``，且 ``MC_ENV`` 不是 production
     """
     if not _env_flag("MC_ALLOW_MANAGED_RUNNER"):
         return False
+    from .tls import behind_https_proxy
+
+    if is_production() or behind_https_proxy():
+        return False
     if not is_exposed_bind_host():
         return True
-    if is_production():
-        return False
     return _env_flag("MC_DEV_LAN_MANAGED_RUNNER")
 
 
@@ -318,6 +342,16 @@ def emit_insecure_defaults_startup_banner(*, stream: TextIO | None = None) -> bo
     return True
 
 
+def _is_insecure_loopback_redirect(url: str) -> bool:
+    raw = (url or "").strip().lower()
+    if not raw.startswith("http://"):
+        return False
+    from urllib.parse import urlparse
+
+    host = (urlparse(raw).hostname or "").strip().lower().strip("[]")
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 def production_security_errors() -> tuple[str, ...]:
     """返回阻止生产启动的凭据配置问题；开发环境由调用方仅告警。"""
     errors: list[str] = []
@@ -338,6 +372,16 @@ def production_security_errors() -> tuple[str, ...]:
             errors.append("MC_TURN_ENABLED=1 时 MC_TURN_SECRET 至少 32 字节")
         if not any(url.startswith(("turn:", "turns:")) for url in turn_urls()):
             errors.append("MC_TURN_ENABLED=1 时 MC_TURN_URLS 必须包含 turn: 或 turns:")
+    if oidc_enabled() and _is_insecure_loopback_redirect(oidc_frontend_redirect()):
+        errors.append(
+            "MC_OIDC_ENABLED=1 时 MC_OIDC_FRONTEND_REDIRECT 禁止指向明文回环地址（http://127.0.0.1 或 http://localhost）"
+        )
+    if saml_enabled() and saml_allow_unsigned():
+        errors.append("MC_SAML_ENABLED=1 时禁止开启 MC_SAML_ALLOW_UNSIGNED")
+    if saml_enabled() and _is_insecure_loopback_redirect(saml_frontend_redirect()):
+        errors.append(
+            "MC_SAML_ENABLED=1 时 MC_SAML_FRONTEND_REDIRECT 禁止指向明文回环地址（http://127.0.0.1 或 http://localhost）"
+        )
     if is_production() and not (os.environ.get("MC_CORS_ORIGINS") or "").strip():
         errors.append("MC_CORS_ORIGINS 未配置（生产须显式允许跨域源）")
     from .tls import production_https_errors, validate_tls_files
@@ -357,17 +401,20 @@ def validate_production_security() -> None:
 
 
 def validate_bind_security(host: str | None = None) -> None:
-    """非 loopback 绑定时强制与生产同等凭据强度（不依赖 ``MC_ENV``）。
+    """非 loopback 绑定或反代暴露时强制与生产同等凭据强度（不依赖 ``MC_ENV``）。
 
-    避免 ``MC_HOST=0.0.0.0`` / ``start_dev --lan`` 带着默认 ``dev-mc-token`` 暴露到局域网。
+    避免 ``MC_HOST=0.0.0.0`` / ``start_dev --lan`` / ``MC_BEHIND_HTTPS_PROXY=1``
+    带着默认 ``dev-mc-token`` 对外暴露。
     实际监听 host 应写入 ``MC_HOST``（见 ``platform.__main__`` / ``start_dev``）。
     """
-    if not is_exposed_bind_host(host):
+    from .tls import behind_https_proxy
+
+    if not is_exposed_bind_host(host) and not behind_https_proxy():
         return
     errors = production_security_errors()
     if errors:
         raise RuntimeError(
-            "非 loopback 绑定禁止不安全默认凭据或未拆分 ADMIN Token："
+            "非 loopback 绑定或反向代理模式禁止不安全默认凭据或未拆分 ADMIN Token："
             + "；".join(errors)
             + "。请改强密钥并设置独立 MC_ADMIN_API_TOKEN，或仅绑定 127.0.0.1。"
         )
@@ -515,6 +562,56 @@ def s3_prefix() -> str:
     return p if p.endswith("/") else p + "/"
 
 
+def s3_endpoint_url() -> str:
+    """自定义 S3 兼容端点（如 MinIO / Ceph RGW）；空则走 AWS 默认。"""
+    return os.environ.get("MC_S3_ENDPOINT_URL", "").strip()
+
+
+def s3_region() -> str:
+    """S3 区域名（可选，留空走 boto3 默认配置链）。"""
+    return os.environ.get("MC_S3_REGION", "").strip()
+
+
+def s3_cache_max_mb() -> int:
+    """本地 ``_s3_cache/`` 最大容量（MB）；0=不自动淘汰，默认 2048。"""
+    try:
+        return max(0, int(os.environ.get("MC_S3_CACHE_MAX_MB", "2048")))
+    except ValueError:
+        return 2048
+
+
+def db_pool_size() -> int:
+    """非 SQLite 数据库连接池常驻大小（默认 10）。"""
+    try:
+        return max(1, int(os.environ.get("MC_DB_POOL_SIZE", "10")))
+    except ValueError:
+        return 10
+
+
+def db_max_overflow() -> int:
+    """非 SQLite 数据库连接池最大溢出连接数（默认 20）。"""
+    try:
+        return max(0, int(os.environ.get("MC_DB_MAX_OVERFLOW", "20")))
+    except ValueError:
+        return 20
+
+
+def db_pool_recycle() -> int:
+    """非 SQLite 连接池回收秒数（默认 1800；-1 表示关闭）。"""
+    try:
+        return max(-1, int(os.environ.get("MC_DB_POOL_RECYCLE", "1800")))
+    except ValueError:
+        return 1800
+
+
+def db_pool_timeout() -> int:
+    """非 SQLite 获取连接等待超时秒数（默认 30）。"""
+    try:
+        return max(1, int(os.environ.get("MC_DB_POOL_TIMEOUT", "30")))
+    except ValueError:
+        return 30
+
+
 def webhook_url() -> str:
     """任务终态全局回调；空则不发。可被任务字段 webhook_url 覆盖。"""
     return _cfg_str("MC_WEBHOOK_URL", "")
@@ -644,9 +741,11 @@ def oidc_default_role() -> str:
 
 def oidc_frontend_redirect() -> str:
     """登录成功后带回 JWT 的前端地址。"""
-    return os.environ.get(
-        "MC_OIDC_FRONTEND_REDIRECT", "http://127.0.0.1:5173/"
-    ).strip() or "http://127.0.0.1:5173/"
+    raw = os.environ.get("MC_OIDC_FRONTEND_REDIRECT", "").strip()
+    if raw:
+        return raw
+    base = (platform_base_url() or "").strip().rstrip("/")
+    return f"{base}/" if base else "/"
 
 
 def saml_enabled() -> bool:
@@ -673,10 +772,14 @@ def saml_acs_url() -> str:
 
 
 def saml_frontend_redirect() -> str:
-    return os.environ.get(
-        "MC_SAML_FRONTEND_REDIRECT",
-        os.environ.get("MC_OIDC_FRONTEND_REDIRECT", "http://127.0.0.1:5173/"),
-    ).strip() or "http://127.0.0.1:5173/"
+    raw = os.environ.get("MC_SAML_FRONTEND_REDIRECT", "").strip()
+    if raw:
+        return raw
+    oidc_raw = os.environ.get("MC_OIDC_FRONTEND_REDIRECT", "").strip()
+    if oidc_raw:
+        return oidc_raw
+    base = (platform_base_url() or "").strip().rstrip("/")
+    return f"{base}/" if base else "/"
 
 
 def saml_auto_provision() -> bool:

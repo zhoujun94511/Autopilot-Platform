@@ -96,7 +96,7 @@ def detect_provider(provider: str | None, model: str | None = None, base_url: st
         return "gemini"
     if "11434" in url:
         return "ollama"
-    if "openai.com" in url or mid.startswith("gpt-") or mid.startswith("o1") or mid.startswith("o3"):
+    if "openai.com" in url or mid.startswith(("gpt-", "o1", "o3", "o4")):
         return "openai"
     return pid or "openai"
 
@@ -273,11 +273,23 @@ def should_omit_temperature(
     p = detect_provider(provider, model)
     if thinking_enabled and p == "deepseek":
         return True
-    if "gpt-5" in m:
+    if "gpt-5" in m or m.startswith(("o1", "o3", "o4")):
         return True
     if p == "anthropic" or m.startswith("claude-"):
-        # Opus 5.5 / Sonnet 5.5 / Haiku 5.5 / Fable 5.1 拒绝 temperature 等采样参数
-        return m.startswith(("claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5"))
+        # Opus 5.5 / Sonnet 5.5 / Haiku 5.5 / Fable 5.1 / claude-5 系拒绝 temperature 等采样参数（排除 claude-3-5）
+        if m.startswith(
+            (
+                "claude-opus-5",
+                "claude-sonnet-5",
+                "claude-haiku-5",
+                "claude-fable-5",
+                "claude-5",
+            )
+        ):
+            return True
+        if "claude-5" in m and "claude-3-5" not in m:
+            return True
+        return False
     if p == "gemini" and ("gemini-3" in m or "gemini-2.5" in m):
         return True
     return False

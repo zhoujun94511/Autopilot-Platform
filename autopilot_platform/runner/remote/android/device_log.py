@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import sys
 from typing import Optional
@@ -10,15 +11,18 @@ from typing import Optional
 _log = logging.getLogger(__name__)
 
 _VALID_LEVELS = {"V", "D", "I", "W", "E", "F", "S"}
+_SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
 
 
 def build_filterspec(level: str, tag: Optional[str] = None) -> str:
     level = (level or "I").upper()
     if level not in _VALID_LEVELS:
         level = "I"
-    if tag:
-        tag = tag.replace(":", "_").replace(" ", "_")[:64]
-        return f"{tag}:{level} *:S"
+    cleaned_tag = (tag or "").strip()
+    if cleaned_tag:
+        if cleaned_tag.startswith("-") or not _SAFE_TAG_RE.fullmatch(cleaned_tag):
+            raise ValueError(f"非法 logcat tag: {cleaned_tag[:80]!r}")
+        return f"{cleaned_tag}:{level} *:S"
     return f"*:{level}"
 
 

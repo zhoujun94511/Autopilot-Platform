@@ -61,6 +61,10 @@ def resolve_appium_binary() -> str:
     return ""
 
 
+class AppiumCliMissing(RuntimeError):
+    """当前进程无法找到宿主机的 Appium 可执行文件。"""
+
+
 class AppiumServer:
     def __init__(self, host: str = "127.0.0.1", port: int = 4723) -> None:
         self.host = host
@@ -89,10 +93,9 @@ class AppiumServer:
                 return
             appium = resolve_appium_binary()
             if not appium:
-                raise RuntimeError(
-                    "未检测到 Appium。已探测 PATH 与 /opt/homebrew/bin。"
-                    "请确认 `which appium` 有输出，或先 `npm i -g appium` "
-                    "并 `appium driver install uiautomator2` / `xcuitest`。")
+                raise AppiumCliMissing(
+                    "未找到 Appium CLI。在启动 IDE 或 Runner 的账号下运行 appium --version。"
+                    "若命令不存在，请安装与 Node.js 版本兼容的 Appium，或将已有安装目录加入 PATH 后重启。")
             cmd = [appium, "-a", self.host, "-p", str(self.port)]
             if appium.lower().endswith((".cmd", ".bat")):
                 cmd = ["cmd", "/c"] + cmd
@@ -116,19 +119,25 @@ class AppiumServer:
                 register_started_appium_server(self)
             except Exception as e:  # noqa: BLE001
                 self._booting = False
-                raise RuntimeError(f"启动 Appium server 失败：{e}")
+                if isinstance(e, PermissionError):
+                    raise RuntimeError("当前账号无法启动 Appium。请检查 Appium 命令的执行权限后重试。") from e
+                raise RuntimeError("无法启动 Appium。请在运行服务的账号下执行 appium --version，检查安装和 PATH。") from e
             deadline = time.monotonic() + timeout
             try:
                 while time.monotonic() < deadline:
                     if self.is_running():
                         return
-                    if proc.poll() is not None:
+                    exit_code = proc.poll()
+                    if exit_code is not None:
                         self._proc = None
                         raise RuntimeError(
-                            f"Appium server 启动后随即退出（{appium}；检查 Node/xcuitest 驱动）")
+                            f"Appium 服务启动后退出（退出码 {exit_code}）。"
+                            "请在终端按当前配置启动 Appium，查看启动错误后重试。")
                     time.sleep(0.5)
+                self._booting = False
                 self._stop_unlocked()
-                raise RuntimeError(f"Appium server 在 {timeout:.0f}s 内未就绪（{appium}）")
+                raise RuntimeError(f"Appium 服务在 {timeout:.0f} 秒内未就绪。"
+                                   "请在终端按当前配置启动 Appium，确认服务就绪后重试。")
             finally:
                 self._booting = False
 
@@ -144,6 +153,17 @@ class AppiumServer:
             return
         proc = self._proc
         self._proc = None
+        if os.name == "nt" and getattr(proc, "pid", None):
+            # noinspection PyBroadException
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
         # noinspection PyBroadException
         try:
             proc.terminate()

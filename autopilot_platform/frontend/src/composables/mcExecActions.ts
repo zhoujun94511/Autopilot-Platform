@@ -2,7 +2,7 @@
  * 执行域动作。
  * 经 bindExecDeps 注入上下文；useMcStore / useExecStore 转发同名方法。
  */
-import { computed, nextTick, watch, type Ref } from "vue";
+import { computed, watch, type Ref } from "vue";
 import {
   api,
   apiErrorMessage,
@@ -23,7 +23,7 @@ import {
   listJobsPage,
   type Schedule,
 } from "../api/opsLists";
-import { fetchAllDevices, fetchDeviceBoard } from "../api/devices";
+import { fetchAllDevices, fetchDeviceBoard, findProjectDevice } from "../api/devices";
 import { confirmDialog, notify, promptDialog, showCopyDialog } from "./useNotify";
 import { durationLabel, openReserveDialog } from "./useReserveDialog";
 import {
@@ -32,7 +32,7 @@ import {
   openRemoteDialog,
   openRemoteViewerDialog,
 } from "./useRemoteSession";
-import { user as sessionUser } from "./mcSessionState";
+import { loggedIn, user as sessionUser } from "./mcSessionState";
 import { displayName } from "../utils/deviceDisplay";
 import type { RefreshScope } from "./mcRefreshScopes";
 import * as S from "./mcExecState";
@@ -83,6 +83,7 @@ export async function refreshSchedules() {
 export async function onCreateSchedule(ev: Event) {
   requireDeps();
   ev.preventDefault();
+  const current = captureResourceScope();
   S.scheduleMsgOk.value = true;
   const udids = S.scheduleForm.device_udids
     .split(/[,;\s]+/)
@@ -134,10 +135,12 @@ export async function onCreateSchedule(ev: Event) {
         method: "PATCH",
         body: JSON.stringify(patch),
       });
+      if (!current()) return;
       S.scheduleMsg.value = "计划已更新";
       S.scheduleEditId.value = "";
       await refreshSchedules();
     } catch (e) {
+      if (!current()) return;
       S.scheduleMsgOk.value = false;
       S.scheduleMsg.value = apiErrorMessage(e);
     }
@@ -171,9 +174,11 @@ export async function onCreateSchedule(ev: Event) {
   stripDevicelessSubmitPayload(S.scheduleForm.platform, body);
   try {
     await api("/api/v1/schedules", { method: "POST", body: JSON.stringify(body) });
+    if (!current()) return;
     S.scheduleMsg.value = "计划已创建";
     await refreshSchedules();
   } catch (e) {
+    if (!current()) return;
     S.scheduleMsgOk.value = false;
     S.scheduleMsg.value = apiErrorMessage(e);
   }
@@ -400,7 +405,8 @@ export function canViewReport(status: string): boolean {
   return ["succeeded", "failed", "cancelled"].includes(status);
 }
 
-let reportViewSeq = 0;
+let reportRequest: AbortController | undefined;
+let compareRequest: AbortController | undefined;
 
 function revokeReportView() {
   const cur = S.reportView.value;
@@ -411,24 +417,39 @@ function revokeReportView() {
 export async function onViewReport(jobId: string) {
   requireDeps();
   if (!jobId) return;
-  const seq = ++reportViewSeq;
+  reportRequest?.abort();
+  const request = new AbortController();
+  reportRequest = request;
+  const sameScope = captureResourceScope();
+  const current = () => !request.signal.aborted && sameScope();
   try {
-    const res = await sessionFetch(`/api/v1/jobs/${jobId}/report`);
+    const res = await sessionFetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/report`, { signal: request.signal });
     if (!res.ok) throw await parseApiError(res);
     const blob = await res.blob();
-    if (seq !== reportViewSeq) return;
+    if (!current()) return;
     revokeReportView();
     // sandbox 无 allow-same-origin：报告页无法读管理台 localStorage JWT
     S.reportView.value = { jobId, url: URL.createObjectURL(blob) };
   } catch (e) {
-    if (seq === reportViewSeq) notify(apiErrorMessage(e), "error");
+    if (current()) notify(apiErrorMessage(e), "error");
+  } finally {
+    if (reportRequest === request) reportRequest = undefined;
   }
 }
 
 export function closeJobReport() {
   requireDeps();
-  reportViewSeq += 1;
+  reportRequest?.abort();
+  reportRequest = undefined;
   revokeReportView();
+}
+
+export function resetReportComparison() {
+  compareRequest?.abort();
+  compareRequest = undefined;
+  Object.assign(S.compareForm, { left: "", right: "" });
+  S.compareResult.value = null;
+  S.compareMsg.value = "";
 }
 
 export function onViewJobLog(jobId: string) {
@@ -460,42 +481,61 @@ export async function onCompareReports(ev: Event) {
   ev.preventDefault();
   S.compareMsg.value = "";
   S.compareResult.value = null;
-  if (!S.compareForm.left || !S.compareForm.right) {
+  const { left, right } = S.compareForm;
+  if (!left || !right) {
     S.compareOk.value = false;
     S.compareMsg.value = "请选择两个任务";
     return;
   }
-  if (S.compareForm.left === S.compareForm.right) {
+  if (left === right) {
     S.compareOk.value = false;
     S.compareMsg.value = "请选择两个不同的任务";
     return;
   }
+  compareRequest?.abort();
+  const request = new AbortController();
+  compareRequest = request;
+  const sameScope = captureResourceScope();
+  const current = () => !request.signal.aborted && sameScope() &&
+    left === S.compareForm.left && right === S.compareForm.right;
   try {
-    const q = `?left=${encodeURIComponent(S.compareForm.left)}&right=${encodeURIComponent(S.compareForm.right)}`;
-    S.compareResult.value = await api(`/api/v1/reports/compare${q}`);
+    const q = `?left=${encodeURIComponent(left)}&right=${encodeURIComponent(right)}`;
+    const result = await api<NonNullable<(typeof S.compareResult)["value"]>>(
+      `/api/v1/reports/compare${q}`, { signal: request.signal },
+    );
+    if (!current()) return;
+    S.compareResult.value = result;
     S.compareOk.value = true;
-    S.compareMsg.value = `对比完成：${S.compareResult.value?.verdict || ""}`;
+    S.compareMsg.value = `对比完成：${result?.verdict || ""}`;
   } catch (e) {
+    if (!current()) return;
     S.compareOk.value = false;
     S.compareMsg.value = apiErrorMessage(e);
+  } finally {
+    if (compareRequest === request) compareRequest = undefined;
   }
 }
 
 export async function onIssueRunnerToken(runnerId: string) {
   requireDeps();
+  const sameScope = captureResourceScope();
+  const current = () => sameScope() && loggedIn.value && d.isPlatformAdmin.value;
+  if (!current()) return;
   if (!(await confirmDialog(`为 ${runnerId} 签发/轮换独立 Token？旧令牌将立即失效。`))) return;
+  if (!current()) return;
   try {
     const out = await api<{ runner_id: string; api_token: string }>(
       `/api/v1/runners/${encodeURIComponent(runnerId)}/token`,
       { method: "POST" },
     );
+    if (!current()) return;
     await showCopyDialog(out.api_token, {
       title: "Runner Token",
       text: "请立即复制保存（仅显示一次）",
     });
-    await d.refreshScopes(["runners"]);
+    if (current()) await d.refreshScopes(["runners"]);
   } catch (e) {
-    notify(apiErrorMessage(e), "error");
+    if (current()) notify(apiErrorMessage(e), "error");
   }
 }
 
@@ -743,9 +783,10 @@ export async function onDeleteArtifact(id: string) {
   requireDeps();
   if (!(await confirmDialog(`删除制品 ${id.slice(0, 8)}…？`))) return;
   try {
-    await api(`/api/v1/artifacts/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const result = await api<{ cleanup_pending?: boolean } | null>(`/api/v1/artifacts/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (S.form.artifact_id === id) S.form.artifact_id = "";
-    notify("已删除制品", "success");
+    if (result?.cleanup_pending) notify("已移除制品，文件等待清理", "warn");
+    else notify("已删除制品", "success");
     await d.refreshScopes(["artifacts"]);
   } catch (e) {
     notify(apiErrorMessage(e), "error");
@@ -756,9 +797,10 @@ export async function onDeleteAppBuild(id: string) {
   requireDeps();
   if (!(await confirmDialog(`删除应用资源 ${id.slice(0, 8)}…？`))) return;
   try {
-    await api(`/api/v1/app-builds/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const result = await api<{ cleanup_pending?: boolean } | null>(`/api/v1/app-builds/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (S.form.app_build_id === id) S.form.app_build_id = "";
-    notify("已删除应用资源", "success");
+    if (result?.cleanup_pending) notify("已移除应用资源，文件等待清理", "warn");
+    else notify("已删除应用资源", "success");
     await d.refreshScopes(["app-builds"]);
   } catch (e) {
     notify(apiErrorMessage(e), "error");
@@ -839,6 +881,7 @@ export async function onPurgeArtifacts() {
 export async function onCreateJob(ev: Event) {
   requireDeps();
   ev.preventDefault();
+  const current = captureResourceScope();
   if (!S.form.artifact_id.trim() && !S.form.project_dir.trim()) {
     S.jobMsgOk.value = false;
     S.jobMsg.value = "请选择工程制品或填写执行节点上的路径";
@@ -858,8 +901,22 @@ export async function onCreateJob(ev: Event) {
     .filter(Boolean);
   // 与勾选列表对齐：手填占用中的 UDID 不可绕过
   const byUdid = new Map(
-    (S.devices.value || []).map((d) => [d.udid, d] as const),
+    (projectId === d.filterProjectId.value ? S.dispatchDevices.value : []).map((device) => [device.udid, device]),
   );
+  const missing = udids.filter((udid) => !byUdid.has(udid));
+  if (missing.length) {
+    try {
+      const matches = await Promise.all(missing.map((udid) => findProjectDevice(projectId, udid)));
+      if (!current() || S.form.project_id !== projectId) return;
+      for (const device of matches) if (device) byUdid.set(device.udid, device);
+    } catch (cause) {
+      if (current()) {
+        S.jobMsgOk.value = false;
+        S.jobMsg.value = `设备校验失败，请重试。 ${apiErrorMessage(cause)}`;
+      }
+      return;
+    }
+  }
   const busy = udids.filter((u) => Boolean(byUdid.get(u)?.busy));
   if (busy.length) {
     S.jobMsgOk.value = false;
@@ -868,9 +925,14 @@ export async function onCreateJob(ev: Event) {
   }
   const unknown = udids.filter((u) => !byUdid.has(u));
   if (unknown.length) {
+    S.jobMsgOk.value = false;
+    S.jobMsg.value = `当前项目无法选用设备 ${unknown.join(", ")}。已登记的设备请确认执行节点在线和项目授权，首次使用的设备请先接入执行节点。`;
+    return;
+  }
+  const offline = udids.filter((u) => byUdid.get(u)?.state === "offline");
+  if (offline.length) {
     const ok = await confirmDialog(
-      `以下 UDID 不在当前在线设备列表中：\n${unknown.join(", ")}\n\n` +
-        "仍可提交，但需对应执行节点上线并挂载该设备后才能领取。是否继续？",
+      `已登记设备 ${offline.join(", ")} 当前离线，任务需等待设备就绪。是否继续？`,
     );
     if (!ok) return;
   }
@@ -880,9 +942,10 @@ export async function onCreateJob(ev: Event) {
     );
     if (!ok) return;
   }
-  if (S.artifactEntries.value.length && !S.form.entry_paths.length) {
+  if (!current() || projectId !== S.form.project_id) return;
+  if (jobSourceError.value) {
     S.jobMsgOk.value = false;
-    S.jobMsg.value = "请至少勾选一个用例/套件/计划";
+    S.jobMsg.value = jobSourceError.value;
     return;
   }
   // 勾选/手填设备若同属一个 Runner，自动回填亲和
@@ -923,11 +986,15 @@ export async function onCreateJob(ev: Event) {
   if ((S.form.wda_bundle || "").trim()) body.wda_bundle = S.form.wda_bundle.trim();
   stripDevicelessSubmitPayload(S.form.platform, body);
   S.submitting.value = true;
+  const snapshot = snapshotJobForm();
+  const submittingUserId = sessionUser.value?.id || "";
+  const authVersion = getAuthSessionVersion();
   try {
     const job = await api<Job>("/api/v1/jobs", {
       method: "POST",
       body: JSON.stringify(body),
     });
+    if (!current()) return;
     S.jobMsgOk.value = true;
     const warns = (job.warnings || []).filter((w) => String(w || "").trim());
     if (warns.length) {
@@ -938,13 +1005,14 @@ export async function onCreateJob(ev: Event) {
     } else {
       S.jobMsg.value = `已创建任务 ${job.id}`;
     }
-    saveLastJobConfig();
+    S.persistLastJobConfig(submittingUserId, snapshot);
     await d.refreshScopes(["jobs", "devices"]);
   } catch (e) {
+    if (!current()) return;
     S.jobMsgOk.value = false;
     S.jobMsg.value = apiErrorMessage(e);
   } finally {
-    S.submitting.value = false;
+    if (authVersion === getAuthSessionVersion()) S.submitting.value = false;
   }
 }
 
@@ -1052,11 +1120,29 @@ export function onAppBuildFileChange(ev: Event) {
 let entriesLoadSeq = 0;
 let scheduleEntriesLoadSeq = 0;
 let formWatchersInstalled = false;
+let jobEntriesRequest = Promise.resolve();
+
+/** Both the submit action and its button use the validated draft. */
+export const jobSourceError = computed(() => {
+  const form = S.form;
+  const projectId = form.project_id.trim();
+  const belongsToProject = (r: { project_id?: string | null }) => !r.project_id || r.project_id === projectId;
+  if (form.app_build_id && !isDevicelessPlatform(form.platform) && !S.appBuilds.value.some(
+    (b) => b.id === form.app_build_id && belongsToProject(b) && (!b.platform || b.platform.toLowerCase() === form.platform.toLowerCase()),
+  )) return "请重新选择当前项目与平台的应用资源。";
+  const aid = form.artifact_id.trim();
+  if (!aid) return "";
+  if (!S.artifacts.value.some((a) => a.id === aid && belongsToProject(a))) return "请重新选择当前项目的制品。";
+  if (S.artifactEntriesError.value) return "用例清单加载失败，请重试。";
+  if (S.artifactEntriesLoading.value || S.artifactEntriesFor.value !== aid) return "正在加载用例清单。";
+  if (!S.artifactEntries.value.length) return "该制品没有可执行入口。";
+  if (!form.entry_paths.length) return "请至少勾选一个用例、套件或计划。";
+  return "";
+});
 
 export function selectArtifact(id: string) {
   S.form.artifact_id = id;
   S.scheduleForm.artifact_id = id;
-  void loadArtifactEntries(id);
 }
 
 export function selectAppBuild(id: string) {
@@ -1064,38 +1150,36 @@ export function selectAppBuild(id: string) {
   S.scheduleForm.app_build_id = id;
 }
 
-export async function loadArtifactEntries(
-  artifactId?: string,
-  opts?: { preservePaths?: boolean },
-) {
+export async function loadArtifactEntries(artifactId?: string) {
   const aid = (artifactId ?? S.form.artifact_id).trim();
+  const seq = ++entriesLoadSeq;
+  const sameScope = captureResourceScope();
+  const current = () => sameScope() && seq === entriesLoadSeq &&
+    aid === S.form.artifact_id.trim();
   S.artifactEntriesError.value = "";
+  S.artifactEntriesFor.value = "";
+  S.artifactEntries.value = [];
+  S.form.entry_paths = [];
   if (!aid) {
-    S.artifactEntries.value = [];
-    S.form.entry_paths = [];
+    S.artifactEntriesLoading.value = false;
     return;
   }
-  const seq = ++entriesLoadSeq;
   S.artifactEntriesLoading.value = true;
   try {
     const list = await api<{ path: string; kind: string; name: string }[]>(
       `/api/v1/artifacts/${encodeURIComponent(aid)}/entries`,
     );
-    if (seq !== entriesLoadSeq) return;
+    if (!current()) return;
     S.artifactEntries.value = list || [];
-    if (opts?.preservePaths) {
-      const valid = new Set((list || []).map((e) => e.path));
-      S.form.entry_paths = S.form.entry_paths.filter((p) => valid.has(p));
-    } else {
-      S.form.entry_paths = (list || []).map((e) => e.path);
-    }
+    S.form.entry_paths = S.artifactEntries.value.map((e) => e.path);
+    S.artifactEntriesFor.value = aid;
   } catch (e) {
-    if (seq !== entriesLoadSeq) return;
+    if (!current()) return;
     S.artifactEntries.value = [];
     S.form.entry_paths = [];
     S.artifactEntriesError.value = apiErrorMessage(e);
   } finally {
-    if (seq === entriesLoadSeq) S.artifactEntriesLoading.value = false;
+    if (current()) S.artifactEntriesLoading.value = false;
   }
 }
 
@@ -1119,19 +1203,23 @@ export async function loadScheduleArtifactEntries(
   opts?: { preservePaths?: boolean },
 ) {
   const aid = (artifactId ?? S.scheduleForm.artifact_id).trim();
+  const seq = ++scheduleEntriesLoadSeq;
+  const sameScope = captureResourceScope();
+  const current = () => sameScope() && seq === scheduleEntriesLoadSeq &&
+    aid === S.scheduleForm.artifact_id.trim();
   S.scheduleArtifactEntriesError.value = "";
   if (!aid) {
     S.scheduleArtifactEntries.value = [];
-    if (!opts?.preservePaths) S.scheduleForm.entry_paths = [];
+    S.scheduleForm.entry_paths = [];
+    S.scheduleArtifactEntriesLoading.value = false;
     return;
   }
-  const seq = ++scheduleEntriesLoadSeq;
   S.scheduleArtifactEntriesLoading.value = true;
   try {
     const list = await api<{ path: string; kind: string; name: string }[]>(
       `/api/v1/artifacts/${encodeURIComponent(aid)}/entries`,
     );
-    if (seq !== scheduleEntriesLoadSeq) return;
+    if (!current()) return;
     S.scheduleArtifactEntries.value = list || [];
     if (opts?.preservePaths) {
       const valid = new Set((list || []).map((e) => e.path));
@@ -1140,12 +1228,12 @@ export async function loadScheduleArtifactEntries(
       S.scheduleForm.entry_paths = (list || []).map((e) => e.path);
     }
   } catch (e) {
-    if (seq !== scheduleEntriesLoadSeq) return;
+    if (!current()) return;
     S.scheduleArtifactEntries.value = [];
     if (!opts?.preservePaths) S.scheduleForm.entry_paths = [];
     S.scheduleArtifactEntriesError.value = apiErrorMessage(e);
   } finally {
-    if (seq === scheduleEntriesLoadSeq) S.scheduleArtifactEntriesLoading.value = false;
+    if (current()) S.scheduleArtifactEntriesLoading.value = false;
   }
 }
 
@@ -1168,9 +1256,35 @@ export function clearScheduleEntryPaths() {
 export function installExecFormWatchers(): void {
   if (formWatchersInstalled) return;
   formWatchersInstalled = true;
+  watch([() => S.compareForm.left, () => S.compareForm.right], () => {
+    compareRequest?.abort();
+    S.compareResult.value = null;
+    S.compareMsg.value = "";
+  }, { flush: "sync" });
+  watch(workspaceScopeVersion, () => {
+    S.resetJobDraft(d.filterProjectId.value);
+    closeJobReport();
+    resetReportComparison();
+  }, { flush: "sync" });
+  watch(() => loggedIn.value ? sessionUser.value?.id || "" : "", (userId) => {
+    compareRequest?.abort();
+    S.resetExecutionDrafts();
+    S.restoreJobPreferences(userId);
+  }, { immediate: true, flush: "sync" });
   watch(
     [workspaceScopeVersion, filterOrgId, () => sessionUser.value?.id],
     ([, orgId, userId], [, previousOrgId, previousUserId]) => {
+      entriesLoadSeq += 1;
+      scheduleEntriesLoadSeq += 1;
+      S.artifactEntries.value = [];
+      S.artifactEntriesFor.value = "";
+      S.artifactEntriesLoading.value = false;
+      S.artifactEntriesError.value = "";
+      S.form.entry_paths = [];
+      S.scheduleArtifactEntries.value = [];
+      S.scheduleArtifactEntriesLoading.value = false;
+      S.scheduleArtifactEntriesError.value = "";
+      S.scheduleForm.entry_paths = [];
       if (orgId !== previousOrgId || userId !== previousUserId) {
         S.runners.value = [];
         S.runnersListVersion.value = 0;
@@ -1190,20 +1304,13 @@ export function installExecFormWatchers(): void {
     () => S.scheduleForm.artifact_id,
     (aid) => {
       const id = String(aid || "").trim();
-      if (!id) {
-        S.scheduleArtifactEntries.value = [];
-        S.scheduleForm.entry_paths = [];
-        return;
-      }
       void loadScheduleArtifactEntries(id, { preservePaths: Boolean(S.scheduleEditId.value) });
     },
   );
   watch(
     () => S.form.artifact_id,
-    (id, prev) => {
-      if (id === prev) return;
-      void loadArtifactEntries(id);
-    },
+    (id) => { jobEntriesRequest = loadArtifactEntries(id); },
+    { flush: "sync" },
   );
 }
 
@@ -1230,29 +1337,22 @@ function snapshotJobForm(): JobFormSnapshot {
   };
 }
 
-function persistJobTemplates() {
-  try {
-    localStorage.setItem(S.JOB_TEMPLATES_STORAGE_KEY, JSON.stringify(S.jobTemplates.value));
-  } catch {
-    /* localStorage 不可用时静默降级 */
-  }
-}
-
 export function saveLastJobConfig() {
-  const snap = snapshotJobForm();
-  S.lastJobConfig.value = snap;
-  try {
-    localStorage.setItem(S.JOB_LAST_STORAGE_KEY, JSON.stringify(snap));
-  } catch {
-    /* 静默降级 */
-  }
+  if (loggedIn.value) S.persistLastJobConfig(sessionUser.value?.id || "", snapshotJobForm());
 }
 
 async function applyJobSnapshot(snap: JobFormSnapshot) {
+  const workspaceProject = d.filterProjectId.value.trim();
+  if (workspaceProject && snap.project_id && workspaceProject !== snap.project_id) {
+    S.jobMsgOk.value = false;
+    S.jobMsg.value = `配置属于项目 ${snap.project_id}，请先切换到该项目。`;
+    return false;
+  }
+  const current = captureResourceScope();
   S.form.name = snap.name ?? "";
   S.form.project_dir = snap.project_dir ?? "";
   S.form.app_build_id = snap.app_build_id ?? "";
-  S.form.project_id = snap.project_id ?? "";
+  S.form.project_id = snap.project_id || workspaceProject;
   S.form.platform = snap.platform ?? "android";
   S.form.device_udids = snap.device_udids ?? "";
   S.form.preferred_runner_id = snap.preferred_runner_id ?? "";
@@ -1265,20 +1365,27 @@ async function applyJobSnapshot(snap: JobFormSnapshot) {
       ? "playwright"
       : "selenium";
   S.form.wda_bundle = snap.wda_bundle ?? "";
-  S.form.entry_paths = [...(snap.entry_paths ?? [])];
-  S.form.artifact_id = snap.artifact_id ?? "";
-  await nextTick();
-  if (S.form.artifact_id.trim()) {
-    await loadArtifactEntries(S.form.artifact_id, { preservePaths: true });
+  const aid = snap.artifact_id ?? "";
+  if (aid === S.form.artifact_id && aid) jobEntriesRequest = loadArtifactEntries(aid);
+  S.form.artifact_id = aid;
+  if (aid) {
+    await jobEntriesRequest;
+    if (!current() || S.form.artifact_id !== aid || S.artifactEntriesFor.value !== aid) return false;
+    const valid = new Set(S.artifactEntries.value.map((e) => e.path));
+    S.form.entry_paths = (snap.entry_paths ?? []).filter((path) => valid.has(path));
+  } else {
+    S.form.entry_paths = [...(snap.entry_paths ?? [])];
   }
+  return true;
 }
 
 export async function saveJobAsTemplate() {
+  const current = captureResourceScope();
   const name = await promptDialog("模板名称", {
     title: "存为批跑模板",
     placeholder: "例如: Android 冒烟",
   });
-  if (!name || !name.trim()) return;
+  if (!name || !name.trim() || !current() || !loggedIn.value) return;
   const tn = name.trim();
   const tpl: JobTemplate = {
     name: tn,
@@ -1288,15 +1395,16 @@ export async function saveJobAsTemplate() {
   const idx = S.jobTemplates.value.findIndex((t) => t.name === tn);
   if (idx >= 0) S.jobTemplates.value.splice(idx, 1, tpl);
   else S.jobTemplates.value.push(tpl);
-  persistJobTemplates();
+  S.persistJobTemplates(sessionUser.value?.id || "");
   S.jobMsgOk.value = true;
   S.jobMsg.value = `已保存模板「${tn}」`;
 }
 
 export async function applyJobTemplate(name: string) {
+  const current = captureResourceScope();
   const t = S.jobTemplates.value.find((x) => x.name === name);
   if (!t) return;
-  await applyJobSnapshot(t.form);
+  if (!await applyJobSnapshot(t.form) || !current()) return;
   S.jobMsgOk.value = true;
   S.jobMsg.value = `已载入模板「${name}」`;
 }
@@ -1305,12 +1413,13 @@ export function deleteJobTemplate(name: string) {
   const idx = S.jobTemplates.value.findIndex((t) => t.name === name);
   if (idx < 0) return;
   S.jobTemplates.value.splice(idx, 1);
-  persistJobTemplates();
+  S.persistJobTemplates(sessionUser.value?.id || "");
 }
 
 export async function applyLastJobConfig() {
+  const current = captureResourceScope();
   if (!S.lastJobConfig.value) return;
-  await applyJobSnapshot(S.lastJobConfig.value);
+  if (!await applyJobSnapshot(S.lastJobConfig.value) || !current()) return;
   S.jobMsgOk.value = true;
   S.jobMsg.value = "已沿用上次批跑配置";
 }

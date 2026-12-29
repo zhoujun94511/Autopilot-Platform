@@ -19,7 +19,14 @@ _LOCAL_METRICS_PEERS = frozenset(
 
 
 def metrics_peer_is_local(request: Request) -> bool:
-    """直连 loopback 对端才允许匿名 scrape。"""
+    """直连 loopback 对端且未经过反向代理转发时才允许匿名 scrape。"""
+    from .tls import behind_https_proxy
+
+    if behind_https_proxy():
+        return False
+    hdrs = request.headers
+    if hdrs.get("x-forwarded-for") or hdrs.get("forwarded"):
+        return False
     peer = ""
     if request.client is not None:
         peer = (request.client.host or "").strip().lower()

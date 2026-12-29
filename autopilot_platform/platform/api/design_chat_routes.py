@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from ..auth import AuthContext, require_auth
-from ..core.db import get_session
+from ..core.db import get_session, init_db, session_factory
 from ..core.list_page import normalize_page_params
 from ..ops import audit as audit_svc
 from ..design.design_schemas import (
@@ -42,7 +42,7 @@ def api_chat_options(
     """只读：当前 provider/model/temperature 与建议模型列表（密钥不另存）。"""
     _ = db
     design_access.require_design_user(auth)
-    return chat_prompts.chat_options()
+    return chat_prompts.chat_options(auth=auth)
 
 
 @router.get("/design/chat/templates")
@@ -267,39 +267,59 @@ def api_experimental_cancel(
 
 
 @router.post("/design/chat/stream")
-def api_chat_stream(
+async def api_chat_stream(
     body: ChatMessageIn,
-    db: Session = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
 ):
     design_access.require_design_user(auth)
-    session = _chat_session_or_http(db, body.session_id, auth)
-    if session.project_id:
-        design_access.ensure_row_project_write(db, auth, session.project_id)
-
-    # 流式路径：若命中实验动作，以单条 SSE event 返回确认请求
-    mode = str(getattr(body, "mode", "") or "").strip().lower()
-    want_action = mode == "action" or bool(getattr(body, "require_confirmation", False))
-    if want_action or exp_svc.experimental_actions_enabled():
-        proposal = exp_svc.propose_from_query(
-            body.message,
-            project_id=session.project_id or "",
-            session_id=body.session_id,
-            force=want_action,
-            created_by=(auth.username or auth.user_id or "").strip(),
+    factory = session_factory()
+    if factory is None:
+        init_db()
+        factory = session_factory()
+    if factory is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="database session factory not initialized",
         )
-        if proposal and proposal.get("status") == "needs_confirmation":
+    db = factory()
+    try:
+        session = _chat_session_or_http(db, body.session_id, auth)
+        if session.project_id:
+            design_access.ensure_row_project_write(db, auth, session.project_id)
+        try:
+            chat_prompts.validate_chat_request_overrides(body, auth=auth)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
 
-            def _action_sse():
-                yield f"event: action\ndata: {json.dumps(proposal, ensure_ascii=False)}\n\n"
-                yield "event: done\ndata: {}\n\n"
+        # 流式路径：若命中实验动作，以单条 SSE event 返回确认请求
+        mode = str(getattr(body, "mode", "") or "").strip().lower()
+        want_action = mode == "action" or bool(getattr(body, "require_confirmation", False))
+        if want_action or exp_svc.experimental_actions_enabled():
+            proposal = exp_svc.propose_from_query(
+                body.message,
+                project_id=session.project_id or "",
+                session_id=body.session_id,
+                force=want_action,
+                created_by=(auth.username or auth.user_id or "").strip(),
+            )
+            if proposal and proposal.get("status") == "needs_confirmation":
 
-            return StreamingResponse(_action_sse(), media_type="text/event-stream")
+                async def _action_sse():
+                    yield f"event: action\ndata: {json.dumps(proposal, ensure_ascii=False)}\n\n"
+                    yield "event: done\ndata: {}\n\n"
 
-    def _gen():
-        yield from chat_streaming.iter_sse_chunks(db, body, auth)
+                return StreamingResponse(_action_sse(), media_type="text/event-stream")
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+        prepared = chat_streaming.prepare_stream_context(db, body, auth)
+    finally:
+        db.close()
+
+    return StreamingResponse(
+        chat_streaming.iter_sse_chunks_async(body, auth, prepared=prepared),
+        media_type="text/event-stream",
+    )
 
 
 @router.get("/design/chat/sessions/{session_id}/export")

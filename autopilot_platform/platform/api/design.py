@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
+from ..artifacts.upload_stream import UploadTooLarge, read_upload_bounded
 from ..auth import AuthContext, require_auth
 from ..core.db import get_session
 from ..core.list_page import normalize_page_params
@@ -59,6 +63,35 @@ router = APIRouter(tags=["design"])
 router.include_router(design_dashboard.router)
 router.include_router(design_config.router)
 router.include_router(design_chat_routes.router)
+
+
+def _design_upload_max_bytes() -> int:
+    try:
+        mb = int(os.environ.get("MC_DESIGN_UPLOAD_MAX_MB", "20") or "20")
+    except ValueError:
+        mb = 20
+    return max(1, mb) * 1024 * 1024
+
+
+async def _read_design_files_bounded(files: list[UploadFile] | None) -> list[tuple[str, bytes]]:
+    max_file = _design_upload_max_bytes()
+    max_total = max_file * 5
+    total = 0
+    payload: list[tuple[str, bytes]] = []
+    for f in files or []:
+        name = (f.filename or "").strip() or "upload.bin"
+        try:
+            raw = await read_upload_bounded(f, max_bytes=max_file, allow_empty=True)
+        except UploadTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        total += len(raw)
+        if total > max_total:
+            raise HTTPException(
+                status_code=413,
+                detail=f"批量上传总大小超出上限 {max_total // (1024 * 1024)} MB",
+            )
+        payload.append((name, raw))
+    return payload
 
 
 @router.post("/design/requirements", response_model=RequirementOut)
@@ -220,28 +253,31 @@ async def api_import_requirements(
     auth: AuthContext = Depends(require_auth),
 ) -> dict:
     """结构化需求批量导入（CSV/JSON/MD/TXT/YAML）。"""
-    design_access.require_design_user(auth)
-    design_access.ensure_project_write(db, auth, project_id)
-    payload: list[tuple[str, bytes]] = []
-    for f in files or []:
-        name = (f.filename or "").strip() or "upload.bin"
-        raw = await f.read()
-        payload.append((name, raw))
-    try:
+    def _check_access() -> None:
+        design_access.require_design_user(auth)
+        design_access.ensure_project_write(db, auth, project_id)
+
+    await asyncio.to_thread(_check_access)
+    payload = await _read_design_files_bounded(files)
+
+    def _do_import() -> dict:
         out = req_import_svc.import_requirement_files(
             db, project_id=project_id, files=payload, auth=auth
         )
+        audit_svc.write_audit_auth(
+            db,
+            auth,
+            action="design.requirement.import",
+            resource_type="requirement",
+            resource_id=project_id,
+            detail=out.get("message") or "",
+        )
+        return out
+
+    try:
+        return await asyncio.to_thread(_do_import)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    audit_svc.write_audit_auth(
-        db,
-        auth,
-        action="design.requirement.import",
-        resource_type="requirement",
-        resource_id=project_id,
-        detail=out.get("message") or "",
-    )
-    return out
 
 
 @router.post("/design/logical-cases", response_model=LogicalCaseOut)
@@ -460,6 +496,8 @@ def api_update_logical_case(
     design_access.ensure_row_project_write(db, auth, existing.project_id)
     try:
         out = case_svc.update_logical_case(db, case_id, body, auth)
+    except case_svc.RevisionConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -531,6 +569,10 @@ def api_enqueue_approved_job(
     design_access.ensure_project_write(db, auth, body.project_id)
     try:
         out: JobOut = enqueue_svc.enqueue_approved_cases_job(db, body, auth)
+    except enqueue_svc.AmbiguousEntries as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "message": str(exc), "details": {"entry_choices": exc.choices},
+        }) from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:
@@ -687,14 +729,14 @@ async def api_import_knowledge(
     db: Session = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
 ) -> dict:
-    design_access.require_design_user(auth)
-    design_access.ensure_project_write(db, auth, project_id)
-    payload: list[tuple[str, bytes]] = []
-    for f in files or []:
-        name = (f.filename or "").strip() or "upload.bin"
-        raw = await f.read()
-        payload.append((name, raw))
-    try:
+    def _check_access() -> None:
+        design_access.require_design_user(auth)
+        design_access.ensure_project_write(db, auth, project_id)
+
+    await asyncio.to_thread(_check_access)
+    payload = await _read_design_files_bounded(files)
+
+    def _do_import() -> dict:
         out = knowledge_import_svc.import_knowledge_files(
             db,
             project_id=project_id,
@@ -704,17 +746,20 @@ async def api_import_knowledge(
             confirmed=confirmed,
             description=description,
         )
+        audit_svc.write_audit_auth(
+            db,
+            auth,
+            action="design.knowledge.import",
+            resource_type="knowledge",
+            resource_id=project_id,
+            detail=out.get("message") or "",
+        )
+        return out
+
+    try:
+        return await asyncio.to_thread(_do_import)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    audit_svc.write_audit_auth(
-        db,
-        auth,
-        action="design.knowledge.import",
-        resource_type="knowledge",
-        resource_id=project_id,
-        detail=out.get("message") or "",
-    )
-    return out
 
 
 @router.get("/design/knowledge/{item_id}", response_model=KnowledgeItemOut)
@@ -787,10 +832,19 @@ async def api_upload_document(
     db: Session = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
 ) -> DesignDocumentOut:
-    design_access.require_design_user(auth)
-    design_access.ensure_project_write(db, auth, project_id)
-    data = await file.read()
+    def _check_access() -> None:
+        design_access.require_design_user(auth)
+        design_access.ensure_project_write(db, auth, project_id)
+
+    await asyncio.to_thread(_check_access)
     try:
+        data = await read_upload_bounded(
+            file, max_bytes=_design_upload_max_bytes(), allow_empty=True
+        )
+    except UploadTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+
+    def _save() -> DesignDocumentOut:
         out = doc_svc.save_document(
             db,
             project_id=project_id,
@@ -798,12 +852,15 @@ async def api_upload_document(
             data=data,
             auth=auth,
         )
+        audit_svc.write_audit_auth(
+            db, auth, action="design.document.upload", resource_type="document", resource_id=out.id
+        )
+        return out
+
+    try:
+        return await asyncio.to_thread(_save)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    audit_svc.write_audit_auth(
-        db, auth, action="design.document.upload", resource_type="document", resource_id=out.id
-    )
-    return out
 
 
 @router.post("/design/documents/import")
@@ -817,14 +874,14 @@ async def api_import_documents(
     db: Session = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
 ) -> dict:
-    design_access.require_design_user(auth)
-    design_access.ensure_project_write(db, auth, project_id)
-    payload: list[tuple[str, bytes]] = []
-    for f in files or []:
-        name = (f.filename or "").strip() or "upload.bin"
-        raw = await f.read()
-        payload.append((name, raw))
-    try:
+    def _check_access() -> None:
+        design_access.require_design_user(auth)
+        design_access.ensure_project_write(db, auth, project_id)
+
+    await asyncio.to_thread(_check_access)
+    payload = await _read_design_files_bounded(files)
+
+    def _do_import() -> dict:
         out = document_import_svc.import_documents(
             db,
             project_id=project_id,
@@ -835,17 +892,20 @@ async def api_import_documents(
             use_llm=use_llm,
             analysis_type=(analysis_type or "requirements").strip() or "requirements",
         )
+        audit_svc.write_audit_auth(
+            db,
+            auth,
+            action="design.document.import",
+            resource_type="document",
+            resource_id=project_id,
+            detail=out.get("message") or "",
+        )
+        return out
+
+    try:
+        return await asyncio.to_thread(_do_import)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    audit_svc.write_audit_auth(
-        db,
-        auth,
-        action="design.document.import",
-        resource_type="document",
-        resource_id=project_id,
-        detail=out.get("message") or "",
-    )
-    return out
 
 
 @router.get("/design/documents")

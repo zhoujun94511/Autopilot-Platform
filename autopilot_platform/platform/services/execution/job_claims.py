@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import update
 from sqlalchemy.orm import Session
@@ -24,12 +24,39 @@ _OUTPUT_STATES = (
     JobStatus.SUCCEEDED.value,
     JobStatus.FAILED.value,
 )
+_CANCELLATION_LEASE = timedelta(seconds=120)
 
 
 def _claim_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def cancellation_lease_cutoff(now: datetime) -> datetime:
+    return now - _CANCELLATION_LEASE
+
+
+def cancellation_ack_pending(job: JobRow, now: datetime) -> bool:
+    return (
+        job.status == JobStatus.CANCELLED.value
+        and bool(job.runner_id)
+        and job.cancel_ack_at is None
+        and _claim_utc(job.updated_at) > cancellation_lease_cutoff(now)
+    )
+
+
+def lock_runner_for_execution(db: Session, runner_id: str) -> RunnerRow | None:
+    """Serialize scheduling and heartbeats on the runner before job and device writes."""
+    locked = db.execute(
+        update(RunnerRow)
+        .where(RunnerRow.runner_id == runner_id)
+        .values(last_heartbeat_at=RunnerRow.last_heartbeat_at)
+        .execution_options(synchronize_session=False)
+    )
+    if getattr(locked, "rowcount", 0) != 1:
+        return None
+    return db.get(RunnerRow, runner_id, populate_existing=True)
 
 
 def require_job_claim_generation(

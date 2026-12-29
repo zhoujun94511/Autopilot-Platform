@@ -19,6 +19,15 @@ def pytest_configure(config: pytest.Config) -> None:
     os.environ.pop("MC_FRONTEND_DEV_URL", None)
 
 
+@pytest.fixture(autouse=True)
+def isolate_app_dotenv(monkeypatch):
+    # create_app normally loads the developer's checkout .env. Tests supply their own
+    # credentials, including tests that intentionally unset an environment variable.
+    from autopilot_platform.platform.core import env_file
+
+    monkeypatch.setattr(env_file, "load_project_dotenv", lambda _root: None)
+
+
 @pytest.fixture()
 def list_page_items():
     return page_items

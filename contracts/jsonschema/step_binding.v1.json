@@ -19,8 +19,21 @@
         "properties": {
           "platform": {
             "type": "string",
-            "enum": ["web", "android", "ios"]
+            "enum": ["web", "android", "ios", "http"]
           },
+          "revision_id": { "type": "string" },
+          "intent_signature": { "type": "string", "pattern": "^(?:[0-9a-f]{64})?$" },
+          "channel": { "enum": ["ui", "auto", "http"] },
+          "method": { "type": "string" },
+          "path": { "type": "string" },
+          "assert": { "type": "object" },
+          "follow_ups": { "type": "array", "items": { "type": "object" } },
+          "previous": { "type": "object" },
+          "success_streak": { "type": "integer", "minimum": 0 },
+          "provisional": { "type": "boolean" },
+          "confirmed_at": { "type": "string" },
+          "rolled_back_at": { "type": "string" },
+          "rollback_reason": { "type": "string" },
           "keyword_id": { "type": "string", "minLength": 1 },
           "params": {
             "type": "object",
@@ -33,6 +46,13 @@
               "additionalProperties": false,
               "required": ["locator"],
               "properties": {
+                "resolver": { "type": "string" },
+                "reason": { "type": "string" },
+                "channel": { "type": "string" },
+                "method": { "type": "string" },
+                "path": { "type": "string" },
+                "assert": { "type": "object" },
+                "follow_ups": { "type": "array" },
                 "locator": { "type": "string" },
                 "score": { "type": "number" },
                 "keyword_id": { "type": "string" },
@@ -41,8 +61,7 @@
             }
           },
           "resolver": {
-            "type": "string",
-            "enum": ["dom", "accessibility", "vision", "heuristic", "cache"]
+            "type": "string"
           },
           "updated_at": { "type": "string" },
           "heal_count": { "type": "integer", "minimum": 0 }

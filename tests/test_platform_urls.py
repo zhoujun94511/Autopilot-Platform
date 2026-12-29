@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-
 import pytest
 
 
@@ -28,26 +26,26 @@ def test_platform_base_url_autopilot_env(monkeypatch):
     assert platform_base_url() == "https://deploy.example.com"
 
 
-def test_platform_base_url_from_host_port():
+def test_platform_base_url_from_host_port(monkeypatch):
     from autopilot_platform.platform.core.urls import platform_base_url
 
-    os.environ["MC_HOST"] = "127.0.0.1"
-    os.environ["MC_PORT"] = "9000"
+    monkeypatch.setenv("MC_HOST", "127.0.0.1")
+    monkeypatch.setenv("MC_PORT", "9000")
     assert platform_base_url() == "http://127.0.0.1:9000"
 
 
-def test_platform_base_url_mc_server_alias():
+def test_platform_base_url_mc_server_alias(monkeypatch):
     from autopilot_platform.platform.core.urls import platform_base_url
 
-    os.environ["MC_SERVER"] = "http://example.com:8080"
-    os.environ["MC_PORT"] = "9000"
+    monkeypatch.setenv("MC_SERVER", "http://example.com:8080")
+    monkeypatch.setenv("MC_PORT", "9000")
     assert platform_base_url() == "http://example.com:8080"
 
 
-def test_default_cors_follows_port():
+def test_default_cors_follows_port(monkeypatch):
     from autopilot_platform.platform.core.urls import default_cors_origins
 
-    os.environ["MC_PORT"] = "9001"
+    monkeypatch.setenv("MC_PORT", "9001")
     origins = default_cors_origins()
     assert "http://127.0.0.1:9001" in origins
     assert "http://127.0.0.1:5173" in origins
@@ -61,7 +59,7 @@ def test_webhook_allow_loopback_runtime_over_env(monkeypatch, tmp_path):
     cfg_path.write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("MC_RUNTIME_CONFIG", str(cfg_path))
     monkeypatch.setenv("MC_WEBHOOK_ALLOW_LOOPBACK", "1")
-    rc.reload_runtime_config()
+    monkeypatch.setattr(rc, "_cache", None)
     rc.save_runtime_config({"MC_WEBHOOK_ALLOW_LOOPBACK": "0"})
     rc.reload_runtime_config()
     assert wh.webhook_allow_loopback() is False

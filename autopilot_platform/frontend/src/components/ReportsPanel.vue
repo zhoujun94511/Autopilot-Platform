@@ -73,13 +73,6 @@ const { items, total, page, pageSize, loading, hasLoaded, error, reload, setPage
 watch(reportsListVersion, () => void reload(false));
 void reload(true);
 
-function resetComparison() {
-  compareForm.value.left = "";
-  compareForm.value.right = "";
-  compareResult.value = null;
-  compareMsg.value = "";
-}
-
 function openCompare(jobId?: string) {
   if (comparePending.value) return;
   if (jobId) exec.pickCompare(jobId);
@@ -97,24 +90,15 @@ function goToQualityTarget(tab: string) {
 
 async function runComparison(event: Event) {
   if (comparePending.value) return;
-  const scope = workspaceScopeVersion.value;
   comparePending.value = true;
   try {
     await exec.onCompareReports(event);
-    if (scope !== workspaceScopeVersion.value) resetComparison();
   } finally {
     comparePending.value = false;
   }
 }
 
-watch([() => compareForm.value.left, () => compareForm.value.right], () => {
-  compareResult.value = null;
-  compareMsg.value = "";
-});
-watch(workspaceScopeVersion, () => {
-  activeTool.value = null;
-  resetComparison();
-}, { flush: "sync" });
+watch(workspaceScopeVersion, () => { activeTool.value = null; }, { flush: "sync" });
 onDeactivated(() => { activeTool.value = null; });
 
 type EvidenceAtt = {

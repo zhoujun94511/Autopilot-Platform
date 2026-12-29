@@ -440,7 +440,7 @@
 				<comment>输出变量名称，将获取的cookie的value值存入该变量并保存在上下文待引用。输入举例：var_cookieValue</comment>
 			</param>
 		</keyword>
-		<keyword id='web_browser_deleteAllCookies' platforms="web">
+		<keyword id='web_browser_deleteAllCookies' platforms="web" risk_level='irreversible'>
 			<name>删除所有cookies</name>
 			<comment>删除当前的所有cookies</comment>
 			<implement>BrowserKeyword:deleteAllCookies</implement>

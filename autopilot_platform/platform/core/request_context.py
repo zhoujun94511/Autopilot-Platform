@@ -11,6 +11,8 @@ from typing import Any, Awaitable, Callable, MutableMapping
 # noinspection PyPackageRequirements
 from contextvars import ContextVar
 
+from . import metrics
+
 REQUEST_ID_HEADER = "X-Request-ID"
 _request_id: ContextVar[str] = ContextVar("platform_request_id", default="")
 log = logging.getLogger("autopilot_platform.platform.access")
@@ -81,7 +83,12 @@ class RequestContextMiddleware:
         try:
             await self.app(scope, receive, send_wrapper)
         finally:
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            elapsed_s = time.perf_counter() - started
+            elapsed_ms = elapsed_s * 1000.0
+            try:
+                metrics.observe_http_request(method, path, status_code, elapsed_s)
+            except Exception:  # noqa: BLE001
+                pass
             if path not in ("/health", "/health/turn", "/metrics"):
                 log.debug(
                     "%s %s %s %.1fms request_id=%s",

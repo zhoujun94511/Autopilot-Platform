@@ -4,6 +4,7 @@ import logging
 import re
 from typing import Any
 from sqlalchemy.orm import Session
+from autopilot_platform.platform.auth import AuthContext, is_ops_admin, is_platform_admin
 from autopilot_platform.platform.design.design_models import DesignChatSessionRow
 from autopilot_platform.platform.design.design_schemas import ChatMessageOut
 from autopilot_platform.platform.services.shared.errors import BEST_EFFORT_ERRS as _BEST_EFFORT_ERRS
@@ -54,15 +55,14 @@ def _build_system_prompt(user_text: str, *, knowledge_ctx: str='', general: bool
     return prompt
 
 def _pair_history(history: list[ChatMessageOut], *, current_user: str) -> list[dict[str, str]]:
-    """去重 + user/assistant 成对过滤（对齐 TP）。"""
+    """去重 + 剥离前导 assistant + 相邻同角色合并（兼容 Anthropic /v1/messages 严格交替约束）。"""
     filtered: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    last_role: str | None = None
     source = (current_user or '').strip()
     for m in history[-20:]:
         role = (m.role or '').lower()
         content = (m.content or '').strip()
-        if role == 'system' or not content:
+        if role not in ('user', 'assistant') or not content:
             continue
         if role == 'user' and content == source:
             continue
@@ -70,13 +70,12 @@ def _pair_history(history: list[ChatMessageOut], *, current_user: str) -> list[d
         if key in seen:
             continue
         seen.add(key)
-        if last_role is not None:
-            if last_role == 'user' and role != 'assistant':
-                continue
-            if last_role == 'assistant' and role != 'user':
-                continue
-        filtered.append({'role': role, 'content': content})
-        last_role = role
+        if not filtered and role == 'assistant':
+            continue
+        if filtered and filtered[-1]['role'] == role:
+            filtered[-1]['content'] = '\n\n'.join((filtered[-1]['content'], content))
+        else:
+            filtered.append({'role': role, 'content': content})
     return filtered
 
 def _build_messages(db: Session, session: DesignChatSessionRow, user_text: str, *, use_knowledge: bool) -> list[dict[str, str]]:
@@ -94,32 +93,85 @@ def _build_messages(db: Session, session: DesignChatSessionRow, user_text: str, 
             log.info('chat knowledge retrieve skipped: %s', exc)
     out: list[dict[str, str]] = [{'role': 'system', 'content': _build_system_prompt(user_text, knowledge_ctx=knowledge_ctx, general=not bool(session.project_id))}]
     out.extend(_pair_history(history, current_user=user_text))
-    out.append({'role': 'user', 'content': user_text})
+    if len(out) > 1 and out[-1]['role'] == 'user':
+        out[-1]['content'] = '\n\n'.join((out[-1]['content'], user_text))
+    else:
+        out.append({'role': 'user', 'content': user_text})
     return out
 
-def _resolve_call_kwargs(body: Any) -> dict[str, Any]:
+_MAX_CALLER_CHAT_TOKENS = 16384
+
+
+def allowed_chat_models() -> set[str]:
+    provider = ai_config.ai_provider()
+    allowed = {
+        str(m).strip()
+        for m in (_available_models_by_provider().get(provider) or [])
+        if str(m).strip()
+    }
+    for m in (
+        ai_config.ai_model(),
+        ai_config.ai_model_for_purpose("planning"),
+        ai_config.ai_model_for_purpose("locate"),
+    ):
+        if (m or "").strip():
+            allowed.add(m.strip())
+    return allowed
+
+
+def validate_chat_request_overrides(
+    body: Any, *, auth: AuthContext | None = None
+) -> None:
+    raw_model = str(getattr(body, "model", "") or "").strip()
+    if raw_model and (auth is None or not is_platform_admin(auth)):
+        allowed = allowed_chat_models()
+        if allowed and raw_model not in allowed:
+            raise ValueError(f"不允许使用未授权的模型: {raw_model}")
+    raw_max = getattr(body, "max_tokens", None)
+    if raw_max is not None:
+        n = int(raw_max)
+        ceiling = (
+            32768
+            if (auth is not None and is_platform_admin(auth))
+            else max(ai_config.ai_max_tokens(), _MAX_CALLER_CHAT_TOKENS)
+        )
+        if n < 1 or n > ceiling:
+            raise ValueError(f"max_tokens 超出允许范围（1..{ceiling}）")
+
+
+def _resolve_call_kwargs(
+    body: Any, *, auth: AuthContext | None = None
+) -> dict[str, Any]:
+    validate_chat_request_overrides(body, auth=auth)
     kwargs: dict[str, Any] = {}
     if body.model and str(body.model).strip():
         kwargs['model'] = str(body.model).strip()
     if body.temperature is not None:
         kwargs['temperature'] = float(body.temperature)
     if body.max_tokens is not None:
-        kwargs['max_tokens'] = int(body.max_tokens)
+        ceiling = (
+            32768
+            if (auth is not None and is_platform_admin(auth))
+            else max(ai_config.ai_max_tokens(), _MAX_CALLER_CHAT_TOKENS)
+        )
+        kwargs['max_tokens'] = max(1, min(int(body.max_tokens), ceiling))
     return kwargs
 
-def _resolve_model_name(body: Any) -> str:
+def _resolve_model_name(body: Any, *, auth: AuthContext | None = None) -> str:
+    validate_chat_request_overrides(body, auth=auth)
     if body.model and str(body.model).strip():
         return str(body.model).strip()
     return ai_config.ai_model()
 
-def chat_options() -> dict[str, Any]:
-    """只读对话选项：复用 ai_config / runtime_config，不另存密钥。"""
+def chat_options(*, auth: AuthContext | None = None) -> dict[str, Any]:
+    """只读对话选项：复用 ai_config / runtime_config，不另存密钥；非管理员脱敏 base_url。"""
     provider = ai_config.ai_provider()
     current_model = ai_config.ai_model()
     models = list(_available_models_by_provider().get(provider, []))
     if current_model and current_model not in models:
         models = [current_model, *models]
-    return {'provider': provider, 'default_model': current_model, 'available_models': models, 'default_temperature': ai_config.ai_temperature(), 'default_max_tokens': ai_config.ai_max_tokens(), 'key_configured': ai_config.ai_enabled(), 'base_url': ai_config.ai_base_url(), 'templates': [{'id': k, 'name': v['name'], 'content': v['content']} for k, v in _CHAT_TEMPLATES.items()]}
+    show_base_url = auth is None or is_ops_admin(auth)
+    return {'provider': provider, 'default_model': current_model, 'available_models': models, 'default_temperature': ai_config.ai_temperature(), 'default_max_tokens': ai_config.ai_max_tokens(), 'key_configured': ai_config.ai_enabled(), 'base_url': ai_config.ai_base_url() if show_base_url else '', 'templates': [{'id': k, 'name': v['name'], 'content': v['content']} for k, v in _CHAT_TEMPLATES.items()]}
 
 def chat_templates() -> dict[str, Any]:
     return {'success': True, 'templates': {k: {'name': v['name'], 'content': v['content']} for k, v in _CHAT_TEMPLATES.items()}}

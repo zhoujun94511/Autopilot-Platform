@@ -79,16 +79,13 @@ def texts_to_intent_steps(
             continue
         n += 1
         out.append(_one(t, sid=f"s{n}"))
-    for raw in expected_results or []:
-        t = str(raw).strip()
-        if not t:
-            continue
-        n += 1
-        step = _one(t, sid=f"s{n}")
-        if step["action"] == "custom":
-            step["action"] = "assert"
-            step["target"] = t
-        out.append(step)
+    from autopilot_platform.ap.intent.expectations import expectation_coverage
+
+    for check in expectation_coverage(out, expected_results or []):
+        if check["status"] == "visible":
+            n += 1
+            out.append({"id": f"s{n}", "action": "assert", "target": check["target"],
+                        "text": check["expected_result"], "expected_result": check["expected_result"]})
     if not out:
         out.append(
             {

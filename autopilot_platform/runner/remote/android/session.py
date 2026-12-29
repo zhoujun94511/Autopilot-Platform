@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import threading
@@ -9,6 +10,8 @@ import time
 from typing import Any, Callable
 
 _log = logging.getLogger(__name__)
+_ACTIVE_SESSION_LOCK = threading.Lock()
+_ACTIVE_SESSION_BY_UDID: dict[str, str] = {}
 
 
 class AndroidRemoteSession:
@@ -23,7 +26,7 @@ class AndroidRemoteSession:
         poll_signaling: Callable[[], list[dict[str, Any]]],
         poll_media: Callable[[], list[dict[str, Any]]] | None = None,
         report_status: Callable[[str, str], None],
-        post_media: Callable[[dict[str, Any]], None] | None = None,
+        post_media: Callable[[dict[str, Any]], Any] | None = None,
         ice_servers: list[dict[str, Any]] | None = None,
     ) -> None:
         self.session_id = session_id
@@ -40,10 +43,25 @@ class AndroidRemoteSession:
         self._active_peer_sid: str | None = None
         self.remote_channels: Any = None
 
+    def _claim_udid_ownership(self) -> None:
+        with _ACTIVE_SESSION_LOCK:
+            _ACTIVE_SESSION_BY_UDID[self.udid] = self.session_id
+
+    def _release_udid_ownership(self) -> bool:
+        with _ACTIVE_SESSION_LOCK:
+            owner = _ACTIVE_SESSION_BY_UDID.get(self.udid)
+            if owner is None:
+                return True
+            if owner == self.session_id:
+                _ACTIVE_SESSION_BY_UDID.pop(self.udid, None)
+                return True
+            return False
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        self._claim_udid_ownership()
         self._thread = threading.Thread(
             target=self._run, name=f"remote-android-{self.udid[:8]}", daemon=True
         )
@@ -53,33 +71,61 @@ class AndroidRemoteSession:
         thread = self._thread
         return thread is not None and thread.is_alive()
 
-    def stop(self) -> None:
-        self._stop.set()
-        self._client = None
+    def _current_client(self) -> Any:
         try:
             from . import scrcpyclients
 
-            scrcpyclients.stop_client(self.udid)
-        except Exception as err:  # noqa: BLE001
-            _log.debug("stop_client: %s", err)
-        try:
-            from .webrtc.peer_manager import get_peer_manager
+            peek = getattr(scrcpyclients, "peek_client", None)
+            if callable(peek):
+                live = peek(self.udid)
+                if live is not None:
+                    self._client = live
+                    return live
+        except Exception:  # noqa: BLE001
+            pass
+        return self._client
 
-            get_peer_manager().close_device(self.udid)
-        except Exception as err:  # noqa: BLE001
-            _log.debug("peer close: %s", err)
+    def _set_client(self, new_client: Any) -> None:
+        if new_client is not None:
+            self._client = new_client
+
+    def stop(self) -> None:
+        self._stop.set()
+        owned_client = self._client
+        self._client = None
+        owns_udid = self._release_udid_ownership()
+        if owns_udid or owned_client is not None:
+            try:
+                from . import scrcpyclients
+
+                if owns_udid:
+                    scrcpyclients.stop_client(self.udid)
+                else:
+                    scrcpyclients.stop_client(
+                        self.udid, expected_client=owned_client
+                    )
+            except Exception as err:  # noqa: BLE001
+                _log.debug("stop_client: %s", err)
+        if owns_udid:
+            try:
+                from .webrtc.peer_manager import get_peer_manager
+
+                get_peer_manager().close_device(self.udid)
+            except Exception as err:  # noqa: BLE001
+                _log.debug("peer close: %s", err)
         try:
             from .file_transfer import cleanup_all_transfers
 
-            cleanup_all_transfers()
+            cleanup_all_transfers(self.session_id)
         except Exception as err:  # noqa: BLE001
             _log.debug("file_transfer cleanup: %s", err)
-        try:
-            from .adb_executor import shutdown_device
+        if owns_udid:
+            try:
+                from .adb_executor import shutdown_device
 
-            shutdown_device(self.udid, wait=False)
-        except Exception as err:  # noqa: BLE001
-            _log.debug("adb_executor shutdown: %s", err)
+                shutdown_device(self.udid, wait=False)
+            except Exception as err:  # noqa: BLE001
+                _log.debug("adb_executor shutdown: %s", err)
         try:
             from ..shared.device_log_pump import stop as stop_device_log
 
@@ -115,6 +161,13 @@ class AndroidRemoteSession:
             self._report("failed", f"import error: {err}")
             return
         trace.mark("session.imports.ok")
+        try:
+            _adb_params = inspect.signature(dispatch_adb).parameters
+            _adb_accepts_session_id = "session_id" in _adb_params
+            _adb_accepts_on_client_changed = "on_client_changed" in _adb_params
+        except (TypeError, ValueError):
+            _adb_accepts_session_id = False
+            _adb_accepts_on_client_changed = False
 
         try:
             mark("scrcpy.get_client.begin")
@@ -140,6 +193,19 @@ class AndroidRemoteSession:
         pm = get_peer_manager()
         connected = False
         last_wait_key = ""
+        client_box: list[Any] = [client]
+
+        def _active_client() -> Any:
+            live = self._current_client()
+            if live is not None:
+                client_box[0] = live
+                return live
+            return client_box[0]
+
+        def _on_client_reconfigured(new_client: Any) -> None:
+            if new_client is not None:
+                self._client = new_client
+                client_box[0] = new_client
 
         def _maybe_report_connected(active_client: Any, peer: Any) -> None:
             nonlocal connected, last_wait_key
@@ -186,16 +252,18 @@ class AndroidRemoteSession:
             if event is None:
                 return False
             event_type = str(event.get("t") or "")
+            req_participant_id = str(envelope.get("participant_id") or "")
 
             def command_reply(reply_body: dict[str, Any]) -> None:
                 if self._post_media is not None:
-                    self._post_media(
-                        {
-                            "type": "command_reply",
-                            "from_role": "runner",
-                            "payload": reply_body,
-                        }
-                    )
+                    reply_msg: dict[str, Any] = {
+                        "type": "command_reply",
+                        "from_role": "runner",
+                        "payload": reply_body,
+                    }
+                    if req_participant_id:
+                        reply_msg["participant_id"] = req_participant_id
+                    self._post_media(reply_msg)
 
             if event_type.startswith("log."):
                 from ..shared.device_log_pump import handle_command as handle_log
@@ -212,11 +280,16 @@ class AndroidRemoteSession:
             message_json = json.dumps(event, ensure_ascii=False)
 
             def work() -> None:
+                adb_kwargs: dict[str, Any] = {"device_id": self.udid}
+                if _adb_accepts_session_id:
+                    adb_kwargs["session_id"] = self.session_id
+                if _adb_accepts_on_client_changed:
+                    adb_kwargs["on_client_changed"] = _on_client_reconfigured
                 dispatch_adb(
-                    client,
+                    _active_client(),
                     message_json,
                     command_reply,
-                    device_id=self.udid,
+                    **adb_kwargs,
                 )
 
             from .adb_executor import submit_adb_dispatch
@@ -228,26 +301,34 @@ class AndroidRemoteSession:
             )
             return True
 
-        def _reply_adb(payload: dict[str, Any], active_peer_sid: str) -> None:
+        def _reply_adb(
+            payload: dict[str, Any],
+            active_peer_sid: str,
+            req_participant_id: str = "",
+        ) -> None:
             live = pm.get(active_peer_sid, self.udid)
             if live is not None and live.send_adb(payload):
                 return
             if self._post_media is not None:
-                self._post_media(
-                    {
-                        "type": "command_reply",
-                        "from_role": "runner",
-                        "payload": payload,
-                    }
-                )
+                reply_msg: dict[str, Any] = {
+                    "type": "command_reply",
+                    "from_role": "runner",
+                    "payload": payload,
+                }
+                if req_participant_id:
+                    reply_msg["participant_id"] = req_participant_id
+                self._post_media(reply_msg)
 
-        def _dispatch_input_payload(payload: Any) -> None:
+        def _dispatch_input_payload(
+            payload: Any,
+            req_participant_id: str = "",
+        ) -> None:
             if payload is None:
                 return
             if isinstance(payload, dict) and isinstance(payload.get("batch"), list):
                 for item in payload["batch"]:
                     if isinstance(item, dict):
-                        _dispatch_input_payload(item)
+                        _dispatch_input_payload(item, req_participant_id)
                 return
             if isinstance(payload, dict):
                 raw = json.dumps(payload, ensure_ascii=False)
@@ -262,16 +343,17 @@ class AndroidRemoteSession:
                 if peer is not None and peer.send_input(reply_payload):
                     return
                 if self._post_media is not None:
-                    self._post_media(
-                        {
-                            "type": "command_reply",
-                            "from_role": "runner",
-                            "payload": reply_payload,
-                        }
-                    )
+                    reply_msg: dict[str, Any] = {
+                        "type": "command_reply",
+                        "from_role": "runner",
+                        "payload": reply_payload,
+                    }
+                    if req_participant_id:
+                        reply_msg["participant_id"] = req_participant_id
+                    self._post_media(reply_msg)
 
             dispatch(
-                client,
+                _active_client(),
                 raw,
                 reply=_reply_media_input,
                 device_id=self.udid,
@@ -300,7 +382,7 @@ class AndroidRemoteSession:
                     continue
                 if inner is None and isinstance(msg.get("t"), str):
                     inner = msg
-                _dispatch_input_payload(inner)
+                _dispatch_input_payload(inner, str(msg.get("participant_id") or ""))
 
             for msg in msgs:
                 mtype = str(msg.get("type") or "")
@@ -311,8 +393,6 @@ class AndroidRemoteSession:
                     if participant_id
                     else self.session_id
                 )
-                if _dispatch_adb_command(msg):
-                    continue
                 if mtype == "participant.left":
                     try:
                         pm.close(peer_sid, self.udid)
@@ -322,8 +402,11 @@ class AndroidRemoteSession:
                         self._active_peer_sid = None
                     continue
                 if mtype == "control.transferred":
-                    transfer_payload = (
-                        msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+                    raw_transfer_payload = msg.get("payload")
+                    transfer_payload: dict[str, Any] = (
+                        raw_transfer_payload
+                        if isinstance(raw_transfer_payload, dict)
+                        else {}
                     )
                     new_ctrl = str(
                         transfer_payload.get("controller_participant_id")
@@ -341,7 +424,8 @@ class AndroidRemoteSession:
                     if not sdp:
                         continue
                     try:
-                        self._active_peer_sid = peer_sid
+                        if not readonly_peer:
+                            self._active_peer_sid = peer_sid
                         mark(
                             "webrtc.offer.received",
                             participant_id=participant_id or "-",
@@ -367,14 +451,14 @@ class AndroidRemoteSession:
 
                         def _on_input(raw: str) -> None:
                             dispatch(
-                                client,
+                                _active_client(),
                                 raw,
                                 reply=_reply_dc_input,
                                 device_id=self.udid,
                             )
 
                         def _reply_adb_dc(payload: dict[str, Any]) -> None:
-                            _reply_adb(payload, peer_sid)
+                            _reply_adb(payload, peer_sid, participant_id)
 
                         def _on_adb(raw: str | bytes) -> None:
                             event_type = ""
@@ -407,11 +491,16 @@ class AndroidRemoteSession:
                                 return
 
                             def work() -> None:
+                                adb_kwargs: dict[str, Any] = {"device_id": self.udid}
+                                if _adb_accepts_session_id:
+                                    adb_kwargs["session_id"] = self.session_id
+                                if _adb_accepts_on_client_changed:
+                                    adb_kwargs["on_client_changed"] = _on_client_reconfigured
                                 dispatch_adb(
-                                    client,
+                                    _active_client(),
                                     raw,
                                     _reply_adb_dc,
-                                    device_id=self.udid,
+                                    **adb_kwargs,
                                 )
 
                             from .adb_executor import submit_adb_dispatch
@@ -444,7 +533,7 @@ class AndroidRemoteSession:
                         def _on_input_open() -> None:
                             mark("webrtc.input_dc.open")
                             live = pm.get(peer_sid, self.udid)
-                            _maybe_report_connected(client, live)
+                            _maybe_report_connected(_active_client(), live)
 
                         # ICE 须在 handle_offer 前挂上（协商期会立刻产生 candidate）。
                         pre = pm.get_or_create(
@@ -487,15 +576,16 @@ class AndroidRemoteSession:
                                 },
                             )
                             mark("webrtc.answer.posted")
+                            live_client = _active_client()
                             pm.attach_video(
-                                peer_sid, self.udid, client
+                                peer_sid, self.udid, live_client
                             )
                             mark(
                                 "webrtc.attach_video.ok",
-                                control_available=getattr(client, "control_available", False),
+                                control_available=getattr(live_client, "control_available", False),
                                 input_dc_open=session.input_channel_ready(),
                             )
-                            _maybe_report_connected(client, session)
+                            _maybe_report_connected(live_client, session)
                     except TimeoutError:
                         _log.warning(
                             "offer handle timeout session=%s (awaiting client resend)",
@@ -513,20 +603,33 @@ class AndroidRemoteSession:
                     except Exception as ice_err:  # noqa: BLE001
                         _log.debug("ice handle: %s", ice_err)
 
-            if not connected and client is not None:
+            live_client = _active_client()
+            if not connected and live_client is not None:
                 peer_key = self._active_peer_sid or self.session_id
                 live_peer = pm.get(peer_key, self.udid)
-                _maybe_report_connected(client, live_peer)
+                _maybe_report_connected(live_client, live_peer)
 
             self._stop.wait(0.2)
 
-        # noinspection PyBroadException
-        try:
-            pm.close_device(self.udid)
-        except Exception:  # noqa: BLE001
-            pass
-        # noinspection PyBroadException
-        try:
-            scrcpyclients.stop_client(self.udid)
-        except Exception:  # noqa: BLE001
-            pass
+        owned_client = self._client
+        self._client = None
+        owns_udid = self._release_udid_ownership()
+        if owns_udid:
+            # noinspection PyBroadException
+            try:
+                pm.close_device(self.udid)
+            except Exception:  # noqa: BLE001
+                pass
+            # noinspection PyBroadException
+            try:
+                scrcpyclients.stop_client(self.udid)
+            except Exception:  # noqa: BLE001
+                pass
+        elif owned_client is not None:
+            # noinspection PyBroadException
+            try:
+                scrcpyclients.stop_client(
+                    self.udid, expected_client=owned_client
+                )
+            except Exception:  # noqa: BLE001
+                pass

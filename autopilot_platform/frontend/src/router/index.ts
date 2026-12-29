@@ -10,7 +10,10 @@ import { TAB_PANEL_LOADERS, TAB_PANEL_NAMES } from "./panels";
  * Phase3+：路由组件 = 懒加载 Panel；主区 <RouterView>+KeepAlive。
  */
 const routes: RouteRecordRaw[] = [
-  { path: "/", redirect: "/dashboard" },
+  {
+    path: "/",
+    redirect: (to) => ({ path: "/dashboard", query: to.query, hash: to.hash }),
+  },
   {
     path: "/login",
     name: "login",
@@ -29,7 +32,10 @@ const routes: RouteRecordRaw[] = [
       panelName: TAB_PANEL_NAMES[def.tab],
     },
   })),
-  { path: "/:pathMatch(.*)*", redirect: "/dashboard" },
+  {
+    path: "/:pathMatch(.*)*",
+    redirect: (to) => ({ path: "/dashboard", query: to.query, hash: to.hash }),
+  },
 ];
 
 export const router = createRouter({

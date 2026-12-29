@@ -75,7 +75,16 @@ def api_add_member(
     auth: AuthContext = Depends(require_auth),
 ) -> ProjectMemberOut:
     try:
-        return proj_svc.add_member(db, project_id, body, auth)
+        out = proj_svc.add_member(db, project_id, body, auth)
+        audit_svc.write_audit_auth(
+            db,
+            auth,
+            action="project.member_add",
+            resource_type="project",
+            resource_id=project_id,
+            detail=f"{out.username}:{out.role}",
+        )
+        return out
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:

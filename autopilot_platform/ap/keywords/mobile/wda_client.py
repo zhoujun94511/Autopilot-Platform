@@ -34,6 +34,10 @@ def _using(by: str) -> str:
     return _BY_TO_USING.get(str(by).lower(), "xpath")
 
 
+class UnsupportedWdaCommand(KeywordError):
+    """WDA explicitly reported a command it cannot perform."""
+
+
 # noinspection PyProtectedMember
 class WdaElement:
     """WDA 元素句柄，暴露 mobile 关键字常用的元素方法（与 WdaClient 同模块、有意紧耦合）。"""
@@ -155,6 +159,8 @@ class WdaClient:
             val = data["value"]
             if isinstance(val, dict) and val.get("error"):
                 msg = f"{val.get('error')}: {val.get('message', '')}"
+                if val.get("error") in {"unknown command", "unknown method", "unsupported operation"}:
+                    raise UnsupportedWdaCommand(f"WDA 错误: {msg}")
                 if is_session_lost_error(msg):
                     raise KeywordError(f"WDA session 失效: {msg}")
                 raise KeywordError(f"WDA 错误: {msg}")
@@ -297,9 +303,12 @@ class WdaClient:
     def alert_buttons(self) -> list:
         """当前系统弹窗按钮文案；无弹窗时返回空列表。"""
         try:
-            val = self._get("/alert/buttons")
+            val = self._get("/wda/alert/buttons")
         except KeywordError:
-            return []
+            try:
+                val = self._get("/alert/buttons")
+            except KeywordError:
+                return []
         if isinstance(val, list):
             return [str(item) for item in val]
         return []
@@ -312,6 +321,15 @@ class WdaClient:
             except Exception:
                 pass
             self.session_id = None
+
+    def close(self) -> None:
+        """结束远端会话并关闭底层 HTTP 连接池。"""
+        self.delete_session()
+        # noinspection PyBroadException
+        try:
+            self._http.close()
+        except Exception:
+            pass
 
     def recreate_session(self) -> str:
         """按上次 caps 重建 session（session 失效恢复用）。"""
@@ -589,7 +607,7 @@ class WdaDriver:
         return self._c.source()
 
     def quit(self) -> None:
-        self._c.delete_session()
+        self._c.close()
 
     def _unsupported(self, name: str):
         raise KeywordError(f"iOS 直连 WDA 后端不支持该操作: {name}（Android 专有/Appium 专有）")

@@ -21,6 +21,18 @@ def collect_logical_case_ids(cases: Iterable[dict[str, Any]]) -> list[str]:
     return ids
 
 
+def collect_logical_case_revisions(cases: Iterable[dict[str, Any]]) -> dict[str, str]:
+    revs: dict[str, str] = {}
+    for case in cases or []:
+        if not isinstance(case, dict):
+            continue
+        cid = str(case.get("logical_case_id") or case.get("id") or "").strip()
+        rev = str(case.get("revision_id") or "").strip()
+        if cid and rev:
+            revs[cid] = rev
+    return revs
+
+
 def collect_logical_ids_from_project(project_dir: str) -> list[str]:
     """扫描工程内 .tc.yaml 的 logical_case_id。"""
     from pathlib import Path
@@ -51,6 +63,7 @@ def patch_automation_status(
     client: Any,
     case_ids: Iterable[str],
     status: str,
+    *, revisions: dict[str, str] | None = None,
 ) -> tuple[int, int]:
     """批量 PATCH；返回 (ok, failed)。"""
     ok = failed = 0
@@ -59,7 +72,11 @@ def patch_automation_status(
         if not cid:
             continue
         try:
-            client.set_automation_status(cid, status)
+            revision = (revisions or {}).get(cid)
+            if revision:
+                client.set_automation_status(cid, status, expected_revision_id=revision)
+            else:
+                client.set_automation_status(cid, status)
             ok += 1
         except (OSError, TimeoutError, RuntimeError, ValueError, TypeError) as exc:
             failed += 1

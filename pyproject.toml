@@ -36,7 +36,7 @@ runner = [
     "httpx>=0.27",
     "jsonpath-ng>=1.6",
     "jsonschema>=4.20",
-    "openpyxl>=3.1",
+    "openpyxl>=3.1.5",
     "opencv-python-headless>=4.9",
     "numpy>=1.26",
     "pymobiledevice3>=11.17.0",
@@ -65,7 +65,14 @@ design = [
     "openai>=1.40",
     "sqlite-vec>=0.1.6",
 ]
-dev = ["pytest>=8.0", "ruff>=0.5", "playwright>=1.40", "httpx>=0.27"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+    "playwright>=1.40",
+    "httpx>=0.27",
+    "httpx2>=2.0.0",
+    "openpyxl>=3.1.5",
+]
 # tools/rbac_web_e2e.py
 e2e = ["playwright>=1.40", "httpx>=0.27"]
 # AUD-2026-07：alembic 已进主依赖；保留 extra 名兼容旧文档/CI

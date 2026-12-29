@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from ..registry import keyword, KeywordError
 from ..context import ExecutionContext
 from ...model.mapfile import Locator
+from ...runtime.paths import resolve_keyword_file
 from .driver import get_manager, find_element, locator_to_by
 
 
@@ -137,7 +138,8 @@ def browser_snapshot(ctx: ExecutionContext, fileName: str = "",
         ext = ".png"
     if _truthy(select_if_timestamp):
         base = f"{base}_{time.strftime('%Y%m%d%H%M%S')}"
-    path = os.path.abspath(base + ext)
+    proj = str(ctx.get_var("__project_path__", "") or "")
+    path = os.path.abspath(resolve_keyword_file(base + ext, proj))
     drv.save_screenshot(path)
     if outVar:
         return {outVar: path}

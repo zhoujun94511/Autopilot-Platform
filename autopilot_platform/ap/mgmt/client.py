@@ -174,7 +174,7 @@ class MgmtClient:
         return self._check(r) or {}
 
     def me(self) -> dict:
-        r = self._client.get("/api/v1/auth/me")
+        r = self._client.get("/api/v1/auth/me", headers={"X-Org-Id": ""})
         return self._check(r) or {}
 
     def create_ide_handoff(self) -> str:
@@ -204,12 +204,43 @@ class MgmtClient:
         if r.status_code >= 400:
             self._check(r)
 
+    def _recover_stale_org(self, exc: MgmtClientError) -> bool:
+        """若因过期 X-Org-Id 触发 403 无权访问该组织，清空本机与客户端的 org_id。"""
+        if int(getattr(exc, "status_code", 0) or 0) != 403:
+            return False
+        if "无权访问该组织" not in str(exc):
+            return False
+        sent_org = (self._client.headers.get("X-Org-Id") or "").strip()
+        if not sent_org:
+            return False
+        self._client.headers.pop("X-Org-Id", None)
+        try:
+            from ..runtime import settings
+
+            if hasattr(settings, "set_mc_org_id"):
+                stored = settings.mc_org_id() if hasattr(settings, "mc_org_id") else ""
+                if not stored or stored == sent_org:
+                    settings.set_mc_org_id("")
+        except (ImportError, AttributeError, TypeError, RuntimeError, ValueError):
+            pass
+        return True
+
     def list_projects(self) -> list[dict]:
-        r = self._client.get("/api/v1/projects")
-        return self._items(self._check(r))
+        r = self._client.get("/api/v1/projects", params={"page": 1, "page_size": 200})
+        try:
+            return self._items(self._check(r))
+        except MgmtClientError as exc:
+            if self._recover_stale_org(exc):
+                r = self._client.get("/api/v1/projects", params={"page": 1, "page_size": 200})
+                return self._items(self._check(r))
+            raise
 
     def list_orgs(self) -> list[dict]:
-        r = self._client.get("/api/v1/orgs")
+        r = self._client.get(
+            "/api/v1/orgs",
+            headers={"X-Org-Id": ""},
+            params={"page": 1, "page_size": 200},
+        )
         return self._items(self._check(r))
 
     def upload_artifact(
@@ -337,17 +368,21 @@ class MgmtClient:
         self,
         runner_id: str,
         *,
-        org_id: str = "",
+        org_id: str | None = None,
         project_ids: list[str] | None = None,
     ) -> dict:
+        from urllib.parse import quote
+
         rid = (runner_id or "").strip()
         if not rid:
             raise MgmtClientError("runner_id 不能为空")
-        body = {
-            "org_id": (org_id or "").strip(),
-            "project_ids": list(project_ids or []),
-        }
-        r = self._client.post(f"/api/v1/runners/{rid}/scoped-token", json=body)
+        body: dict[str, Any] = {}
+        if org_id is not None:
+            body["org_id"] = org_id.strip()
+        if project_ids is not None:
+            body["project_ids"] = list(project_ids)
+        runner_segment = quote(rid, safe="")
+        r = self._client.post(f"/api/v1/runners/{runner_segment}/scoped-token", json=body)
         return self._check(r) or {}
 
     def generate_logical_cases(self, body: dict) -> list[dict]:
@@ -391,8 +426,11 @@ class MgmtClient:
         r = self._client.patch(f"/api/v1/design/logical-cases/{cid}", json=body or {})
         return self._check(r) or {}
 
-    def set_automation_status(self, case_id: str, status: str) -> dict:
-        return self.update_logical_case(case_id, {"automation_status": status})
+    def set_automation_status(self, case_id: str, status: str, *, expected_revision_id: str = "") -> dict:
+        body = {"automation_status": status}
+        if expected_revision_id:
+            body["expected_revision_id"] = expected_revision_id
+        return self.update_logical_case(case_id, body)
 
     def create_project(
         self,
@@ -400,12 +438,16 @@ class MgmtClient:
         *,
         name: str = "",
         description: str = "",
+        org_id: str = "",
     ) -> dict:
-        body = {
+        body: dict[str, Any] = {
             "id": project_id,
             "name": name or project_id,
             "description": description or "",
         }
+        oid = (org_id or self._client.headers.get("X-Org-Id", "")).strip()
+        if oid:
+            body["org_id"] = oid
         r = self._client.post("/api/v1/projects", json=body)
         return self._check(r) or {}
 

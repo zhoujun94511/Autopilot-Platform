@@ -50,6 +50,7 @@
           "name": { "type": "string" },
           "status": { "type": "string" },
           "duration_ms": { "type": "integer" },
+          "revision_id": { "type": "string" },
           "automation_case_id": { "type": "string" },
           "logical_case_id": { "type": "string" },
           "case_key": { "type": "string" },
@@ -77,6 +78,7 @@
                 "name": { "type": "string" },
                 "status": { "type": "string" },
                 "intent_id": { "type": "string" },
+                "expected_result": { "type": "string", "description": "该步骤实际核验的业务期望，与当前设计修订对照" },
                 "binding_hit": {
                   "type": "string",
                   "enum": ["cache", "resolved", "healed", "failed", "rolled_back", ""]

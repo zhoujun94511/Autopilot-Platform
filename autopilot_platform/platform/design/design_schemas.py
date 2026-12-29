@@ -19,6 +19,7 @@ from autopilot_platform.core.schemas import normalize_web_engine
 MAX_CHAT_MESSAGE_CHARS = 20000
 MAX_CHAT_HISTORY_ITEMS = 40
 MAX_BATCH_REQUIREMENTS = 50
+MAX_CHAT_OUTPUT_TOKENS = 32768
 
 ReviewStatus = Literal["AI_DRAFT", "HUMAN_REVIEWED", "APPROVED", "REJECTED"]
 Automatability = Literal["AUTOMATABLE", "PARTIAL", "MANUAL_ONLY", "NEEDS_DESIGN", "UNKNOWN"]
@@ -85,6 +86,8 @@ class IntentStep(BaseModel):
     target: str = ""
     value: str = ""
     platform_hint: str = "any"
+    channel: Literal["ui", "http", "auto"] = "ui"
+    expected_result: str = ""
     text: str = ""
 
 
@@ -109,6 +112,7 @@ class LogicalCaseCreate(BaseModel):
 
 
 class LogicalCaseUpdate(BaseModel):
+    expected_revision_id: str | None = Field(None, max_length=64)
     title: str | None = None
     description: str | None = None
     preconditions: list[str] | None = None
@@ -137,6 +141,7 @@ class LogicalCaseOut(BaseModel):
     preconditions: list[str] = Field(default_factory=list)
     logical_steps: list[str] = Field(default_factory=list)
     intent_steps: list[dict[str, Any]] = Field(default_factory=list)
+    expectation_coverage: list[dict[str, str]] = Field(default_factory=list)
     expected_results: list[str] = Field(default_factory=list)
     priority: str = "P2"
     tags: list[str] = Field(default_factory=list)
@@ -204,6 +209,7 @@ class LogicalCaseEnqueueJobIn(BaseModel):
 
     project_id: str
     artifact_id: str
+    entry_paths_by_case: dict[str, str] = Field(default_factory=dict)
     logical_case_ids: list[str] = Field(
         default_factory=list,
         description="空=项目内全部 APPROVED；否则须均为 APPROVED",
@@ -351,7 +357,7 @@ class ChatMessageIn(BaseModel):
     use_knowledge: bool = False
     temperature: float | None = None
     model: str | None = None
-    max_tokens: int | None = None
+    max_tokens: int | None = Field(default=None, ge=1, le=MAX_CHAT_OUTPUT_TOKENS)
     # 实验动作：mode=action 时优先走确认流；也可仅 require_confirmation
     mode: str | None = None
     require_confirmation: bool = False
@@ -367,7 +373,7 @@ class EphemeralChatIn(BaseModel):
     )
     temperature: float | None = None
     model: str | None = None
-    max_tokens: int | None = None
+    max_tokens: int | None = Field(default=None, ge=1, le=MAX_CHAT_OUTPUT_TOKENS)
 
 
 class LogicalCaseExportBundle(BaseModel):

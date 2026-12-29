@@ -11,18 +11,20 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from autopilot_platform.core.schemas import JobCreate, ScheduleCreate, ScheduleOut, ScheduleUpdate
-from autopilot_platform.core.job_platforms import apply_deviceless_run_target
+from autopilot_platform.core.job_platforms import apply_deviceless_run_target, is_deviceless_platform
 
-from ....auth import AuthContext
+from ....auth import AuthContext, is_platform_admin
 from autopilot_platform.core.constants import JobStatus
 from autopilot_platform.core.schemas import normalize_web_engine
 from autopilot_platform.core.webhook_security import validate_webhook_url
 from ....core.list_page import slice_page
-from ....core.models import AppBuildRow, ArtifactRow, JobRow, ScheduleRow, UserRow, utcnow, db_get, new_id
+from ....core.models import AppBuildRow, ArtifactRow, DeviceRow, JobRow, ProjectRow, ScheduleRow, UserRow, utcnow, db_get, new_id
+from ....core.settings import assert_raw_project_dir_allowed
 from ....tenancy.projects import assert_can_access_project, assert_can_write_project
 from ....authz.acl import assert_can_access_resource, filter_resources_by_acl
 from ..jobs.creation import create_job
 from ...shared.mappers import app_build_fields
+from ...shared.pagination import paginate
 
 _FIRE_ERRS = (
     OSError,
@@ -88,6 +90,48 @@ def _should_continue(row: ScheduleRow) -> bool:
     return True
 
 
+def _validate_schedule_devices(
+    db: Session,
+    auth: AuthContext | None,
+    device_udids: list[str] | None,
+    *,
+    platform: str = "android",
+) -> None:
+    if is_deviceless_platform((platform or "").strip().lower()):
+        return
+    if auth is None or getattr(auth, "kind", "") != "user" or not device_udids:
+        return
+    if is_platform_admin(auth):
+        return
+    from ...remote.policy import can_user_use_device
+    from ..devices.board import visible_tr_device_ids
+
+    visible_ids = visible_tr_device_ids(db, auth)
+    for raw in set(device_udids or []):
+        uid = str(raw or "").strip()
+        if not uid:
+            continue
+        known = list(db.scalars(select(DeviceRow).where(DeviceRow.udid == uid)).all())
+        if not any(
+            can_user_use_device(db, auth, d) and d.id in visible_ids
+            for d in known
+        ):
+            raise PermissionError(f"无权使用设备: {uid}")
+
+
+def _execution_target_snapshot(row: ScheduleRow) -> tuple:
+    return (
+        (row.project_id or "").strip(),
+        (row.project_dir or "").strip(),
+        (row.artifact_id or "").strip(),
+        (getattr(row, "app_build_id", None) or "").strip(),
+        tuple(row.device_udids or []),
+        (row.preferred_runner_id or "").strip(),
+        tuple(getattr(row, "entry_paths", None) or []),
+        (row.webhook_url or "").strip(),
+    )
+
+
 def create_schedule(db: Session, body: ScheduleCreate, auth: AuthContext) -> ScheduleOut:
     pid = (body.project_id or "").strip()
     if body.artifact_id:
@@ -103,6 +147,9 @@ def create_schedule(db: Session, body: ScheduleCreate, auth: AuthContext) -> Sch
             project_id=str(art.project_id or ""),
             owner_username=str(art.uploaded_by or ""),
         )
+        art_pid = str(art.project_id or "").strip()
+        if pid and art_pid and art_pid != pid:
+            raise PermissionError(f"制品属于项目 {art_pid}，不能跨项目关联到项目 {pid}")
         if not pid and art.project_id:
             pid = str(art.project_id)
 
@@ -120,10 +167,23 @@ def create_schedule(db: Session, body: ScheduleCreate, auth: AuthContext) -> Sch
             project_id=str(build.project_id or ""),
             owner_username=str(build.uploaded_by or ""),
         )
+        build_pid = str(build.project_id or "").strip()
+        if pid and build_pid and build_pid != pid:
+            raise PermissionError(f"安装包属于项目 {build_pid}，不能跨项目关联到项目 {pid}")
         if not pid and build.project_id:
             pid = str(build.project_id)
 
     assert_can_write_project(db, auth, pid)
+    raw_project_dir = (body.project_dir or "").strip()
+    clean_artifact_id = (body.artifact_id or "").strip() or None
+    if not clean_artifact_id and raw_project_dir:
+        assert_raw_project_dir_allowed(auth)
+    _validate_schedule_devices(
+        db,
+        auth,
+        list(body.device_udids or []),
+        platform=body.platform or "android",
+    )
 
     now = utcnow()
     delay = max(0, int(body.delay_sec or 0))
@@ -133,8 +193,8 @@ def create_schedule(db: Session, body: ScheduleCreate, auth: AuthContext) -> Sch
         id=new_id(),
         name=(body.name or "Schedule").strip() or "Schedule",
         enabled=bool(body.enabled),
-        project_dir=(body.project_dir or "").strip(),
-        artifact_id=(body.artifact_id or "").strip() or None,
+        project_dir=raw_project_dir,
+        artifact_id=clean_artifact_id,
         app_build_id=app_build_id,
         project_id=pid,
         platform=body.platform or "android",
@@ -151,11 +211,12 @@ def create_schedule(db: Session, body: ScheduleCreate, auth: AuthContext) -> Sch
         stop_on_fail=bool(body.stop_on_fail),
         runs_done=0,
         next_run_at=now + timedelta(seconds=delay) if body.enabled else None,
+        creator_user_id=auth.user_id,
         created_by=auth.username if auth.kind == "user" else auth.kind,
         created_at=now,
         updated_at=now,
     )
-    if auth.kind != "user" or not (auth.username or "").strip():
+    if auth.kind != "user" or not auth.user_id or not (auth.username or "").strip():
         raise PermissionError(msg.SCHEDULE_CREATOR_UNAVAILABLE)
     row.device_udids = list(body.device_udids or [])
     row.entry_paths = list(body.entry_paths or [])
@@ -177,21 +238,27 @@ def list_schedules(
 
     q = select(ScheduleRow).order_by(ScheduleRow.created_at.desc())
     pid = (project_id or "").strip()
+    org_id = (auth.org_id or "").strip()
+    if org_id:
+        q = q.where(
+            ScheduleRow.project_id.in_(select(ProjectRow.id).where(ProjectRow.org_id == org_id))
+        )
+    size = max(1, min(200, int(page_size)))
+    pg = max(1, int(page))
     if pid:
         assert_can_access_project(db, auth, pid)
         q = q.where(ScheduleRow.project_id == pid)
+        rows, total = paginate(db, q, page=pg, page_size=size)
+        return [schedule_to_out(r) for r in rows], total
     rows = list(db.scalars(q).all())
-    if not pid:
-        rows = filter_resources_by_acl(
-            db,
-            auth,
-            rows,
-            resource_type="schedule",
-            owner_attr="created_by",
-        )
+    rows = filter_resources_by_acl(
+        db,
+        auth,
+        rows,
+        resource_type="schedule",
+        owner_attr="created_by",
+    )
     filtered = [schedule_to_out(r) for r in rows]
-    size = max(1, min(200, int(page_size)))
-    pg = max(1, int(page))
     return slice_page(filtered, page=pg, page_size=size)
 
 
@@ -225,14 +292,36 @@ def update_schedule(
         owner_username=str(row.created_by or ""),
         need_write=True,
     )
+    before_target = _execution_target_snapshot(row)
+    target_fields_touched = bool(
+        body.model_fields_set
+        & {
+            "project_id",
+            "project_dir",
+            "artifact_id",
+            "app_build_id",
+            "device_udids",
+            "preferred_runner_id",
+            "entry_paths",
+            "webhook_url",
+        }
+    )
     if body.name is not None:
         row.name = body.name.strip() or row.name
     if body.webhook_url is not None:
 
         row.webhook_url = validate_webhook_url(body.webhook_url.strip(), resolve=False)
-    if body.preferred_runner_id is not None:
+    if "preferred_runner_id" in body.model_fields_set:
         row.preferred_runner_id = body.preferred_runner_id or None
+    if body.platform is not None:
+        row.platform = (body.platform or "android").strip() or "android"
     if body.device_udids is not None:
+        _validate_schedule_devices(
+            db,
+            auth,
+            list(body.device_udids),
+            platform=str(row.platform or "android"),
+        )
         row.device_udids = list(body.device_udids)
     if body.entry_paths is not None:
         row.entry_paths = list(body.entry_paths)
@@ -244,8 +333,6 @@ def update_schedule(
         row.repeat = int(body.repeat)
     if body.stop_on_fail is not None:
         row.stop_on_fail = bool(body.stop_on_fail)
-    if body.platform is not None:
-        row.platform = (body.platform or "android").strip() or "android"
     if body.parallel is not None:
         row.parallel = bool(body.parallel)
     if body.parallel_workers is not None:
@@ -264,10 +351,10 @@ def update_schedule(
     pid = row.project_id or ""
     if body.project_id is not None:
         pid = (body.project_id or "").strip()
-        assert_can_access_project(db, auth, pid)
+        assert_can_write_project(db, auth, pid)
         row.project_id = pid
 
-    if body.artifact_id is not None:
+    if "artifact_id" in body.model_fields_set:
         aid = (body.artifact_id or "").strip() or None
         if aid:
 
@@ -282,12 +369,16 @@ def update_schedule(
                 project_id=str(art.project_id or ""),
                 owner_username=str(art.uploaded_by or ""),
             )
+            art_pid = str(art.project_id or "").strip()
+            if pid and art_pid and art_pid != pid:
+                raise PermissionError(f"制品属于项目 {art_pid}，不能跨项目关联到项目 {pid}")
             if not pid and art.project_id:
                 pid = str(art.project_id)
+                assert_can_write_project(db, auth, pid)
                 row.project_id = pid
         row.artifact_id = aid
 
-    if body.app_build_id is not None:
+    if "app_build_id" in body.model_fields_set:
         bid = (body.app_build_id or "").strip() or None
         if bid:
 
@@ -302,21 +393,52 @@ def update_schedule(
                 project_id=str(build.project_id or ""),
                 owner_username=str(build.uploaded_by or ""),
             )
+            build_pid = str(build.project_id or "").strip()
+            if pid and build_pid and build_pid != pid:
+                raise PermissionError(f"安装包属于项目 {build_pid}，不能跨项目关联到项目 {pid}")
             if not pid and build.project_id:
                 pid = str(build.project_id)
+                assert_can_write_project(db, auth, pid)
                 row.project_id = pid
         row.app_build_id = bid
+
+    if pid and row.artifact_id and "artifact_id" not in body.model_fields_set:
+        existing_art = db_get(db, ArtifactRow, str(row.artifact_id))
+        existing_art_pid = str(existing_art.project_id or "").strip() if existing_art else ""
+        if existing_art_pid and existing_art_pid != pid:
+            raise PermissionError(f"制品属于项目 {existing_art_pid}，不能跨项目关联到项目 {pid}")
+    if pid and getattr(row, "app_build_id", None) and "app_build_id" not in body.model_fields_set:
+        existing_build = db_get(db, AppBuildRow, str(row.app_build_id))
+        existing_build_pid = str(existing_build.project_id or "").strip() if existing_build else ""
+        if existing_build_pid and existing_build_pid != pid:
+            raise PermissionError(f"安装包属于项目 {existing_build_pid}，不能跨项目关联到项目 {pid}")
 
     apply_deviceless_run_target(row)
 
     # 源字段变更后仍须保留可用源
     if not (row.project_dir or "").strip() and not (row.artifact_id or "").strip():
         raise ValueError(msg.SCHEDULE_SOURCE_REQUIRED)
+    if not (row.artifact_id or "").strip() and (row.project_dir or "").strip():
+        if "project_dir" in body.model_fields_set or "artifact_id" in body.model_fields_set:
+            assert_raw_project_dir_allowed(auth)
+
+    after_target = _execution_target_snapshot(row)
+    if target_fields_touched and after_target != before_target:
+        if auth.kind != "user" or not auth.user_id or not (auth.username or "").strip():
+            raise PermissionError(msg.SCHEDULE_CREATOR_UNAVAILABLE)
+        row.creator_user_id = auth.user_id
+        row.created_by = auth.username
 
     if body.enabled is not None:
         was = bool(row.enabled)
         row.enabled = bool(body.enabled)
         if row.enabled and not was:
+            _auth_for_schedule_creator(db, row)
+            repeat_n = int(row.repeat or 0)
+            runs_n = int(row.runs_done or 0)
+            interval_n = int(row.interval_sec or 0)
+            if (0 < repeat_n <= runs_n) or (interval_n <= 0 and runs_n >= 1):
+                row.runs_done = 0
             # 重新启用：从现在 + delay 起算
             row.next_run_at = utcnow() + timedelta(seconds=max(0, int(row.delay_sec or 0)))
             if row.stop_on_fail:
@@ -349,10 +471,9 @@ def delete_schedule(db: Session, schedule_id: str, auth: AuthContext) -> None:
 def _auth_for_schedule_creator(db: Session, row: ScheduleRow) -> AuthContext:
     """用计划创建者身份建 Job，以便校验收录制品/应用 ACL。"""
 
-    created_by = (row.created_by or "").strip()
-    if not created_by or created_by in ("schedule", "runner", "system"):
+    if not row.creator_user_id:
         raise PermissionError(msg.SCHEDULE_CREATOR_UNAVAILABLE)
-    user = db.scalars(select(UserRow).where(UserRow.username == created_by)).first()
+    user = db_get(db, UserRow, row.creator_user_id)
     if user is None or bool(user.disabled):
         raise PermissionError(msg.SCHEDULE_CREATOR_UNAVAILABLE)
     return AuthContext(
@@ -402,6 +523,8 @@ def _fire_once(db: Session, row: ScheduleRow) -> str:
         row.next_run_at = None
     elif int(row.interval_sec or 0) <= 0:
         row.enabled = False
+        row.next_run_at = None
+    elif not row.enabled:
         row.next_run_at = None
     else:
         row.next_run_at = utcnow() + timedelta(seconds=int(row.interval_sec))
@@ -480,6 +603,12 @@ def tick_due_schedules(db: Session, *, now=None) -> list[str]:
         try:
             if not _claim_schedule_fire(db, row, now):
                 db.rollback()
+                continue
+            if not _should_continue(row):
+                row.enabled = False
+                row.next_run_at = None
+                row.updated_at = now
+                db.commit()
                 continue
             if _has_active_run(db, row):
                 # 上一拍未结束：延后，避免重叠

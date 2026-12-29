@@ -44,11 +44,17 @@ from .registry import (
 log = logging.getLogger("autopilot_platform.platform.managed_runner")
 
 _LOG_MAX = 500
-_STOP_WAIT_SEC = 8.0
+_STOP_WAIT_SEC = 20.0
+_GRACEFUL_STOP_WAIT_SEC = 10.0
 
 
 def managed_runner_log_path() -> Path:
     return platform_logs_root() / "managed-runner.log"
+
+
+def managed_runner_stop_file_path(runner_id: str | None = None) -> Path:
+    rid = (runner_id or managed_runner_id()).strip() or managed_runner_id()
+    return managed_runner_log_path().with_name(f"{rid}.stop")
 
 
 def probe_local_devices(db: Session):
@@ -83,6 +89,7 @@ class ManagedRunnerManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen[str]] = None
+        self._stopping = False
         self._reader: Optional[threading.Thread] = None
         self._started_at: Optional[datetime] = None
         self._last_error: str = ""
@@ -90,6 +97,7 @@ class ManagedRunnerManager:
         self._log: Deque[str] = collections.deque(maxlen=_LOG_MAX)
         self._log_file: Optional[TextIO] = None
         self._log_file_path: Path = managed_runner_log_path()
+        self._stop_file_path: Optional[Path] = None
         self._token: str = ""
         self._runner_id: str = managed_runner_id()
 
@@ -151,6 +159,8 @@ class ManagedRunnerManager:
             raise PermissionError(managed_runner_deny_message())
 
         with self._lock:
+            if self._stopping:
+                raise ValueError("托管 Runner 正在停止，请等待当前操作结束")
             self._reap_unlocked()
             if self._is_running_unlocked():
                 pid = self._proc.pid if self._proc else 0
@@ -196,11 +206,20 @@ class ManagedRunnerManager:
                 "--poll-interval",
                 str(max(0.5, float(poll_interval))),
             ]
+            stop_file = managed_runner_stop_file_path(rid)
+            try:
+                stop_file.parent.mkdir(parents=True, exist_ok=True)
+                stop_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._stop_file_path = stop_file
+
             env = os.environ.copy()
             # 子进程用独立 scoped token，避免误用 admin / 全局通道
             env["MC_API_TOKEN"] = raw
             env["MC_RUNNER_ID"] = rid
             env["MC_SERVER"] = server
+            env["MC_RUNNER_STOP_FILE"] = str(stop_file)
 
             factory = popen_factory or subprocess.Popen
             try:
@@ -237,59 +256,104 @@ class ManagedRunnerManager:
     def stop(self, *, timeout: float = _STOP_WAIT_SEC) -> ManagedRunnerStatusOut:
         if not allow_managed_runner():
             raise PermissionError(managed_runner_deny_message())
+        return self._stop_process(timeout)
 
+    def _stop_process(
+        self, timeout: float, *, expected: subprocess.Popen[str] | None = None,
+    ) -> ManagedRunnerStatusOut:
         with self._lock:
+            if self._stopping:
+                raise ValueError("托管 Runner 正在停止，请等待当前操作结束")
             self._reap_unlocked()
             if not self._is_running_unlocked() or self._proc is None:
                 raise ValueError(msg.MANAGED_RUNNER_NOT_RUNNING)
+            if expected is not None and self._proc is not expected:
+                return self.status()
             proc = self._proc
             pid = proc.pid
+            stop_file = self._stop_file_path
+            self._stopping = True
             self._append_log(f"[managed] stopping pid={pid}")
-            try:
-                proc.terminate()
-            except OSError as exc:
-                self._last_error = str(exc)
-                raise RuntimeError(
-                    msg.MANAGED_RUNNER_STOP_FAILED.format(detail=str(exc))
-                ) from exc
 
-        deadline = time.monotonic() + max(0.5, float(timeout))
-        while time.monotonic() < deadline:
+        try:
+            remaining_timeout = max(0.5, float(timeout))
+            exited_gracefully = False
+            if stop_file is not None:
+                try:
+                    stop_file.parent.mkdir(parents=True, exist_ok=True)
+                    stop_file.write_text("stop\n", encoding="utf-8")
+                except OSError:
+                    pass
+                grace_wait = min(_GRACEFUL_STOP_WAIT_SEC, remaining_timeout * 0.5)
+                if self._wait_for_exit(proc, max(0.1, grace_wait)):
+                    exited_gracefully = True
+                else:
+                    remaining_timeout = max(0.5, remaining_timeout - grace_wait)
+
+            if not exited_gracefully:
+                try:
+                    proc.terminate()
+                except OSError:
+                    if proc.poll() is None:
+                        raise
+
+                if not self._wait_for_exit(proc, remaining_timeout):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        if proc.poll() is None:
+                            raise
+                    if not self._wait_for_exit(proc, 2.0):
+                        raise TimeoutError("等待托管 Runner 退出超时")
+
+            reader = self._reader
+            if reader is not None:
+                reader.join(timeout=0.5)
             with self._lock:
                 self._reap_unlocked()
-                if not self._is_running_unlocked():
-                    break
-            time.sleep(0.15)
-        else:
+                self._append_log(f"[managed] stopped pid={pid}")
+                self._close_log_file()
+                log.info("managed runner stopped pid=%s", pid)
+                return self.status()
+        except OSError as exc:
             with self._lock:
-                if self._proc is not None and self._is_running_unlocked():
-                    try:
-                        self._proc.kill()
-                    except OSError:
-                        pass
-                    self._reap_unlocked()
+                self._last_error = str(exc)
+            raise RuntimeError(msg.MANAGED_RUNNER_STOP_FAILED.format(detail=str(exc))) from exc
+        finally:
+            if stop_file is not None and proc.poll() is not None:
+                try:
+                    stop_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            with self._lock:
+                if proc.poll() is not None and self._stop_file_path == stop_file:
+                    self._stop_file_path = None
+                self._stopping = False
 
-        with self._lock:
-            self._append_log(f"[managed] stopped pid={pid}")
-            self._close_log_file()
-            log.info("managed runner stopped pid=%s", pid)
-            return self.status()
+    @staticmethod
+    def _wait_for_exit(proc: subprocess.Popen[str], timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.15, remaining))
+        return True
 
     def shutdown(self) -> None:
         """应用退出时尽力终止托管子进程。"""
+        with self._lock:
+            self._reap_unlocked()
+            proc = self._proc
+            if self._stopping or proc is None:
+                return
         try:
+            self._stop_process(3.0, expected=proc)
+        except (ValueError, RuntimeError, OSError):
             with self._lock:
-                self._reap_unlocked()
-                if self._is_running_unlocked():
-                    pass
-                else:
-                    return
-            self.stop(timeout=3.0)
-        except (ValueError, RuntimeError, PermissionError, OSError):
-            with self._lock:
-                if self._proc is not None:
+                if self._proc is proc and not self._stopping:
                     try:
-                        self._proc.kill()
+                        proc.kill()
                     except OSError:
                         pass
 
@@ -328,7 +392,11 @@ class ManagedRunnerManager:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             if path.is_file() and path.stat().st_size > 5_000_000:
-                os.replace(path, path.with_suffix(".log.1"))
+                try:
+                    os.replace(path, path.with_suffix(".log.1"))
+                except OSError as exc:
+                    # A Windows log reader may deny rename while still sharing write access.
+                    log.warning("managed runner log rotation deferred: %s", exc)
             self._log_file = path.open("a", encoding="utf-8", errors="replace")
             stamp = _utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
             self._log_file.write(f"\n--- managed runner session {stamp} ---\n")
@@ -355,7 +423,8 @@ class ManagedRunnerManager:
         try:
             for line in stream:
                 with self._lock:
-                    self._append_log(line)
+                    if self._reader is threading.current_thread():
+                        self._append_log(line)
         except (OSError, ValueError, TypeError):
             pass
         finally:

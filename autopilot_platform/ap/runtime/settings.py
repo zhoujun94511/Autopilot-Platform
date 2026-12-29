@@ -567,15 +567,15 @@ def _harden_path_permissions(path: str, *, is_dir: bool) -> None:
         subprocess.run(
             ["icacls", path, "/inheritance:r"],
             check=False,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         grant = f"{user}:(OI)(CI)(F)" if is_dir else f"{user}:(F)"
         subprocess.run(
             ["icacls", path, "/grant:r", grant],
             check=False,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         pass
@@ -921,6 +921,17 @@ def set_mc_refresh(token: str) -> None:
     )
 
 
+mc_refresh_token = mc_refresh
+set_mc_refresh_token = set_mc_refresh
+
+
+def delete_mc_keyring_password(username: str) -> None:
+    """删除指定账号在 OS 钥匙串中的密码条目。"""
+    user = str(username or "").strip()
+    if user:
+        _mc_keyring_store(user, "")
+
+
 def mc_user_id() -> str:
     return str(load().get("mc_user_id", "") or "").strip()
 
@@ -938,10 +949,23 @@ def set_mc_user_profile(*, user_id: str = "", username: str = "", role: str = ""
 
 
 def clear_mc_session() -> None:
+    """仅清空会话令牌与缓存身份，保留已保存账号密码供重新登录复用。"""
     set_mc_jwt("")
     set_mc_refresh("")
     set_value("mc_user_id", "")
     set_value("mc_user_role", "")
+
+
+def clear_mc_credentials() -> None:
+    """显式登出/清除凭据：删除当前账号钥匙串、密码、会话令牌与组织/项目上下文。"""
+    cur_user = mc_username()
+    if cur_user:
+        _mc_keyring_store(cur_user, "")
+    _mc_keyring_store("default", "")
+    set_mc_password("")
+    clear_mc_session()
+    set_mc_org_id("")
+    set_mc_project_id("")
 
 
 def mc_is_logged_in() -> bool:

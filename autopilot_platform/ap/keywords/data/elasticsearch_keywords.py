@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import time
 
-from ..registry import keyword, KeywordError
+from ..registry import keyword, KeywordError, python_dependency
 from ..context import ExecutionContext
 
 
@@ -17,11 +17,8 @@ def _es(ctx: ExecutionContext, url: str):
     factory = getattr(ctx, "es_factory", None)
     if factory is not None:
         return factory(url)
-    try:
-        # noinspection PyPackageRequirements
+    with python_dependency("Elasticsearch 查询", "elasticsearch", "elasticsearch"):
         from elasticsearch import Elasticsearch
-    except ImportError as e:  # pragma: no cover
-        raise KeywordError("未安装 elasticsearch，pip install elasticsearch") from e
     return Elasticsearch(url)
 
 
@@ -35,7 +32,16 @@ def query_dsl(ctx: ExecutionContext, url="", dsl="", result_out_var="",
     except (ValueError, TypeError) as e:
         raise KeywordError(f"QueryDSL 语句非法 JSON: {dsl!r}") from e
     client = _es(ctx, url)
-    result = client.search(body=body)
+    try:
+        result = client.search(body=body)
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            # noinspection PyBroadException
+            try:
+                close()
+            except Exception:
+                pass
     if not isinstance(result, str):
         result = json.dumps(result, ensure_ascii=False, default=str)
     return {result_out_var: result}
@@ -72,7 +78,16 @@ def query_log(ctx: ExecutionContext, url="", destination="", type="SEND",
             "sort": [{"timestamp": {"order": "desc"}}]}
 
     client = _es(ctx, url)
-    result = client.search(index=index, body=body)
+    try:
+        result = client.search(index=index, body=body)
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            # noinspection PyBroadException
+            try:
+                close()
+            except Exception:
+                pass
     if isinstance(result, str):
         result = json.loads(result)
     hits = (result or {}).get("hits", {}).get("hits", [])

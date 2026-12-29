@@ -34,7 +34,9 @@ def crash_pull_cmd(udid: str, target: str) -> list[str]:
 
 
 def run_capture(cmd: list[str], *, timeout: int = 180) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, timeout=timeout)
+    from .....runtime.subproc import run as run_hidden
+
+    return run_hidden(cmd, capture_output=True, timeout=timeout)
 
 
 def start_syslog(
@@ -46,9 +48,11 @@ def start_syslog(
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     log = log or (lambda _m: None)
     out_f = open(out_path, "wb")  # noqa: SIM115
+    from .....runtime.subproc import popen as popen_hidden
+
     # noinspection PyBroadException
     try:
-        proc = subprocess.Popen(
+        proc = popen_hidden(
             syslog_cmd(udid),
             stdout=out_f,
             stderr=subprocess.DEVNULL,

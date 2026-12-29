@@ -109,7 +109,7 @@ const {
       >
         应用参数
       </button>
-      <button type="button" class="small" :disabled="readonly" @click="stream.keyframe">
+      <button type="button" class="small" @click="stream.keyframe">
         请求关键帧
       </button>
     </div>

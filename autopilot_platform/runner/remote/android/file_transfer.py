@@ -27,6 +27,7 @@ class FileTransfer:
     sequence: int = 0
     created_at: float = field(default_factory=time.monotonic)
     local_path: str = ""
+    session_id: str = ""
     _file: Any = None
 
     def __post_init__(self) -> None:
@@ -49,11 +50,14 @@ class FileTransfer:
             raise ValueError(
                 f"分块乱序 seq={sequence}, expected={self.sequence}"
             )
-        if self.received + len(data) > self.size > 0:
+        next_received = self.received + len(data)
+        if next_received > _MAX_TRANSFER_BYTES:
+            raise ValueError("文件大小超过远控传输上限")
+        if self.size > 0 and next_received > self.size:
             raise ValueError("收到的数据超过声明大小")
         self._file.write(data)
         self._file.flush()
-        self.received += len(data)
+        self.received = next_received
         self.sequence += 1
 
     def close(self) -> None:
@@ -76,6 +80,10 @@ _guard = threading.RLock()
 _transfers: dict[str, FileTransfer] = {}
 
 
+def _transfer_key(session_id: str, transfer_id: str) -> str:
+    return f"{session_id}:{transfer_id}" if session_id else transfer_id
+
+
 def _prune() -> None:
     now = time.monotonic()
     expired = [
@@ -87,29 +95,32 @@ def _prune() -> None:
         _transfers.pop(key).cleanup()
 
 
-def begin(event: dict[str, Any], reply: ReplyFn) -> None:
+def begin(event: dict[str, Any], reply: ReplyFn, *, session_id: str = "") -> None:
     transfer_id = str(event.get("id") or "")
     name = str(event.get("name") or "")
     if not transfer_id or not name:
         raise ValueError("file.push 缺少 id/name")
+    key = _transfer_key(session_id, transfer_id)
     with _guard:
         _prune()
-        if transfer_id in _transfers:
+        if key in _transfers:
             raise ValueError("重复 transfer id")
         transfer = FileTransfer(
             transfer_id=transfer_id,
             name=name,
             size=int(event.get("size") or 0),
             remote=str(event.get("remote") or "/sdcard/Download/"),
+            session_id=session_id,
         )
-        _transfers[transfer_id] = transfer
+        _transfers[key] = transfer
     reply({"t": "file.ready", "id": transfer_id})
 
 
-def chunk(event: dict[str, Any], reply: ReplyFn) -> None:
+def chunk(event: dict[str, Any], reply: ReplyFn, *, session_id: str = "") -> None:
     transfer_id = str(event.get("id") or "")
+    key = _transfer_key(session_id, transfer_id)
     with _guard:
-        transfer = _transfers.get(transfer_id)
+        transfer = _transfers.get(key)
         if transfer is None:
             raise LookupError("未知 transfer")
         raw = base64.b64decode(str(event.get("data") or ""), validate=False)
@@ -131,10 +142,12 @@ def end(
     reply: ReplyFn,
     *,
     install_apk: Callable[[str, bool], dict[str, Any]] | None = None,
+    session_id: str = "",
 ) -> None:
     transfer_id = str(event.get("id") or "")
+    key = _transfer_key(session_id, transfer_id)
     with _guard:
-        transfer = _transfers.pop(transfer_id, None)
+        transfer = _transfers.pop(key, None)
     if transfer is None:
         raise LookupError("未知 transfer")
     transfer.close()
@@ -180,19 +193,28 @@ def end(
         transfer.cleanup()
 
 
-def cancel(event: dict[str, Any], reply: ReplyFn) -> None:
+def cancel(event: dict[str, Any], reply: ReplyFn, *, session_id: str = "") -> None:
     transfer_id = str(event.get("id") or "")
+    key = _transfer_key(session_id, transfer_id)
     with _guard:
-        transfer = _transfers.pop(transfer_id, None)
+        transfer = _transfers.pop(key, None)
     if transfer is not None:
         transfer.cleanup()
     reply({"t": "file.cancelled", "id": transfer_id})
 
 
-def cleanup_all_transfers() -> None:
+def cleanup_all_transfers(session_id: str = "") -> None:
     """远控会话结束时清掉未完成上传的临时文件，避免占盘影响下次推送。"""
     with _guard:
-        pending = list(_transfers.values())
-        _transfers.clear()
+        if not session_id:
+            pending = list(_transfers.values())
+            _transfers.clear()
+        else:
+            keys = [
+                key
+                for key, item in _transfers.items()
+                if item.session_id == session_id
+            ]
+            pending = [_transfers.pop(key) for key in keys]
     for transfer in pending:
         transfer.cleanup()

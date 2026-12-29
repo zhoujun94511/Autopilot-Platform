@@ -141,6 +141,49 @@ def test_depends_on_fails_when_parent_failed(client: TestClient):
     assert _claim(client) is None
 
 
+def test_depends_on_cascade_failure_enqueues_outbox_after_commit(client: TestClient):
+    from sqlalchemy import select
+
+    from autopilot_platform.platform.core.db import session_factory
+    from autopilot_platform.platform.core.models import WebhookDeliveryRow
+
+    ah = _ah(client)
+    _seed_web_runner(client)
+    a = _create_job(client, ah, name="A-cascade")
+    b = _create_job(
+        client,
+        ah,
+        name="B-cascade-child",
+        depends_on=[a["id"]],
+        webhook_url="https://hooks.example.com/cascade-b",
+    )
+
+    claimed = _claim(client)
+    assert claimed is not None and claimed["id"] == a["id"]
+    completed = client.post(
+        f"/api/v1/jobs/{a['id']}/complete?runner_id=runner-deps",
+        headers=TOKEN,
+        json={"status": "failed", "error": "root boom"},
+    )
+    assert completed.status_code == 200, completed.text
+    st_b = client.get(f"/api/v1/jobs/{b['id']}", headers=ah).json()
+    assert st_b["status"] == "failed"
+
+    factory = session_factory()
+    assert factory is not None
+    with factory() as db:
+        deliveries = list(
+            db.scalars(
+                select(WebhookDeliveryRow).where(
+                    WebhookDeliveryRow.job_id == b["id"],
+                    WebhookDeliveryRow.event == "job.failed",
+                )
+            ).all()
+        )
+        assert len(deliveries) == 1
+        assert deliveries[0].url == "https://hooks.example.com/cascade-b"
+
+
 def test_depends_on_missing_dep_rejected(client: TestClient):
     ah = _ah(client)
     r = client.post(

@@ -17,9 +17,17 @@ from autopilot_platform.core.schemas import (
 
 from ..ops import audit as audit_svc
 from ..auth import AuthContext, require_auth
+from ..authz import rbac
 from ..core.db import get_session
 from ..core.list_page import normalize_page_params
-from ..core.models import DeviceRow, ProjectRow, ResourcePoolRow, RunnerRow, db_get
+from ..core.models import (
+    DeviceRow,
+    ProjectRow,
+    ResourcePoolProjectRow,
+    ResourcePoolRow,
+    RunnerRow,
+    db_get,
+)
 from ..services.execution.resources import pools
 
 router = APIRouter(tags=["resource-pools"])
@@ -179,11 +187,44 @@ def api_get_resource_pool(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="资源池不存在")
     try:
-        visible, _ = pools.list_resource_pools(db, row.org_id, auth, page=1, page_size=500)
-        hit = next((item for item in visible if item.id == pool_id), None)
-        if hit is None:
+        manageable = rbac.can(
+            db,
+            auth,
+            rbac.RESOURCE_POOL,
+            rbac.ACTION_MANAGE,
+            org_id=row.org_id,
+            resource_id=row.id,
+        )
+        can_read = manageable or rbac.can(
+            db,
+            auth,
+            rbac.RESOURCE_POOL,
+            rbac.ACTION_READ,
+            org_id=row.org_id,
+            resource_id=row.id,
+        )
+        if not can_read and bool(row.enabled):
+            granted_pids = list(
+                db.scalars(
+                    select(ResourcePoolProjectRow.project_id).where(
+                        ResourcePoolProjectRow.pool_id == row.id
+                    )
+                ).all()
+            )
+            can_read = any(
+                rbac.can(
+                    db,
+                    auth,
+                    rbac.RESOURCE_POOL,
+                    rbac.ACTION_READ,
+                    project_id=str(pid),
+                    resource_id=row.id,
+                )
+                for pid in granted_pids
+            )
+        if not can_read:
             raise PermissionError("无权查看该资源池")
-        return hit
+        return pools.pool_to_out(db, row, can_manage=manageable)
     except (PermissionError, LookupError, ValueError) as exc:
         raise _error(exc) from exc
 

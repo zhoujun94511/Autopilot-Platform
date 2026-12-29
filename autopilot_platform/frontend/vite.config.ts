@@ -39,6 +39,23 @@ export default defineConfig(({ mode }) => {
       outDir: resolve(__dirname, "dist"),
       emptyOutDir: true,
       assetsDir: "assets",
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes("node_modules")) return;
+            if (
+              /[/\\]node_modules[/\\](ant-design-vue|@ant-design)[/\\]/.test(id)
+            ) {
+              return "vendor-antd";
+            }
+            if (
+              /[/\\]node_modules[/\\](vue|@vue|vue-router|pinia)[/\\]/.test(id)
+            ) {
+              return "vendor-vue";
+            }
+          },
+        },
+      },
     },
   };
 });

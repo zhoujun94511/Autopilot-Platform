@@ -153,7 +153,12 @@ onUnmounted(() => {
               controls
               autoplay
             />
-            <iframe v-else-if="state.kind === 'pdf'" :src="state.url" :title="target.name" />
+            <iframe
+              v-else-if="state.kind === 'pdf'"
+              :src="state.url"
+              :title="target.name"
+              sandbox="allow-same-origin"
+            />
             <div v-else class="remote-file-preview-unsupported">
               <p>此类型不支持内联预览</p>
               <button type="button" class="small primary" @click="emit('download', target)">

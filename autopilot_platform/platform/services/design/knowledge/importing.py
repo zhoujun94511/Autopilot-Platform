@@ -215,7 +215,7 @@ def import_knowledge_files(db: Session, *, project_id: str, files: list[tuple[st
             for d in drafts:
                 content = d['content']
                 if desc and (not content.startswith(desc)):
-                    pass
+                    content = f'{desc}\n\n{content}'
                 row = KnowledgeItemRow(id=new_id(), project_id=pid, title=d['title'], content=content, category=d.get('category') or cat, source=d.get('source') or f'import:{name}', confirmed=bool(confirmed), created_by=actor)
                 db.add(row)
                 created_rows.append(row)

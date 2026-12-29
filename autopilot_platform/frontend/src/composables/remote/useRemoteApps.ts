@@ -1,5 +1,6 @@
 import { ref, watch } from "vue";
 import {
+  captureRemoteCommandSignal,
   remoteStreamControlReady,
   sendRemoteCommand,
   sendRemoteCommandUntil,
@@ -111,6 +112,7 @@ export function useRemoteApps(platform: string) {
   }
 
   async function install(file: File, force = false): Promise<void> {
+    const signal = captureRemoteCommandSignal();
     const id = crypto.randomUUID();
     const isIos = platform.toLowerCase() === "ios";
     const lower = file.name.toLowerCase();
@@ -130,6 +132,8 @@ export function useRemoteApps(platform: string) {
       },
       (message) =>
         message.t === (isIos ? "app.install.ready" : "file.ready"),
+      undefined,
+      signal,
     );
     const buffer = new Uint8Array(await file.arrayBuffer());
     let sequence = 0;
@@ -149,6 +153,7 @@ export function useRemoteApps(platform: string) {
             (isIos ? "app.install.progress" : "file.progress") &&
           Number(message.received || 0) >= expectedReceived,
         30_000,
+        signal,
       );
       sequence += 1;
       progress.value = Math.min(0.99, (offset + piece.length) / file.size);
@@ -166,6 +171,7 @@ export function useRemoteApps(platform: string) {
         message.t === (isIos ? "app.install.done" : "file.done") ||
         message.t === (isIos ? "app.install.error" : "file.error"),
       15 * 60_000,
+      signal,
     );
     if (endResult.t === "file.error") {
       const err = new Error(String(endResult.error || "安装失败")) as Error & {
@@ -176,6 +182,7 @@ export function useRemoteApps(platform: string) {
       err.existingPackage = String(endResult.existing_package || "");
       throw err;
     }
+    signal.throwIfAborted();
     progress.value = 1;
     await list();
   }

@@ -37,9 +37,13 @@ def find_manifest_path(extract_root: str) -> Path | None:
     except OSError:
         return None
     if len(children) == 1:
-        nested = children[0] / "manifest.json"
-        if nested.is_file():
-            return nested
+        for name in ("manifest.json", "ArtifactManifest.json"):
+            nested = children[0] / name
+            if nested.is_file():
+                return nested
+        nested_meta = children[0] / "META" / "manifest.json"
+        if nested_meta.is_file():
+            return nested_meta
     return None
 
 
@@ -96,7 +100,8 @@ def validate_artifact_manifest(
     if sha and not re_fullmatch_hex64(sha):
         errors.append("sha256 应为 64 位十六进制")
     elif sha:
-        actual_sha = compute_artifact_content_sha256(Path(extract_root), manifest_path=path)
+        base_dir = path.parent.parent if path.parent.name == "META" else path.parent
+        actual_sha = compute_artifact_content_sha256(base_dir, manifest_path=path)
         if sha.lower() != actual_sha:
             errors.append(
                 "manifest.sha256 与制品内容不一致"
@@ -158,8 +163,30 @@ def re_fullmatch_hex64(value: str) -> bool:
     return bool(re.fullmatch(r"[0-9a-fA-F]{64}", value or ""))
 
 
+_EXCLUDED_SIDECAR_NAMES = frozenset(
+    {
+        "_authoring_release.json",
+        "_authoring_trace.json",
+        "thumbs.db",
+        "desktop.ini",
+    }
+)
+
+
+def is_excluded_manifest_file(path: Path, *, manifest_path: Path | None = None) -> bool:
+    """是否为不计入制品内容哈希的清单 / authoring 旁路文件（对齐 IDE manifest.py）。"""
+    if manifest_path is not None and path.resolve() == manifest_path.resolve():
+        return True
+    lower = path.name.lower()
+    if lower.startswith(".") or lower in _EXCLUDED_SIDECAR_NAMES:
+        return True
+    if lower.endswith(".authoring.trace.json"):
+        return True
+    return False
+
+
 def compute_artifact_content_sha256(root: Path, *, manifest_path: Path | None = None) -> str:
-    """计算解压内容树哈希：按相对路径排序，排除 manifest 自身。
+    """计算解压内容树哈希：按相对路径排序，排除 manifest 自身及 authoring 旁路文件。
 
     每项编码为 ``UTF-8 相对路径 + NUL + 文件内容 + NUL``，路径统一使用 ``/``。
     """
@@ -167,7 +194,13 @@ def compute_artifact_content_sha256(root: Path, *, manifest_path: Path | None = 
     excluded = manifest_path.resolve() if manifest_path is not None else None
     digest = hashlib.sha256()
     files = sorted(
-        (p for p in base.rglob("*") if p.is_file() and (excluded is None or p.resolve() != excluded)),
+        (
+            p
+            for p in base.rglob("*")
+            if p.is_file()
+            and not is_excluded_manifest_file(p, manifest_path=excluded)
+            and not any(part.startswith(".") for part in p.relative_to(base).parts)
+        ),
         key=lambda p: p.relative_to(base).as_posix(),
     )
     for item in files:

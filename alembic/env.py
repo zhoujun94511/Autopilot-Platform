@@ -36,7 +36,12 @@ def get_url() -> str:
     url = os.environ.get("MC_DATABASE_URL", "").strip()
     if url:
         return url
-    return config.get_main_option("sqlalchemy.url") or "sqlite:///./data/alembic_scratch.db"
+    ini_url = (config.get_main_option("sqlalchemy.url") or "").strip()
+    if ini_url and "alembic_scratch.db" not in ini_url:
+        return ini_url
+    from autopilot_platform.platform.core import settings
+
+    return settings.database_url()
 
 
 def run_migrations_offline() -> None:

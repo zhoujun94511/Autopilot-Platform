@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..core import api_messages as msg
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -105,6 +105,21 @@ def visible_project_filter(db: Session, auth: AuthContext) -> set[str] | None:
     跨组织残留的 project_members、没有 org_id 的脏项目均不计入。
     """
     if is_platform_admin(auth):
+        if (getattr(auth, "token_id", "") or "").strip():
+            tok_proj = (getattr(auth, "token_project_id", "") or "").strip()
+            tok_org = (getattr(auth, "token_org_id", "") or "").strip()
+            if tok_proj:
+                prow = db.get(ProjectRow, tok_proj)
+                if prow is None:
+                    return set()
+                if tok_org and (getattr(prow, "org_id", None) or "").strip() != tok_org:
+                    return set()
+                return {tok_proj}
+            if tok_org:
+                org_pids = db.scalars(
+                    select(ProjectRow.id).where(ProjectRow.org_id == tok_org)
+                ).all()
+                return set(org_pids)
         return None
     if auth.kind != "user":
         return set()  # 非用户身份不可枚举项目空间
@@ -127,6 +142,18 @@ def visible_project_filter(db: Session, auth: AuthContext) -> set[str] | None:
             poid = (getattr(row, "org_id", None) or "").strip()
             if poid and poid in my_orgs:
                 ids.add(row.id)
+    if (getattr(auth, "token_id", "") or "").strip():
+        tok_proj = (getattr(auth, "token_project_id", "") or "").strip()
+        tok_org = (getattr(auth, "token_org_id", "") or "").strip()
+        if tok_proj:
+            ids &= {tok_proj}
+        if tok_org:
+            org_pids = set(
+                db.scalars(
+                    select(ProjectRow.id).where(ProjectRow.org_id == tok_org)
+                ).all()
+            )
+            ids &= org_pids
     return ids
 
 
@@ -208,6 +235,7 @@ def add_member(db: Session, project_id: str, body: ProjectMemberIn, auth: AuthCo
     proj = db.get(ProjectRow, project_id)
     if proj is None:
         raise LookupError(msg.PROJECT_NOT_FOUND)
+    _lock_project_membership(db, project_id)
     actor_role: str | None = None
     if not is_platform_admin(auth):
         # 项目 owner，或本组织 owner/admin
@@ -254,6 +282,7 @@ def add_member(db: Session, project_id: str, body: ProjectMemberIn, auth: AuthCo
         )
     ).first()
     if existing:
+        _assert_project_owner_retained(db, existing, role)
         existing.role = role
         db.commit()
         return ProjectMemberOut(
@@ -271,6 +300,7 @@ def add_member(db: Session, project_id: str, body: ProjectMemberIn, auth: AuthCo
         db.commit()
     except IntegrityError:
         db.rollback()
+        _lock_project_membership(db, project_id)
         existing = db.scalars(
             select(ProjectMemberRow).where(
                 ProjectMemberRow.project_id == project_id,
@@ -279,6 +309,7 @@ def add_member(db: Session, project_id: str, body: ProjectMemberIn, auth: AuthCo
         ).first()
         if existing is None:
             raise
+        _assert_project_owner_retained(db, existing, role)
         existing.role = role
         db.commit()
     return ProjectMemberOut(
@@ -286,10 +317,31 @@ def add_member(db: Session, project_id: str, body: ProjectMemberIn, auth: AuthCo
     )
 
 
+def _lock_project_membership(db: Session, project_id: str) -> None:
+    db.execute(
+        update(ProjectRow).where(ProjectRow.id == project_id)
+        .values(id=ProjectRow.id).execution_options(synchronize_session=False)
+    )
+
+
+def _assert_project_owner_retained(db: Session, member: ProjectMemberRow, role: str | None) -> None:
+    if member.role != "owner" or role == "owner":
+        return
+    owners = db.scalar(
+        select(func.count()).select_from(ProjectMemberRow).where(
+            ProjectMemberRow.project_id == member.project_id,
+            ProjectMemberRow.role == "owner",
+        )
+    )
+    if (owners or 0) <= 1:
+        raise ValueError(msg.PROJECT_CANNOT_REMOVE_LAST_OWNER)
+
+
 def remove_member(db: Session, project_id: str, user_id: str, auth: AuthContext) -> None:
     proj = db.get(ProjectRow, project_id)
     if proj is None:
         raise LookupError(msg.PROJECT_NOT_FOUND)
+    _lock_project_membership(db, project_id)
     if not is_platform_admin(auth):
         actor_member = db.scalars(
             select(ProjectMemberRow).where(
@@ -310,17 +362,7 @@ def remove_member(db: Session, project_id: str, user_id: str, auth: AuthContext)
     ).first()
     if member is None:
         raise LookupError(msg.PROJECT_MEMBER_NOT_FOUND)
-    if member.role == "owner":
-        owner_count = len(
-            db.scalars(
-                select(ProjectMemberRow).where(
-                    ProjectMemberRow.project_id == project_id,
-                    ProjectMemberRow.role == "owner",
-                )
-            ).all()
-        )
-        if owner_count <= 1:
-            raise ValueError(msg.PROJECT_CANNOT_REMOVE_LAST_OWNER)
+    _assert_project_owner_retained(db, member, None)
     db.delete(member)
     db.commit()
 

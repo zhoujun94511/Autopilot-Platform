@@ -50,8 +50,15 @@ export function useCapabilities() {
     () => Boolean(isPlatformAdmin.value || canManageUsers.value),
   );
 
-  /** Runner 写操作：发 Token、注销、reclaim、托管 */
+  /** 平台级 Runner 写操作：发 Token、reclaim、本机托管 */
   const canManageRunners = computed(() => Boolean(isPlatformAdmin.value));
+
+  /** 组织级 Runner 管理：预配远程节点、设备勾选登记、注销本组织节点 */
+  const canManageOrgRunners = computed(() => {
+    if (isPlatformAdmin.value) return true;
+    const r = currentOrgRole.value;
+    return r === "owner" || r === "admin";
+  });
 
   /** 全局 AI Token 预算与用量 */
   const canViewOpsBudget = computed(() => Boolean(isPlatformAdmin.value));
@@ -163,6 +170,7 @@ export function useCapabilities() {
     canViewCluster,
     canManageInfra,
     canManageRunners,
+    canManageOrgRunners,
     canViewOpsBudget,
     canShareRead,
     canShareWrite,

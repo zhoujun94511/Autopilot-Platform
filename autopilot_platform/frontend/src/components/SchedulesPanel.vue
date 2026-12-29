@@ -5,6 +5,8 @@ import { storeToRefs } from "pinia";
 import { computed, ref, watch } from "vue";
 import { listSchedulesPage, OPS_LIST_PAGE_SIZE, type Schedule } from "../api/opsLists";
 import { useProjectsStore } from "../stores/projectsStore";
+import { workspaceScopeVersion } from "../composables/mcProjectsState";
+import { resetScheduleDraft } from "../composables/mcExecState";
 import { useCapabilities } from "../composables/useCapabilities";
 import { usePagedList } from "../composables/usePagedList";
 import { useExecStore } from "../stores/execution";
@@ -48,7 +50,7 @@ const list = usePagedList<Schedule>({
       pageSize,
       projectId: filterProjectId.value.trim() || undefined,
     }),
-  resetSources: [() => filterProjectId.value],
+  resetSources: [workspaceScopeVersion],
 });
 
 const { items, total, page, pageSize, loading, hasLoaded, error, reload, setPage, setPageSize } = list;
@@ -109,11 +111,12 @@ function closeForm() {
 
 async function submitSchedule(event: Event) {
   if (formPending.value) return;
+  const scope = workspaceScopeVersion.value;
   formPending.value = true;
   try {
     await exec.onCreateSchedule(event);
   } finally {
-    formPending.value = false;
+    if (scope === workspaceScopeVersion.value) formPending.value = false;
   }
 }
 
@@ -133,6 +136,12 @@ function runRowAction(event: MouseEvent, action: () => unknown) {
   closeRowActions(event);
   void action();
 }
+
+watch(workspaceScopeVersion, () => {
+  formOpen.value = false;
+  formPending.value = false;
+  resetScheduleDraft(filterProjectId.value);
+});
 
 watch(scheduleMsg, (m) => {
   if (!formOpen.value || !scheduleMsgOk.value) return;

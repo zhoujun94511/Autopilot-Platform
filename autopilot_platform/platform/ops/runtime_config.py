@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from ..core.settings import data_dir
 
@@ -20,6 +23,27 @@ logger = logging.getLogger(__name__)
 
 _lock = threading.RLock()
 _cache: dict[str, Any] | None = None
+_cache_path: Path | None = None
+_cache_mtime: int | None = None
+_cache_checked_at: float = 0.0
+_DEFAULT_MTIME_CHECK_INTERVAL_SEC = 2.0
+
+
+def _mtime_check_interval_sec() -> float:
+    raw = os.environ.get("MC_RUNTIME_CONFIG_CHECK_INTERVAL_SEC", "").strip()
+    if not raw:
+        return _DEFAULT_MTIME_CHECK_INTERVAL_SEC
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return _DEFAULT_MTIME_CHECK_INTERVAL_SEC
+
+
+def _stat_mtime_ns(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
 
 _ENC_PREFIX = "enc:v1:"
 # 与 platform.core.settings 开发默认 JWT 一致；禁止用作 at-rest 加密主密钥。
@@ -42,8 +66,12 @@ OPS_CONFIG_KEYS: tuple[str, ...] = (
     "MC_ALERT_ON_DEVICE_EMPTY",
     "MC_JOB_STALE_SEC",
     "MC_ARTIFACT_RETENTION_DAYS",
+    "MC_ARTIFACT_MAX_MB",
     "MC_APP_BUILD_RETENTION_DAYS",
     "MC_JOB_REPORT_RETENTION_DAYS",
+    "MC_JOB_REPORT_MAX_MB",
+    "MC_JOB_LOG_RETENTION_DAYS",
+    "MC_AUDIT_LOG_RETENTION_DAYS",
     "MC_APP_BUILD_MAX_MB",
     "MC_APP_BUILD_MAX_COUNT",
     "MC_APP_BUILD_MAX_TOTAL_MB",
@@ -195,11 +223,16 @@ CONFIG_CATEGORIES: tuple[dict[str, Any], ...] = (
     {
         "id": "storage",
         "title": "存储与清理",
-        "description": "僵死阈值与制品 / 应用包保留策略",
+        "description": "超时阈值与制品 / 报告 / 日志 / 审计保留策略",
         "keys": [
             "MC_JOB_STALE_SEC",
             "MC_ARTIFACT_RETENTION_DAYS",
+            "MC_ARTIFACT_MAX_MB",
             "MC_APP_BUILD_RETENTION_DAYS",
+            "MC_JOB_REPORT_RETENTION_DAYS",
+            "MC_JOB_REPORT_MAX_MB",
+            "MC_JOB_LOG_RETENTION_DAYS",
+            "MC_AUDIT_LOG_RETENTION_DAYS",
             "MC_APP_BUILD_MAX_MB",
             "MC_APP_BUILD_MAX_COUNT",
             "MC_APP_BUILD_MAX_TOTAL_MB",
@@ -243,6 +276,7 @@ DESIGN_CONFIG_CATEGORIES: tuple[dict[str, Any], ...] = (
             "AP_AI_PROJECT_DAILY_TOKEN_BUDGET",
             "AP_AI_ORG_DAILY_TOKEN_BUDGET",
             "AP_AI_ENFORCE_TOKEN_BUDGET",
+            "AP_AI_REJECT_DEGRADED",
         ],
     },
     {
@@ -458,10 +492,17 @@ def _encode_for_disk(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _load_unlocked() -> dict[str, Any]:
-    global _cache
-    if _cache is not None:
-        return _cache
+    global _cache, _cache_path, _cache_mtime, _cache_checked_at
     path = runtime_config_path()
+    now = time.monotonic()
+    if _cache is not None and _cache_path == path:
+        interval = _mtime_check_interval_sec()
+        if interval > 0 and (now - _cache_checked_at) < interval:
+            return _cache
+        current_mtime = _stat_mtime_ns(path)
+        _cache_checked_at = now
+        if current_mtime == _cache_mtime:
+            return _cache
     data: dict[str, Any] = {}
     needs_reencrypt = False
     if path.is_file():
@@ -486,6 +527,9 @@ def _load_unlocked() -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001
             logger.warning("runtime config re-encrypt skipped: %s", exc)
     _cache = data
+    _cache_path = path
+    _cache_mtime = _stat_mtime_ns(path)
+    _cache_checked_at = now
     return data
 
 
@@ -495,9 +539,12 @@ def load_runtime_config() -> dict[str, Any]:
 
 
 def reload_runtime_config() -> dict[str, Any]:
-    global _cache
+    global _cache, _cache_path, _cache_mtime, _cache_checked_at
     with _lock:
         _cache = None
+        _cache_path = None
+        _cache_mtime = None
+        _cache_checked_at = 0.0
         return dict(_load_unlocked())
 
 
@@ -509,20 +556,132 @@ def get_override(key: str) -> Any | None:
         return data[key]
 
 
+_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata",
+        "100.100.100.200",
+        "fd00:ec2::254",
+    }
+)
+
+
+def _normalized_url_origin(raw_url: str) -> tuple[str, int | None]:
+    s = (raw_url or "").strip()
+    if not s:
+        return ("", None)
+    parsed = urlparse(s)
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        if (parsed.scheme or "").lower() == "https":
+            port = 443
+        elif (parsed.scheme or "").lower() == "http":
+            port = 80
+    return (host, port)
+
+
+def validate_ai_base_url(raw_url: Any) -> str:
+    """校验 AP_AI_BASE_URL，阻断非 http(s)、云元数据地址及生产环境内网/本机 SSRF。"""
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    parsed = urlparse(s)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("AP_AI_BASE_URL 必须使用 http 或 https 协议")
+    if parsed.username or parsed.password:
+        raise ValueError("AP_AI_BASE_URL 禁止内嵌用户名或密码")
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host:
+        raise ValueError("AP_AI_BASE_URL 缺少有效主机名")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("AP_AI_BASE_URL 端口格式无效") from exc
+    if host in _METADATA_HOSTS or host.endswith(".internal"):
+        raise ValueError(f"AP_AI_BASE_URL 禁止指向元数据或内部保留地址: {host}")
+
+    from ..core.settings import is_production
+
+    allow_private = (os.environ.get("AP_AI_ALLOW_PRIVATE_BASE_URL") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if host in ("localhost", "localhost.localdomain", "0.0.0.0"):
+        if host == "0.0.0.0":
+            raise ValueError("AP_AI_BASE_URL 禁止使用 0.0.0.0")
+        if is_production() and not allow_private:
+            raise ValueError("生产环境禁止将 AP_AI_BASE_URL 指向 localhost")
+        return s.rstrip("/")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return s.rstrip("/")
+
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        raise ValueError(f"AP_AI_BASE_URL 禁止指向链路本地或保留地址: {host}")
+    if is_production() and not allow_private and (
+        ip.is_loopback or ip.is_private or ip.is_reserved
+    ):
+        raise ValueError(f"生产环境禁止将 AP_AI_BASE_URL 指向内网或回环地址: {host}")
+    return s.rstrip("/")
+
+
 def save_runtime_config(updates: dict[str, Any], *, replace: bool = False) -> dict[str, Any]:
     """合并或替换可编辑键；值为 null 表示删除覆盖（回退环境变量）。
 
     密钥类字段以 enc:v1:… 写入磁盘；返回/缓存中为明文。
     GET 掩码 ``********`` 或空串表示「保持原密钥」，不写入覆盖。
     """
-    global _cache
+    global _cache, _cache_path, _cache_mtime, _cache_checked_at
     _WEBHOOK_URL_KEYS = (
         "MC_WEBHOOK_URL",
         "MC_DESIGN_WEBHOOK_URL",
         "MC_ALERT_WEBHOOK_URL",
     )
     with _lock:
-        cur = {} if replace else dict(_load_unlocked())
+        loaded = dict(_load_unlocked())
+        cur = {} if replace else dict(loaded)
+        if updates and "AP_AI_BASE_URL" in updates and updates["AP_AI_BASE_URL"] is not None:
+            new_base_clean = validate_ai_base_url(updates["AP_AI_BASE_URL"])
+            if new_base_clean:
+                from ..ai import ai_config as ai_cfg
+
+                prev_base = str(
+                    loaded.get("AP_AI_BASE_URL")
+                    or os.environ.get("AP_AI_BASE_URL")
+                    or ai_cfg.ai_base_url()
+                ).strip()
+                prev_key_present = bool(
+                    str(loaded.get("AP_AI_API_KEY") or "").strip()
+                    or ai_cfg.ai_api_key()
+                )
+                if (
+                    prev_key_present
+                    and _normalized_url_origin(new_base_clean)
+                    != _normalized_url_origin(prev_base)
+                ):
+                    has_key_field = "AP_AI_API_KEY" in updates
+                    raw_key = updates.get("AP_AI_API_KEY")
+                    explicitly_cleared = has_key_field and raw_key is None
+                    reentered = (
+                        isinstance(raw_key, str)
+                        and raw_key.strip() != ""
+                        and raw_key.strip() != SECRET_MASK
+                    )
+                    if not (explicitly_cleared or reentered):
+                        raise ValueError(
+                            "更改 AP_AI_BASE_URL 主机地址时必须同时重新输入 AP_AI_API_KEY（或传 null 清空原密钥）"
+                        )
+
         for k, v in (updates or {}).items():
             key = str(k)
             if key not in EDITABLE_KEYS:
@@ -534,6 +693,8 @@ def save_runtime_config(updates: dict[str, Any], *, replace: bool = False) -> di
                 raw = str(v)
                 if raw == "" or raw == SECRET_MASK:
                     continue  # 保持现有覆盖 / 环境变量
+            if key == "AP_AI_BASE_URL":
+                v = validate_ai_base_url(v)
             if key in _WEBHOOK_URL_KEYS:
                 from autopilot_platform.core.webhook_security import validate_webhook_url
 
@@ -548,6 +709,9 @@ def save_runtime_config(updates: dict[str, Any], *, replace: bool = False) -> di
             encoding="utf-8",
         )
         _cache = cur
+        _cache_path = path
+        _cache_mtime = _stat_mtime_ns(path)
+        _cache_checked_at = time.monotonic()
         return dict(cur)
 
 
@@ -662,8 +826,12 @@ def describe_config() -> dict[str, Any]:
         ),
         "MC_JOB_STALE_SEC": str(mc_settings.job_stale_sec()),
         "MC_ARTIFACT_RETENTION_DAYS": str(mc_settings.artifact_retention_days()),
+        "MC_ARTIFACT_MAX_MB": str(mc_settings.artifact_max_mb()),
         "MC_APP_BUILD_RETENTION_DAYS": str(mc_settings.app_build_retention_days()),
         "MC_JOB_REPORT_RETENTION_DAYS": str(mc_settings.job_report_retention_days()),
+        "MC_JOB_REPORT_MAX_MB": str(mc_settings.job_report_max_mb()),
+        "MC_JOB_LOG_RETENTION_DAYS": str(mc_settings.job_log_retention_days()),
+        "MC_AUDIT_LOG_RETENTION_DAYS": str(mc_settings.audit_log_retention_days()),
         "MC_APP_BUILD_MAX_MB": str(mc_settings.app_build_max_mb()),
         "MC_APP_BUILD_MAX_COUNT": str(mc_settings.app_build_max_count_per_project()),
         "MC_APP_BUILD_MAX_TOTAL_MB": str(mc_settings.app_build_max_total_mb_per_project()),
@@ -777,6 +945,87 @@ def describe_config() -> dict[str, Any]:
     }
 
 
+_BOOL_STRINGS = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
+
+# 运维配置校验规则：整数 / 布尔 / 枚举
+_OPS_INT_VALIDATE: dict[str, tuple[int, int | None]] = {
+    "MC_ALERT_RUNNER_OFFLINE_COOLDOWN_SEC": (60, None),
+    "MC_JOB_STALE_SEC": (0, None),
+    "MC_ARTIFACT_RETENTION_DAYS": (0, None),
+    "MC_ARTIFACT_MAX_MB": (0, None),
+    "MC_APP_BUILD_RETENTION_DAYS": (0, None),
+    "MC_JOB_REPORT_RETENTION_DAYS": (0, None),
+    "MC_JOB_REPORT_MAX_MB": (0, None),
+    "MC_JOB_LOG_RETENTION_DAYS": (0, None),
+    "MC_AUDIT_LOG_RETENTION_DAYS": (0, None),
+    "MC_APP_BUILD_MAX_MB": (0, None),
+    "MC_APP_BUILD_MAX_COUNT": (0, None),
+    "MC_APP_BUILD_MAX_TOTAL_MB": (0, None),
+}
+
+_OPS_BOOL_KEYS: frozenset[str] = frozenset(
+    {
+        "MC_DESIGN_WEBHOOK_USE_JOB_URL",
+        "MC_WEBHOOK_ALLOW_LOOPBACK",
+        "MC_ALERT_ON_FAILED",
+        "MC_ALERT_ON_STALE",
+        "MC_ALERT_ON_RUNNER_OFFLINE",
+        "MC_ALERT_ON_DEVICE_EMPTY",
+        "MC_METRICS_ENABLED",
+        "MC_REQUIRE_JOB_DEVICES",
+        "MC_REQUIRE_ARTIFACT_MANIFEST",
+        "MC_ENFORCE_RUNTIME_VERSION",
+    }
+)
+
+_OPS_ENUM_VALIDATE: dict[str, frozenset[str]] = {
+    "MC_ALERT_CHANNEL": frozenset(
+        {"json", "dingtalk", "ding", "dingding", "feishu", "lark", "slack"}
+    ),
+}
+
+
+def validate_ops_config_values(values: dict[str, Any]) -> list[str]:
+    """校验运维域配置值（整数非负 / 布尔 / 枚举）；返回错误列表（空=通过）。"""
+    errors: list[str] = []
+    for key, raw in (values or {}).items():
+        k = str(key)
+        if k not in OPS_CONFIG_KEYS:
+            errors.append(f"不允许的运维配置键: {k}")
+            continue
+        if k in SECRET_KEYS or raw is None:
+            continue
+        if k in _OPS_INT_VALIDATE:
+            if isinstance(raw, bool):
+                errors.append(f"{k}: 需要整数")
+                continue
+            lo, hi = _OPS_INT_VALIDATE[k]
+            s = str(raw).strip()
+            try:
+                n = int(s)
+            except (TypeError, ValueError):
+                errors.append(f"{k}: 需要整数")
+                continue
+            if n < lo:
+                errors.append(f"{k}: 不能小于 {lo}")
+            if hi is not None and n > hi:
+                errors.append(f"{k}: 不能大于 {hi}")
+            continue
+        if k in _OPS_BOOL_KEYS:
+            if isinstance(raw, bool):
+                continue
+            s = str(raw).strip().lower()
+            if s not in _BOOL_STRINGS:
+                errors.append(f"{k}: 应为布尔值")
+            continue
+        if k in _OPS_ENUM_VALIDATE:
+            s = str(raw).strip().lower()
+            if s not in _OPS_ENUM_VALIDATE[k]:
+                allowed = ", ".join(sorted(_OPS_ENUM_VALIDATE[k]))
+                errors.append(f"{k}: 无效值 {raw!r}（允许：{allowed}）")
+    return errors
+
+
 def validate_design_config_values(values: dict[str, Any]) -> list[str]:
     """校验设计域配置值；返回错误列表（空=通过）。"""
     errors: list[str] = []
@@ -789,6 +1038,12 @@ def validate_design_config_values(values: dict[str, Any]) -> list[str]:
             continue
         rule = _DESIGN_VALIDATE.get(k)
         if not rule:
+            if k == "AP_AI_BASE_URL":
+                try:
+                    validate_ai_base_url(raw)
+                except ValueError as exc:
+                    errors.append(str(exc))
+                continue
             # bool-ish / free-form
             if k.startswith("AP_ENABLE_") or k.endswith("_THINKING"):
                 s = str(raw).strip().lower()
@@ -864,6 +1119,11 @@ def import_runtime_config_payload(payload: dict[str, Any]) -> dict[str, Any]:
     filtered = {str(k): v for k, v in raw.items() if str(k) in EDITABLE_KEYS}
     if not filtered:
         raise ValueError("没有可导入的配置键")
+    ops_subset = {k: v for k, v in filtered.items() if k in OPS_CONFIG_KEYS}
+    if ops_subset:
+        errs = validate_ops_config_values(ops_subset)
+        if errs:
+            raise ValueError("; ".join(errs))
     design_subset = {k: v for k, v in filtered.items() if k in DESIGN_CONFIG_KEYS}
     if design_subset:
         errs = validate_design_config_values(design_subset)

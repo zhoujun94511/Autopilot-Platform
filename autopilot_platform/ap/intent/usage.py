@@ -79,6 +79,8 @@ def extract_usage(payload: Any) -> dict[str, int]:
             cache_write = _as_nonneg_int(raw.get("cache_write_tokens"))
         if not cache_miss:
             cache_miss = _as_nonneg_int(raw.get("cache_miss_tokens"))
+        if "input_tokens" in raw and "prompt_tokens" not in raw:
+            prompt = _as_nonneg_int(raw.get("input_tokens")) + cached + cache_write
         if total <= 0 and (prompt or completion):
             total = prompt + completion
         return {

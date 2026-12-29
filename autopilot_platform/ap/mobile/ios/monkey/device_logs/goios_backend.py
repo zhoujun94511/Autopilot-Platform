@@ -45,7 +45,9 @@ def crash_cp_cmd(udid: str, pattern: str, target: str) -> list[str]:
 
 
 def run_capture(cmd: list[str], *, timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    from .....runtime.subproc import run as run_hidden
+
+    return run_hidden(
         cmd,
         capture_output=True,
         timeout=timeout,
@@ -110,8 +112,10 @@ def _start_stream(
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     log = log or (lambda _m: None)
     out_f = open(out_path, "wb")  # noqa: SIM115
+    from .....runtime.subproc import popen as popen_hidden
+
     try:
-        proc = subprocess.Popen(
+        proc = popen_hidden(
             cmd,
             stdout=out_f,
             stderr=subprocess.DEVNULL,

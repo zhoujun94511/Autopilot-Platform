@@ -1,0 +1,13 @@
+apiVersion: v2
+name: autopilot-platform
+description: Cloud-native Helm chart for AutoPilot Platform (FastAPI + WebSocket/WebRTC remote control)
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+keywords:
+  - autopilot
+  - testing
+  - fastapi
+  - device-farm
+maintainers:
+  - name: AutoPilot Platform Maintainers

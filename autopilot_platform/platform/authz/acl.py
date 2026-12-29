@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from autopilot_platform.core.schemas import AclGrantIn, AclGrantOut
 
-from ..auth import AuthContext
+from ..auth import AuthContext, pat_scope_allows_target
 from ..core.list_page import slice_page
 from ..core.models import ResourceAclRow, UserRow, db_get, new_id
 from ..tenancy.projects import is_platform_admin, visible_project_filter
@@ -52,9 +52,11 @@ def can_access_resource(
     owner_username: str = "",
     need_write: bool = False,
 ) -> bool:
-    """执行资源访问：委托 rbac.can（含项目角色 / ACL / Runner）。"""
+    """执行资源访问：委托 rbac.can（含项目角色 / ACL / Runner / PAT 作用域）。"""
     rtype = (resource_type or "").strip().lower()
     if rtype not in RESOURCE_TYPES:
+        return False
+    if not pat_scope_allows_target(db, auth, project_id=project_id):
         return False
     from .rbac import ACTION_READ, ACTION_WRITE, can
 
@@ -85,30 +87,37 @@ def runner_can_access_assigned_resource(
     """
     from autopilot_platform.core.constants import JobStatus
 
+    from ..auth import runner_scope_allows_project
     from ..core.models import JobRow
 
-    if not (resource_id or "").strip():
+    target_id = (resource_id or "").strip()
+    if not target_id:
         return False
     rid = (auth.runner_id or "").strip()
     write_ok = frozenset({JobStatus.CLAIMED.value, JobStatus.RUNNING.value})
     q = select(JobRow)
+    if resource_type == "job":
+        q = q.where(JobRow.id == target_id)
+    elif resource_type == "artifact":
+        q = q.where(JobRow.artifact_id == target_id)
+    elif resource_type == "app_build":
+        q = q.where(JobRow.app_build_id == target_id)
+    else:
+        return False
     if rid:
         q = q.where(JobRow.runner_id == rid)
-    else:
-        # 全局执行通道：不得枚举历史任务资源，仅进行中
+    if need_write or not rid:
+        # 全局执行通道：不得枚举历史任务资源，仅进行中；写操作同样仅限进行中任务
         q = q.where(JobRow.status.in_(list(write_ok)))
-    jobs = list(db.scalars(q).all())
-    for job in jobs:
-        if need_write and (job.status or "") not in write_ok:
+    for job in db.scalars(q).all():
+        if rid and not runner_scope_allows_project(
+            db,
+            org_id=auth.org_id,
+            project_ids=auth.project_ids,
+            job_project_id=str(job.project_id or ""),
+        ):
             continue
-        if resource_type == "job" and str(job.id) == resource_id:
-            return True
-        if resource_type == "artifact" and str(job.artifact_id or "") == resource_id:
-            return True
-        if resource_type == "app_build" and str(
-            getattr(job, "app_build_id", None) or ""
-        ) == resource_id:
-            return True
+        return True
     return False
 
 
@@ -147,6 +156,8 @@ def assert_can_manage_acl(
     pid = (project_id or "").strip()
     if not pid:
         raise PermissionError(msg.PROJECT_ID_REQUIRED)
+    if not pat_scope_allows_target(db, auth, project_id=pid):
+        raise PermissionError(msg.ACL_NO_ACCESS)
     if is_platform_admin(auth):
         return
     assert_can_access_resource(
@@ -333,8 +344,23 @@ def filter_resources_by_acl(
     ``owner_attr`` 仅保留调用方兼容；创建者通道已取消，过滤不再使用。
     """
     _ = owner_attr  # API 兼容形参
+    has_pat_scope = bool(
+        (getattr(auth, "token_id", "") or "").strip()
+        and (
+            (getattr(auth, "token_project_id", "") or "").strip()
+            or (getattr(auth, "token_org_id", "") or "").strip()
+        )
+    )
     if is_platform_admin(auth):
-        return rows
+        if not has_pat_scope:
+            return rows
+        return [
+            r
+            for r in rows
+            if pat_scope_allows_target(
+                db, auth, project_id=(getattr(r, project_attr, None) or "").strip()
+            )
+        ]
     if auth.kind != "user":
         return rows
     allowed_projects = visible_project_filter(db, auth) or set()
@@ -353,6 +379,8 @@ def filter_resources_by_acl(
         pid = (getattr(r, project_attr, None) or "").strip()
         rid = getattr(r, id_attr, "")
         if pid:
+            if has_pat_scope and not pat_scope_allows_target(db, auth, project_id=pid):
+                continue
             if pid in allowed_projects:
                 out.append(r)
                 continue

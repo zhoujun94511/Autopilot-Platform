@@ -9,18 +9,24 @@
 
 from __future__ import annotations
 
+import json
 import os
+import threading
+import time
+from collections import deque
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any, Optional
 
 # noinspection PyUnresolvedReferences
 from selenium import webdriver
 # noinspection PyUnresolvedReferences
 from selenium.webdriver.common.by import By
-from selenium.common.exceptions import NoSuchElementException
+from selenium.common.exceptions import NoSuchDriverException, NoSuchElementException
 
 from ...model.mapfile import Locator
 from ..context import ExecutionContext
-from ..registry import KeywordError
+from ..registry import DependencyUnavailable, KeywordError, LocatorLookupError
 
 
 # locator type → Selenium By
@@ -59,6 +65,21 @@ def resolve_web_engine(ctx: ExecutionContext | None = None) -> str:
         # settings 不可用或返回异常时回落默认
         pass
     return "selenium"
+
+
+def resolve_web_trace(ctx: ExecutionContext | None = None) -> bool:
+    """是否开启 Playwright 统一 Trace + Console/Network 采集。
+
+    优先级：ctx ``__web_trace__`` > 环境变量 ``AUTOPILOT_WEB_TRACE``。
+    """
+    if ctx is not None:
+        raw = ctx.get_var("__web_trace__")
+        if raw is not None and raw != "":
+            if isinstance(raw, bool):
+                return raw
+            return str(raw).strip().lower() in ("1", "true", "yes", "on")
+    env = (os.environ.get("AUTOPILOT_WEB_TRACE") or "").strip().lower()
+    return env in ("1", "true", "yes", "on")
 
 
 def require_selenium_feature(ctx: ExecutionContext, feature: str) -> None:
@@ -113,6 +134,8 @@ class BrowserManager:
 
     def open(self, alias: str, browser_type: str, useragent: str = "") -> Any:
         alias = alias or ""
+        if alias in self._drivers:
+            self.quit(alias)
         drv = self.driver_factory(browser_type, useragent)
         self._drivers[alias] = drv
         self._current_alias = alias
@@ -164,14 +187,25 @@ def default_driver_factory(browser_type: str, useragent: str = ""):
             opts.add_argument("--headless=new")
         if useragent:
             opts.add_argument(f"--user-agent={useragent}")
-        return webdriver.Chrome(options=opts)
-    if t == "firefox":
+        make_driver = webdriver.Chrome
+        name = "Chrome"
+    elif t == "firefox":
         opts = webdriver.FirefoxOptions()
-        return webdriver.Firefox(options=opts)
-    if t == "edge":
+        make_driver = webdriver.Firefox
+        name = "Firefox"
+    elif t == "edge":
         opts = webdriver.EdgeOptions()
-        return webdriver.Edge(options=opts)
-    raise KeywordError(f"暂不支持的浏览器类型: {browser_type}（已砍 IE/Opera/Safari 的原生伪装）")
+        make_driver = webdriver.Edge
+        name = "Edge"
+    else:
+        raise KeywordError(f"暂不支持的浏览器类型: {browser_type}（已砍 IE/Opera/Safari 的原生伪装）")
+    try:
+        return make_driver(options=opts)
+    except NoSuchDriverException as exc:
+        raise DependencyUnavailable(
+            f"Selenium 无法获取 {name} 驱动。请在执行器主机核对浏览器安装及版本，"
+            "检查 Selenium Manager 的网络或缓存，或在 PATH 提供匹配的驱动。"
+        ) from exc
 
 
 def _pw_error_types() -> tuple[type[BaseException], ...]:
@@ -267,10 +301,17 @@ class _PwElement:
             pass
         return []
 
+    def _can_fill(self) -> bool:
+        return self.handle.evaluate(
+            "el => el.matches('textarea') || el.isContentEditable || "
+            "(el.tagName === 'INPUT' && "
+            "!['button','checkbox','color','file','image','radio','range','reset','submit'].includes(el.type))"
+        ) is not False
+
     def clear(self) -> None:
-        try:
+        if self._can_fill():
             self.handle.fill("")
-        except _PW_ERRS:
+        else:
             self.handle.evaluate("el => { el.value = ''; }")
 
     def send_keys(self, text: str) -> None:
@@ -282,10 +323,10 @@ class _PwElement:
         if input_type == "file":
             self.handle.set_input_files(path)
             return
-        # fill 比逐键 type 更可靠（文本框）；失败再回退 type
-        try:
+        # For a custom keyboard target choose typing before dispatching any input.
+        if self._can_fill():
             self.handle.fill(path)
-        except _PW_ERRS:
+        else:
             self.handle.type(path)
 
     @property
@@ -448,7 +489,17 @@ class _PwSwitchTo:
 class _PlaywrightDriverAdapter:
     """Selenium 关键字表面兼容的 Playwright 适配（E1 深化）。"""
 
-    def __init__(self, pw: Any, browser: Any, context: Any, page: Any) -> None:
+    _TRACE_RING_LIMIT = 200
+
+    def __init__(
+        self,
+        pw: Any,
+        browser: Any,
+        context: Any,
+        page: Any,
+        *,
+        trace_enabled: bool | None = None,
+    ) -> None:
         self.pw = pw
         self.browser = browser
         self.context = context
@@ -456,6 +507,12 @@ class _PlaywrightDriverAdapter:
         self.frame: Any = None
         self.switch_to = _PwSwitchTo(self)
         self.capabilities = {"browserName": "playwright"}
+        self._trace_enabled: bool = (
+            resolve_web_trace(None) if trace_enabled is None else bool(trace_enabled)
+        )
+        self._tracing_active: bool = False
+        self._console_logs: deque[dict[str, Any]] = deque(maxlen=self._TRACE_RING_LIMIT)
+        self._failed_requests: deque[dict[str, Any]] = deque(maxlen=self._TRACE_RING_LIMIT)
 
         def _on_dialog(dialog: Any) -> None:
             # 必须在回调内处理，否则触发 click 的关键字会超时挂起
@@ -482,6 +539,98 @@ class _PlaywrightDriverAdapter:
                     pass
 
         page.on("dialog", _on_dialog)
+        if self._trace_enabled:
+            self._init_trace_capture()
+
+    @staticmethod
+    def _safe_str_attr(obj: Any, name: str) -> str:
+        val = getattr(obj, name, "")
+        if callable(val):
+            try:
+                val = val()
+            except Exception:  # noqa: BLE001
+                val = ""
+        return "" if val is None else str(val)
+
+    def _init_trace_capture(self) -> None:
+        tracing = getattr(self.context, "tracing", None)
+        start_fn = getattr(tracing, "start", None)
+        if callable(start_fn):
+            try:
+                start_fn(screenshots=True, snapshots=True)
+                self._tracing_active = True
+            except _PW_ERRS:
+                self._tracing_active = False
+
+        on_fn = getattr(self.page, "on", None)
+        if not callable(on_fn):
+            return
+
+        def _on_console(msg: Any) -> None:
+            entry: dict[str, Any] = {
+                "ts": round(time.time(), 3),
+                "type": self._safe_str_attr(msg, "type"),
+                "text": self._safe_str_attr(msg, "text")[:2000],
+            }
+            loc = getattr(msg, "location", None)
+            if isinstance(loc, dict) and loc:
+                entry["location"] = dict(loc)
+            self._console_logs.append(entry)
+
+        def _on_requestfailed(req: Any) -> None:
+            self._failed_requests.append(
+                {
+                    "ts": round(time.time(), 3),
+                    "url": self._safe_str_attr(req, "url")[:1000],
+                    "method": self._safe_str_attr(req, "method"),
+                    "resource_type": self._safe_str_attr(req, "resource_type"),
+                    "failure": self._safe_str_attr(req, "failure")[:500],
+                }
+            )
+
+        try:
+            on_fn("console", _on_console)
+            on_fn("requestfailed", _on_requestfailed)
+        except _PW_ERRS:
+            pass
+
+    def export_trace(self, dest_dir: Path | str) -> dict[str, str]:
+        """导出 Playwright trace（playwright_trace.zip）与浏览器控制台/网络失败日志。"""
+        if not self._trace_enabled and not self._tracing_active and not self._console_logs and not self._failed_requests:
+            return {}
+        dest = Path(dest_dir)
+        exported: dict[str, str] = {}
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return exported
+
+        if self._tracing_active:
+            trace_file = dest / "playwright_trace.zip"
+            tracing = getattr(self.context, "tracing", None)
+            stop_fn = getattr(tracing, "stop", None)
+            self._tracing_active = False
+            if callable(stop_fn):
+                try:
+                    stop_fn(path=str(trace_file))
+                    exported["trace"] = str(trace_file)
+                except _PW_ERRS:
+                    pass
+
+        console_file = dest / "browser_console.json"
+        payload = {
+            "console": list(self._console_logs),
+            "requestfailed": list(self._failed_requests),
+        }
+        try:
+            console_file.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            exported["console"] = str(console_file)
+        except OSError:
+            pass
+        return exported
 
     def _target(self) -> Any:
         return self.frame if self.frame is not None else self.page
@@ -612,11 +761,11 @@ class _PlaywrightDriverAdapter:
         try:
             handle = first.element_handle(timeout=5000)
         except _PW_ERRS as exc:
-            raise KeywordError(
+            raise LocatorLookupError(
                 f"Playwright 未找到元素: by={by!r} value={value!r}"
             ) from exc
         if handle is None:
-            raise KeywordError(f"Playwright 未找到元素: by={by!r} value={value!r}")
+            raise LocatorLookupError(f"Playwright 未找到元素: by={by!r} value={value!r}")
         return _PwElement(handle, self.page, locator=first)
 
     def find_elements(self, by: str, value: str) -> list[_PwElement]:
@@ -634,6 +783,7 @@ class _PlaywrightDriverAdapter:
         ]
 
     def quit(self) -> None:
+        self._tracing_active = False
         try:
             self.context.close()
         except _PW_ERRS:
@@ -655,25 +805,26 @@ class _PlaywrightDriverAdapter:
         self.pw = None
 
 
-# 同线程内复用 sync_playwright，避免多 alias 二次 start 触发 asyncio 冲突
-_PW_RUNTIME: Any | None = None
-_PW_RUNTIME_REFS = 0
+# 同线程内复用 sync_playwright（threading.local 隔离，防止跨工作线程复用 greenlet 崩溃）
+_PW_TLS = threading.local()
 
 
 def _pw_runtime_acquire() -> Any:
-    global _PW_RUNTIME, _PW_RUNTIME_REFS
-    if _PW_RUNTIME is None:
+    runtime = getattr(_PW_TLS, "runtime", None)
+    refs = int(getattr(_PW_TLS, "refs", 0) or 0)
+    if runtime is None:
         try:
             # noinspection PyPackageRequirements
             from playwright.sync_api import sync_playwright  # type: ignore[import-untyped]  # 延迟：可选 Playwright extra
         except ImportError as exc:
-            raise KeywordError(
-                "web_engine=playwright 需要安装 playwright："
-                "pip install 'autopilot[web_playwright]' && playwright install chromium"
+            raise DependencyUnavailable(
+                "无法加载 Playwright Python 包。请在执行器的 Python 环境运行 "
+                "python -m pip install playwright。"
             ) from exc
-        _PW_RUNTIME = sync_playwright().start()
-    _PW_RUNTIME_REFS += 1
-    return _PW_RUNTIME
+        runtime = sync_playwright().start()
+        _PW_TLS.runtime = runtime
+    _PW_TLS.refs = refs + 1
+    return runtime
 
 
 def _pw_stop(runtime: Any | None) -> None:
@@ -686,20 +837,25 @@ def _pw_stop(runtime: Any | None) -> None:
 
 
 def _pw_runtime_release(pw: Any | None) -> None:
-    global _PW_RUNTIME, _PW_RUNTIME_REFS
     if pw is None:
         return
-    if pw is not _PW_RUNTIME:
+    cur = getattr(_PW_TLS, "runtime", None)
+    if pw is not cur:
         _pw_stop(pw)
         return
-    _PW_RUNTIME_REFS = max(0, _PW_RUNTIME_REFS - 1)
-    if _PW_RUNTIME_REFS == 0:
-        runtime = _PW_RUNTIME
-        _pw_stop(runtime)
-        _PW_RUNTIME = None
+    refs = max(0, int(getattr(_PW_TLS, "refs", 0) or 0) - 1)
+    _PW_TLS.refs = refs
+    if refs == 0:
+        _PW_TLS.runtime = None
+        _pw_stop(cur)
 
 
-def playwright_driver_factory(browser_type: str, useragent: str = ""):
+def playwright_driver_factory(
+    browser_type: str,
+    useragent: str = "",
+    *,
+    trace_enabled: bool | None = None,
+):
     """E1：Playwright sync API；未安装时给出明确错误。
 
     可选依赖：``pip install 'autopilot[web_playwright]'`` 或 ``playwright``。
@@ -718,30 +874,49 @@ def playwright_driver_factory(browser_type: str, useragent: str = ""):
         if t == "chrome":
             channel = "chrome"
 
-    pw = _pw_runtime_acquire()
-    launch_kw: dict[str, Any] = {"headless": headless or t == "headless"}
-    if channel:
-        launch_kw["channel"] = channel
-    try:
-        browser = getattr(pw, browser_name).launch(**launch_kw)
-    except _PW_ERRS:
-        # channel 不可用时回退无 channel
-        launch_kw.pop("channel", None)
-        browser = getattr(pw, browser_name).launch(**launch_kw)
-    ctx_kw: dict[str, Any] = {}
-    if useragent:
-        ctx_kw["user_agent"] = useragent
-    context = browser.new_context(**ctx_kw)
-    page = context.new_page()
-    adapter = _PlaywrightDriverAdapter(pw, browser, context, page)
-    adapter._pw_shared = True  # type: ignore[attr-defined]
-    return adapter
+    with ExitStack() as initializing:
+        pw = _pw_runtime_acquire()
+        initializing.callback(_pw_runtime_release, pw)
+        launch = getattr(pw, browser_name).launch
+        try:
+            if channel:
+                try:
+                    browser = launch(headless=headless, channel=channel)
+                except _PW_ERRS:
+                    browser = launch(headless=headless)
+            else:
+                browser = launch(headless=headless)
+        except _PW_ERRS as exc:
+            if "executable doesn't exist at" in str(exc).lower():
+                raise DependencyUnavailable(
+                    f"执行器缺少 Playwright {browser_name} 浏览器文件。请以执行器账号运行 "
+                    f"python -m playwright install {browser_name}。"
+                ) from exc
+            raise
+        initializing.callback(browser.close)
+        context = browser.new_context(**({"user_agent": useragent} if useragent else {}))
+        initializing.callback(context.close)
+        page = context.new_page()
+        adapter = _PlaywrightDriverAdapter(
+            pw, browser, context, page, trace_enabled=trace_enabled
+        )
+        adapter._pw_shared = True  # type: ignore[attr-defined]
+        initializing.pop_all()
+        return adapter
 
 
-def make_driver_factory(engine: str):
+def make_driver_factory(engine: str, *, ctx: ExecutionContext | None = None):
     eng = (engine or "selenium").strip().lower()
     if eng == "playwright":
-        return playwright_driver_factory
+        if ctx is None:
+            return playwright_driver_factory
+
+        def _ctx_playwright_factory(browser_type: str, useragent: str = ""):
+            return playwright_driver_factory(
+                browser_type, useragent, trace_enabled=resolve_web_trace(ctx)
+            )
+
+        return _ctx_playwright_factory
     return default_driver_factory
 
 
@@ -753,7 +928,7 @@ def get_manager(ctx: ExecutionContext) -> BrowserManager:
         mgr = BrowserManager()
         eng = resolve_web_engine(ctx)
         mgr.engine = eng
-        mgr.driver_factory = make_driver_factory(eng)
+        mgr.driver_factory = make_driver_factory(eng, ctx=ctx)
         ctx.web = mgr  # type: ignore[attr-defined]
     return mgr
 
@@ -785,7 +960,7 @@ def find_element(ctx: ExecutionContext, locator, scroll: bool = False, scroll_al
             except Exception as exc:
                 if getattr(mgr, "engine", "selenium") != "playwright":
                     if isinstance(exc, NoSuchElementException):
-                        raise KeywordError(
+                        raise LocatorLookupError(
                             f"未找到元素: by={by!r} value={value!r}"
                         ) from exc
                 raise

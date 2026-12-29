@@ -44,6 +44,44 @@ _IRREVERSIBLE: frozenset[str] = frozenset(
         "linux_ssh_runCmd_WithoutResult",
         "linux_ssh_sftp_fileUpload",
         "linux_ssh_sftp_fileDownload",
+        # 数据/中间件与本地文件破坏性关键字（P1-06 对齐真实注册 ID）
+        "database_non_query",
+        "database_non_query_FromFile",
+        "database_executeNoneQueSQL",
+        "database_executeNoneQueSQL_HIVE",
+        "ftp_ftpclient_uploadFile",
+        "ftp_ftpclient_downloadFile",
+        "hbase_del",
+        "hbase_put",
+        "produceKafkaMsg",
+        "readHeadTailMsg",
+        "common_excel_delRow",
+        "common_CSVFile_create",
+        "common_excel_writeCellValue",
+        "common_excel_editCellValue",
+        "common_excel_readCellValue",
+        "common_verify_file_existed",
+        "web_browser_killAll",
+        "web_browser_execute_js",
+        "mobile_app_reset",
+        "mobile_app_install_and_open",
+        "installAdbkeyboard",
+        "installUtf7Ime",
+        "redis_set_RedisString",
+        "redis_set_RedisHsh",
+        "redis_set_RedisList",
+        "redis_set_RedisSet",
+        "redis_set_ScoredSet",
+        "http_startMockStubServer",
+        "http_setproxy",
+        "es_query_dsl",
+        "es_query_log",
+    }
+)
+
+_WRITE_OVERRIDES: frozenset[str] = frozenset(
+    {
+        "http_get_download",
     }
 )
 
@@ -115,6 +153,8 @@ def risk_level(keyword_id: str) -> RiskLevel:
     merged = _max_level(meta, hard)
     if merged is not None:
         return merged
+    if kid in _WRITE_OVERRIDES or kid.lower() in _WRITE_OVERRIDES:
+        return "write"
     low = kid.lower()
     if any(m in low for m in _READ_MARKERS):
         return "read"

@@ -7,10 +7,16 @@
 from __future__ import annotations
 
 import base64
+import logging
+import time
 from typing import Any, Protocol
 
 from .frame_bus import build_frame_message, pack_binary_frame
 from .ws_client import RunnerRemoteWebSocket
+
+_log = logging.getLogger(__name__)
+_HTTP_MEDIA_IDLE_DRAIN_INTERVAL_S = 2.0
+_HTTP_SIGNALING_IDLE_DRAIN_INTERVAL_S = 2.0
 
 
 class RemoteChannelClient(Protocol):
@@ -37,6 +43,10 @@ class RemoteChannels:
         self.session_id = session_id
         self.hevc_needs_key = False
         self._ws: RunnerRemoteWebSocket | None = None
+        self._drained_ws_epoch = -1
+        self._next_http_media_drain_at = 0.0
+        self._drained_sig_ws_epoch = -1
+        self._next_http_sig_drain_at = 0.0
         base_url = str(getattr(client, "base_url", "") or "")
         api_token = str(getattr(client, "api_token", "") or "")
         if base_url and api_token:
@@ -62,14 +72,44 @@ class RemoteChannels:
 
     def poll_signaling(self) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
+        ws_connected = False
+        need_http_drain = True
         if self._ws is not None:
-            if self._ws.connected:
-                messages.extend(self._ws.drain_signaling())
+            ws_connected = self._ws.connected
+            messages.extend(self._ws.drain_signaling())
+            if ws_connected:
+                now = time.monotonic()
+                raw_epoch = getattr(self._ws, "connect_epoch", None)
+                if type(raw_epoch) is int and raw_epoch > 0:
+                    need_http_drain = (
+                        raw_epoch != self._drained_sig_ws_epoch
+                        or now >= self._next_http_sig_drain_at
+                    )
+                else:
+                    need_http_drain = now >= self._next_http_sig_drain_at
+        if need_http_drain:
+            if ws_connected:
+                try:
+                    out = self._client.poll_remote_signaling(self.session_id) or {}
+                    http_msgs = list(out.get("messages") or [])
+                except Exception as exc:  # noqa: BLE001
+                    _log.debug("http signaling drain while ws connected: %s", exc)
+                    http_msgs = []
+                else:
+                    raw_epoch = (
+                        getattr(self._ws, "connect_epoch", None)
+                        if self._ws is not None
+                        else None
+                    )
+                    if type(raw_epoch) is int:
+                        self._drained_sig_ws_epoch = raw_epoch
+                    self._next_http_sig_drain_at = time.monotonic() + (
+                        0.2 if http_msgs else _HTTP_SIGNALING_IDLE_DRAIN_INTERVAL_S
+                    )
+                messages.extend(http_msgs)
             else:
-                # WS 重连窗口：仍 drain 本地队列，避免切换瞬间丢 offer/answer。
-                messages.extend(self._ws.drain_signaling())
-        out = self._client.poll_remote_signaling(self.session_id) or {}
-        messages.extend(list(out.get("messages") or []))
+                out = self._client.poll_remote_signaling(self.session_id) or {}
+                messages.extend(list(out.get("messages") or []))
         return messages
 
     def post_media(self, body: dict[str, Any]) -> bool:
@@ -112,13 +152,41 @@ class RemoteChannels:
 
     def poll_media(self) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
+        ws_connected = False
+        need_http_drain = True
+        if self._ws is not None:
+            ws_connected = self._ws.connected
+            if ws_connected:
+                raw_epoch = getattr(self._ws, "connect_epoch", None)
+                if type(raw_epoch) is int and raw_epoch > 0:
+                    now = time.monotonic()
+                    drained = int(getattr(self, "_drained_ws_epoch", -1))
+                    next_drain = float(getattr(self, "_next_http_media_drain_at", 0.0))
+                    need_http_drain = raw_epoch != drained or now >= next_drain
+                else:
+                    need_http_drain = False
+        if need_http_drain:
+            http_msgs: list[dict[str, Any]] = []
+            if ws_connected:
+                try:
+                    out = self._client.poll_remote_media(self.session_id) or {}
+                    http_msgs = list(out.get("messages") or [])
+                except Exception as exc:  # noqa: BLE001
+                    _log.debug("http media drain while ws connected: %s", exc)
+                else:
+                    raw_epoch = getattr(self._ws, "connect_epoch", None) if self._ws is not None else None
+                    if type(raw_epoch) is int:
+                        self._drained_ws_epoch = raw_epoch
+                    self._next_http_media_drain_at = time.monotonic() + (
+                        0.2 if http_msgs else _HTTP_MEDIA_IDLE_DRAIN_INTERVAL_S
+                    )
+            else:
+                out = self._client.poll_remote_media(self.session_id) or {}
+                http_msgs = list(out.get("messages") or [])
+            messages.extend(http_msgs)
         if self._ws is not None:
             messages.extend(self._ws.drain("media"))
-            if self._ws.connected:
-                messages.extend(self._ws.drain("command"))
-                return messages
-        out = self._client.poll_remote_media(self.session_id) or {}
-        messages.extend(list(out.get("messages") or []))
+            messages.extend(self._ws.drain("command"))
         return messages
 
     def post_device_logs(self, lines: list[str]) -> None:

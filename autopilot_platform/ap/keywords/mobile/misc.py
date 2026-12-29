@@ -543,7 +543,13 @@ def sdk_ergodic(ctx: ExecutionContext, depth="0", **_kw) -> None:
     clicked = 0
 
     def clickable_nodes():
-        root = _etree.fromstring(drv.page_source.encode("utf-8"))
+        parser = _etree.XMLParser(
+            resolve_entities=False,
+            no_network=True,
+            dtd_validation=False,
+            load_dtd=False,
+        )
+        root = _etree.fromstring(drv.page_source.encode("utf-8"), parser=parser)
         nodes = []
         for el in root.iter():
             if el.get("clickable") == "true":

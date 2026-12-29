@@ -29,6 +29,15 @@ export function toDataChannelEvent(
       v: payload.v,
     };
   }
+  if (type === "pinch") {
+    return {
+      t: "pinch",
+      x: payload.x,
+      y: payload.y,
+      scale: payload.scale,
+      duration: payload.duration,
+    };
+  }
   if (type === "key") {
     return {
       t: "key",

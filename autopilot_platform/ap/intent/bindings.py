@@ -3,10 +3,58 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
+import tempfile
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_LOCAL_BINDING_LOCKS_GUARD = threading.Lock()
+_LOCAL_BINDING_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _thread_lock_for(key: str) -> threading.RLock:
+    with _LOCAL_BINDING_LOCKS_GUARD:
+        lock = _LOCAL_BINDING_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOCAL_BINDING_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _binding_lock(path: Path, *, timeout: float = 10.0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(".lock")
+    tlock = _thread_lock_for(str(lock_path.resolve()))
+    with tlock:
+        try:
+            from ..runtime.file_lock import exclusive_file_lock
+        except ImportError:
+            yield
+            return
+        with exclusive_file_lock(str(lock_path), timeout=timeout):
+            yield
+
+
+def intent_signature(action: str, target: str, value: str, text: str, channel: str) -> str:
+    """Stable identity of the instruction, independent of its step number."""
+    fields = [action.strip().lower(), target.strip(), value, text.strip(), channel.strip().lower()]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def binding_matches_intent(entry: dict[str, Any], revision: str, signature: str) -> bool:
+    if str(entry.get("revision_id") or "") != revision:
+        return False
+    existing = entry.get("intent_signature")
+    if existing:
+        return existing == signature
+    # Imported OpenAPI and human-reviewed bindings may predate instruction fingerprints.
+    return entry.get("resolver") in {"manual", "openapi_import"}
 
 
 def binding_path(project_dir: str | Path, logical_case_id: str) -> Path:
@@ -36,10 +84,13 @@ def load_binding(project_dir: str | Path, logical_case_id: str) -> dict[str, Any
     data.setdefault("steps", {})
     if not isinstance(data["steps"], dict):
         data["steps"] = {}
+    for entry in data["steps"].values():
+        if isinstance(entry, dict):
+            entry.setdefault("revision_id", str(data.get("revision_id") or ""))
     return data
 
 
-def save_binding(project_dir: str | Path, doc: dict[str, Any]) -> Path:
+def _save_binding_unlocked(project_dir: str | Path, doc: dict[str, Any]) -> Path:
     lid = str(doc.get("logical_case_id") or "").strip()
     path = binding_path(project_dir, lid)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,10 +98,23 @@ def save_binding(project_dir: str | Path, doc: dict[str, Any]) -> Path:
         "schema_version": "1.0",
         "logical_case_id": lid,
         "revision_id": str(doc.get("revision_id") or ""),
-        "steps": doc.get("steps") if isinstance(doc.get("steps"), dict) else {},
+        "steps": doc["steps"],
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
+    try:
+        with temp:
+            json.dump(payload, temp, ensure_ascii=False, indent=2)
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
     return path
+
+
+def save_binding(project_dir: str | Path, doc: dict[str, Any]) -> Path:
+    lid = str(doc.get("logical_case_id") or "").strip()
+    path = binding_path(project_dir, lid)
+    with _binding_lock(path):
+        return _save_binding_unlocked(project_dir, doc)
 
 
 def _snapshot_step(prev: dict[str, Any]) -> dict[str, Any] | None:
@@ -65,7 +129,7 @@ def _snapshot_step(prev: dict[str, Any]) -> dict[str, Any] | None:
         "heal_count": prev.get("heal_count"),
         "updated_at": prev.get("updated_at"),
     }
-    for key in ("channel", "method", "path", "assert", "follow_ups"):
+    for key in ("channel", "method", "path", "assert", "follow_ups", "revision_id", "intent_signature"):
         if key in prev:
             snap[key] = copy.deepcopy(prev.get(key))
     return snap
@@ -83,6 +147,7 @@ def upsert_step_binding(
     resolver: str = "heuristic",
     heal_count: int | None = None,
     revision_id: str = "",
+    signature: str = "",
     keep_previous: bool = True,
     provisional: bool = False,
     channel: str = "",
@@ -97,54 +162,65 @@ def upsert_step_binding(
     - provisional：标记为「待下一跑确认」的自愈写回
     - channel/method/path/assert/follow_ups：HTTP 通道扩展（可选）
     """
-    doc = load_binding(project_dir, logical_case_id)
-    if revision_id:
-        doc["revision_id"] = revision_id
-    steps = doc.setdefault("steps", {})
-    prev = steps.get(intent_id) if isinstance(steps.get(intent_id), dict) else {}
-    entry: dict[str, Any] = {
-        "platform": platform,
-        "keyword_id": keyword_id,
-        "params": dict(params or {}),
-        "candidates": list(candidates if candidates is not None else prev.get("candidates") or []),
-        "resolver": resolver,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "heal_count": int(
-            heal_count if heal_count is not None else prev.get("heal_count") or 0
-        ),
-        # 自愈写回时清零连续成功；否则保留（由 note_step_run 累加）
-        "success_streak": (
-            0
-            if provisional
-            else int(prev.get("success_streak") or 0)
-        ),
-    }
-    ch = (channel or str(prev.get("channel") or "")).strip().lower()
-    if ch in ("ui", "http", "auto"):
-        entry["channel"] = ch
-    meth = (method or str(prev.get("method") or "")).strip().upper()
-    if meth:
-        entry["method"] = meth
-    pth = (path or str(prev.get("path") or "")).strip()
-    if pth:
-        entry["path"] = pth
-    a_spec = assert_spec if assert_spec is not None else prev.get("assert")
-    if isinstance(a_spec, dict) and a_spec:
-        entry["assert"] = dict(a_spec)
-    fups = follow_ups if follow_ups is not None else prev.get("follow_ups")
-    if isinstance(fups, list) and fups:
-        entry["follow_ups"] = list(fups)
-    if provisional:
-        entry["provisional"] = True
-    if keep_previous:
-        snap = _snapshot_step(prev) if prev else None
-        if snap:
-            entry["previous"] = snap
-        elif isinstance(prev.get("previous"), dict):
-            entry["previous"] = prev["previous"]
-    steps[intent_id] = entry
-    save_binding(project_dir, doc)
-    return entry
+    bpath = binding_path(project_dir, logical_case_id)
+    with _binding_lock(bpath):
+        doc = load_binding(project_dir, logical_case_id)
+        if revision_id:
+            doc["revision_id"] = revision_id
+        steps = doc.setdefault("steps", {})
+        prev = steps.get(intent_id) if isinstance(steps.get(intent_id), dict) else {}
+        if prev and (str(prev.get("revision_id") or "") != revision_id or
+                     (signature and prev.get("intent_signature") not in (None, "", signature))):
+            prev = {}
+        entry: dict[str, Any] = {
+            "revision_id": revision_id,
+            "intent_signature": (
+                signature
+                if signature or resolver in {"manual", "openapi_import"}
+                else str(prev.get("intent_signature") or "")
+            ),
+            "platform": platform,
+            "keyword_id": keyword_id,
+            "params": dict(params or {}),
+            "candidates": list(candidates if candidates is not None else prev.get("candidates") or []),
+            "resolver": resolver,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "heal_count": int(
+                heal_count if heal_count is not None else prev.get("heal_count") or 0
+            ),
+            # 自愈写回时清零连续成功；否则保留（由 note_step_run 累加）
+            "success_streak": (
+                0
+                if provisional
+                else int(prev.get("success_streak") or 0)
+            ),
+        }
+        ch = (channel or str(prev.get("channel") or "")).strip().lower()
+        if ch in ("ui", "http", "auto"):
+            entry["channel"] = ch
+        meth = (method or str(prev.get("method") or "")).strip().upper()
+        if meth:
+            entry["method"] = meth
+        pth = (path or str(prev.get("path") or "")).strip()
+        if pth:
+            entry["path"] = pth
+        a_spec = assert_spec if assert_spec is not None else prev.get("assert")
+        if isinstance(a_spec, dict) and a_spec:
+            entry["assert"] = dict(a_spec)
+        fups = follow_ups if follow_ups is not None else prev.get("follow_ups")
+        if isinstance(fups, list) and fups:
+            entry["follow_ups"] = list(fups)
+        if provisional:
+            entry["provisional"] = True
+        if keep_previous:
+            snap = _snapshot_step(prev) if prev else None
+            if snap:
+                entry["previous"] = snap
+            elif isinstance(prev.get("previous"), dict):
+                entry["previous"] = prev["previous"]
+        steps[intent_id] = entry
+        _save_binding_unlocked(project_dir, doc)
+        return entry
 
 
 def confirm_step_binding(
@@ -153,20 +229,22 @@ def confirm_step_binding(
     intent_id: str,
 ) -> dict[str, Any] | None:
     """缓存命中成功：清除 provisional，固化当前 Binding。"""
-    doc = load_binding(project_dir, logical_case_id)
-    steps = doc.get("steps") if isinstance(doc.get("steps"), dict) else {}
-    cur = steps.get(intent_id)
-    if not isinstance(cur, dict):
-        return None
-    if not cur.get("provisional"):
+    bpath = binding_path(project_dir, logical_case_id)
+    with _binding_lock(bpath):
+        doc = load_binding(project_dir, logical_case_id)
+        steps = doc["steps"]
+        cur = steps.get(intent_id)
+        if not isinstance(cur, dict):
+            return None
+        if not cur.get("provisional"):
+            return cur
+        cur = dict(cur)
+        cur.pop("provisional", None)
+        cur["confirmed_at"] = datetime.now(timezone.utc).isoformat()
+        steps[intent_id] = cur
+        doc["steps"] = steps
+        _save_binding_unlocked(project_dir, doc)
         return cur
-    cur = dict(cur)
-    cur.pop("provisional", None)
-    cur["confirmed_at"] = datetime.now(timezone.utc).isoformat()
-    steps[intent_id] = cur
-    doc["steps"] = steps
-    save_binding(project_dir, doc)
-    return cur
 
 
 def note_step_run(
@@ -176,28 +254,33 @@ def note_step_run(
     *,
     success: bool,
     healed: bool = False,
+    signature: str = "",
 ) -> int:
     """更新 Binding.success_streak：成功且未 heal 则 +1，否则清零。返回最新 streak。"""
     lid = (logical_case_id or "").strip()
     iid = (intent_id or "").strip()
     if not lid or not iid:
         return 0
-    doc = load_binding(project_dir, lid)
-    steps = doc.get("steps") if isinstance(doc.get("steps"), dict) else {}
-    cur = steps.get(iid)
-    if not isinstance(cur, dict):
-        return 0
-    cur = dict(cur)
-    if success and not healed:
-        streak = int(cur.get("success_streak") or 0) + 1
-    else:
-        streak = 0
-    cur["success_streak"] = streak
-    cur["updated_at"] = datetime.now(timezone.utc).isoformat()
-    steps[iid] = cur
-    doc["steps"] = steps
-    save_binding(project_dir, doc)
-    return streak
+    bpath = binding_path(project_dir, lid)
+    with _binding_lock(bpath):
+        doc = load_binding(project_dir, lid)
+        steps = doc["steps"]
+        cur = steps.get(iid)
+        if not isinstance(cur, dict):
+            return 0
+        cur = dict(cur)
+        if success and signature:
+            cur["intent_signature"] = signature
+        if success and not healed:
+            streak = int(cur.get("success_streak") or 0) + 1
+        else:
+            streak = 0
+        cur["success_streak"] = streak
+        cur["updated_at"] = datetime.now(timezone.utc).isoformat()
+        steps[iid] = cur
+        doc["steps"] = steps
+        _save_binding_unlocked(project_dir, doc)
+        return streak
 
 
 def list_stable_bindings(
@@ -218,7 +301,7 @@ def list_stable_bindings(
         except (OSError, TypeError, ValueError):
             continue
         lid = str(doc.get("logical_case_id") or path.stem).strip()
-        steps = doc.get("steps") if isinstance(doc.get("steps"), dict) else {}
+        steps = doc["steps"]
         for iid, entry in steps.items():
             if not isinstance(entry, dict):
                 continue
@@ -247,35 +330,37 @@ def rollback_step_binding(
     reason: str = "",
 ) -> dict[str, Any] | None:
     """误愈回滚：若存在 previous，恢复并标记 rolled_back。"""
-    doc = load_binding(project_dir, logical_case_id)
-    steps = doc.get("steps") if isinstance(doc.get("steps"), dict) else {}
-    cur = steps.get(intent_id)
-    if not isinstance(cur, dict):
-        return None
-    prev = cur.get("previous")
-    if not isinstance(prev, dict) or not prev.get("keyword_id"):
-        return None
-    restored = {
-        "platform": prev.get("platform") or cur.get("platform") or "",
-        "keyword_id": prev["keyword_id"],
-        "params": copy.deepcopy(prev.get("params") or {}),
-        "candidates": copy.deepcopy(prev.get("candidates") or []),
-        "resolver": prev.get("resolver") or "heuristic",
-        "heal_count": int(prev.get("heal_count") or 0),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "rolled_back_at": datetime.now(timezone.utc).isoformat(),
-        "rollback_reason": (reason or "")[:240],
-        "previous": _snapshot_step(cur),
-    }
-    for key in ("channel", "method", "path", "assert", "follow_ups"):
-        if key in prev:
-            restored[key] = copy.deepcopy(prev.get(key))
-        elif key in cur and key == "channel":
-            restored[key] = cur.get(key)
-    steps[intent_id] = restored
-    doc["steps"] = steps
-    save_binding(project_dir, doc)
-    return restored
+    bpath = binding_path(project_dir, logical_case_id)
+    with _binding_lock(bpath):
+        doc = load_binding(project_dir, logical_case_id)
+        steps = doc["steps"]
+        cur = steps.get(intent_id)
+        if not isinstance(cur, dict):
+            return None
+        prev = cur.get("previous")
+        if not isinstance(prev, dict) or not prev.get("keyword_id"):
+            return None
+        restored = {
+            "platform": prev.get("platform") or cur.get("platform") or "",
+            "keyword_id": prev["keyword_id"],
+            "params": copy.deepcopy(prev.get("params") or {}),
+            "candidates": copy.deepcopy(prev.get("candidates") or []),
+            "resolver": prev.get("resolver") or "heuristic",
+            "heal_count": int(prev.get("heal_count") or 0),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "rolled_back_at": datetime.now(timezone.utc).isoformat(),
+            "rollback_reason": (reason or "")[:240],
+            "previous": _snapshot_step(cur),
+        }
+        for key in ("channel", "method", "path", "assert", "follow_ups", "revision_id", "intent_signature"):
+            if key in prev:
+                restored[key] = copy.deepcopy(prev.get(key))
+            elif key in cur and key == "channel":
+                restored[key] = cur.get(key)
+        steps[intent_id] = restored
+        doc["steps"] = steps
+        _save_binding_unlocked(project_dir, doc)
+        return restored
 
 
 def ensure_empty_binding(
@@ -284,7 +369,9 @@ def ensure_empty_binding(
     *,
     revision_id: str = "",
 ) -> Path:
-    doc = load_binding(project_dir, logical_case_id)
-    if revision_id:
-        doc["revision_id"] = revision_id
-    return save_binding(project_dir, doc)
+    bpath = binding_path(project_dir, logical_case_id)
+    with _binding_lock(bpath):
+        doc = load_binding(project_dir, logical_case_id)
+        if revision_id:
+            doc["revision_id"] = revision_id
+        return _save_binding_unlocked(project_dir, doc)

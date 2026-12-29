@@ -198,8 +198,8 @@ def _spawn_screenshot_stream(udid: str, port: int) -> subprocess.Popen:
     cmd = [str(exe), "--udid", udid, "screenshot", "--stream", "--port", str(port)]
     env = {**os.environ, **AGENT_ENV}
     kwargs: dict[str, Any] = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
         "env": env,
     }
     if os.name == "nt":
@@ -249,10 +249,19 @@ def _record_mjpeg_to_mp4(
                 buffer += chunk
                 while True:
                     start = buffer.find(b"\xff\xd8")
-                    end = buffer.find(b"\xff\xd9")
-                    if start == -1 or end == -1 or end <= start:
+                    if start == -1:
+                        if len(buffer) > 4_000_000:
+                            buffer = buffer[-2:]
                         break
-                    jpg = buffer[start : end + 2]
+                    if start > 0:
+                        buffer = buffer[start:]
+                        start = 0
+                    end = buffer.find(b"\xff\xd9", 2)
+                    if end == -1:
+                        if len(buffer) > 16_000_000:
+                            buffer = b""
+                        break
+                    jpg = buffer[: end + 2]
                     buffer = buffer[end + 2 :]
                     frame = cv2.imdecode(
                         np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR
@@ -329,9 +338,8 @@ def start_ios_screen_record(
     if not udid:
         raise RuntimeError("缺少设备 UDID，iOS 屏幕录像关键字不可用")
 
-    prev = _SESSIONS.pop(udid, None)
-    if prev is not None:
-        stop_ios_screen_record(udid, ignore_missing=True)
+    if udid in _SESSIONS:
+        stop_ios_screen_record(udid, ignore_missing=True, require_output=False)
 
     info_p, wda_p, mjpeg_p = _resolve_session_ports(
         info_port=info_port,
@@ -410,6 +418,7 @@ def stop_ios_screen_record(
     *,
     ignore_missing: bool = False,
     join_timeout: float = 6.0,
+    require_output: bool = True,
 ) -> str:
     """停止录屏，返回 mp4 路径。复用 WDA MJPEG 时不杀 WDA/转发进程。"""
     udid = (udid or "").strip()
@@ -437,5 +446,7 @@ def stop_ios_screen_record(
 
     path = sess.path
     if not path or not os.path.isfile(path) or os.path.getsize(path) <= 0:
+        if not require_output:
+            return ""
         raise RuntimeError(f"iOS 屏幕录像未生成有效文件: {path or '(empty)'}")
     return path

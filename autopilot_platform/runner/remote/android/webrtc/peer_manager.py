@@ -32,7 +32,7 @@ import importlib
 import json
 import logging
 import threading
-from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, NamedTuple, NoReturn, Optional, Tuple
 
 from autopilot_platform.runner.remote.android.scrcpyconst import EVENT_H264
 
@@ -84,8 +84,12 @@ def _has_parameter_sets(annexb: bytes) -> bool:
     return False
 
 
-def _aiortc_missing(*_args: Any, **_kwargs: Any) -> Any:
-    raise RuntimeError("aiortc not installed")
+def _aiortc_missing(*_args: Any, **_kwargs: Any) -> NoReturn:
+    raise RuntimeError(
+        "aiortc unavailable: 无法加载执行节点的 Android WebRTC 依赖。"
+        '请在 Runner 的 Python 环境和 Autopilot-Platform 根目录执行 python -m pip install -e ".[runner_remote]"，'
+        "重启 Runner 后重新连接。"
+    )
 
 
 # 显式声明为 Any：aiortc 属 runner_remote extra，未安装时 IDE 不应把这些名字
@@ -121,7 +125,7 @@ class PeerSession:
         ice_servers: list[dict[str, Any]] | None = None,
     ) -> None:
         if not _AIORTC_OK:
-            raise RuntimeError("aiortc not installed")
+            _aiortc_missing()
         self.sid = sid
         self.runner = runner
         rtc_ice_servers = [
@@ -215,19 +219,34 @@ class PeerSession:
         if saved.on_input_open is not None and self.input_channel_ready():
             saved.on_input_open()
 
-    def send_adb(self, payload: dict[str, Any]) -> bool:
-        channel = self.adb_channel
+    def _send_on_channel(self, channel: Any, payload: dict[str, Any]) -> bool:
         if channel is None or getattr(channel, "readyState", "") != "open":
             return False
-        channel.send(json.dumps(payload, ensure_ascii=False))
+        text = json.dumps(payload, ensure_ascii=False)
+
+        def _do_send() -> None:
+            if getattr(channel, "readyState", "") != "open":
+                return
+            try:
+                channel.send(text)
+            except (RuntimeError, ValueError, OSError, AttributeError) as exc:
+                _log.debug("[%s] DataChannel send error: %s", self.sid, exc)
+
+        call_soon = getattr(self.runner, "call_soon", None)
+        if callable(call_soon):
+            try:
+                call_soon(_do_send)
+                return True
+            except RuntimeError:
+                return False
+        _do_send()
         return True
 
+    def send_adb(self, payload: dict[str, Any]) -> bool:
+        return self._send_on_channel(self.adb_channel, payload)
+
     def send_input(self, payload: dict[str, Any]) -> bool:
-        channel = self.input_channel
-        if channel is None or getattr(channel, "readyState", "") != "open":
-            return False
-        channel.send(json.dumps(payload, ensure_ascii=False))
-        return True
+        return self._send_on_channel(self.input_channel, payload)
 
     # ----- async core -----
     async def _setup_tracks_and_channels(self, *, readonly: bool = False) -> None:
@@ -532,6 +551,30 @@ class PeerManager:
             self._runner = get_runner()
         return self._runner
 
+    def _in_runner_loop(self) -> bool:
+        runner = self.runner()
+        checker = getattr(runner, "is_loop_thread", None)
+        if callable(checker):
+            return bool(checker())
+        runner_thread = getattr(runner, "_thread", None)
+        if runner_thread is not None and threading.current_thread() is runner_thread:
+            return True
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        runner_loop = getattr(runner, "_loop", None)
+        return runner_loop is not None and running is runner_loop
+
+    @staticmethod
+    def _consume_task_error(task: "asyncio.Task[Any]") -> None:
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
+        if exc is not None:
+            _log.warning("async peer task error: %s", exc)
+
     def get_or_create(
         self,
         sid: str,
@@ -540,22 +583,29 @@ class PeerManager:
         ice_servers: list[dict[str, Any]] | None = None,
     ) -> PeerSession:
         if not _AIORTC_OK:
-            raise RuntimeError("aiortc not installed; install requirements-webrtc.txt")
+            _aiortc_missing()
         if not device_id:
             raise ValueError("device_id required")
         key = (sid, device_id)
         with self._lock:
             sess = self._sessions.get(key)
-            if sess is None:
-                # PeerSession constructs an RTCPeerConnection, which needs the
-                # asyncio loop in the runner thread.
-                sess = self.runner().run_sync(
-                    self._make_session(sid, ice_servers),
-                    timeout=30.0,
-                )
-                sess.device_id = device_id
-                self._sessions[key] = sess
-            return sess
+            if sess is not None:
+                return sess
+        # PeerSession constructs an RTCPeerConnection, which needs the
+        # asyncio loop in the runner thread. Never hold self._lock across
+        # run_sync() to avoid AB-BA deadlocks with loop-thread callbacks.
+        new_sess = self.runner().run_sync(
+            self._make_session(sid, ice_servers),
+            timeout=30.0,
+        )
+        new_sess.device_id = device_id
+        with self._lock:
+            existing = self._sessions.get(key)
+            if existing is None:
+                self._sessions[key] = new_sess
+                return new_sess
+        self._teardown(new_sess)
+        return existing
 
     async def _make_session(
         self,
@@ -671,9 +721,14 @@ class PeerManager:
             if sess is None:
                 continue
             if enabled and on_target_bps is not None:
-                self.runner().run_sync(sess.enable_adaptive_bitrate(initial_bps, on_target_bps))
+                coro = sess.enable_adaptive_bitrate(initial_bps, on_target_bps)
             else:
-                self.runner().run_sync(sess.disable_adaptive_bitrate())
+                coro = sess.disable_adaptive_bitrate()
+            if self._in_runner_loop():
+                task = asyncio.get_running_loop().create_task(coro)
+                task.add_done_callback(self._consume_task_error)
+            else:
+                self.runner().run_sync(coro)
             count += 1
         return count
 
@@ -711,9 +766,25 @@ class PeerManager:
 
     def _teardown(self, sess: PeerSession) -> None:
         sess.detach_video_source()
+        coro = sess.close()
         try:
-            self.runner().run_sync(sess.close(), timeout=5)
+            if self._in_runner_loop():
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is not None and running.is_running():
+                    task = running.create_task(coro)
+                    task.add_done_callback(self._consume_task_error)
+                    return
+                self.runner().submit(coro)
+                return
+            self.runner().run_sync(coro, timeout=5)
         except (RuntimeError, TimeoutError, asyncio.CancelledError) as exc:
+            try:
+                coro.close()
+            except RuntimeError:
+                pass
             _log.warning("[%s/%s] close error: %s", sess.sid, sess.device_id, exc)
 
     def close_all(self) -> None:

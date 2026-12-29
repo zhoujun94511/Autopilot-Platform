@@ -51,7 +51,6 @@ def test_device_log_bus_replay_and_wait():
     from autopilot_platform.platform.services.remote import device_log_bus
 
     sid = "sess-bus-1"
-    device_log_bus.drop(sid)
     device_log_bus.append(sid, ["line-a", "line-b"])
     cursor, snapshot = device_log_bus.subscribe(sid)
     assert snapshot[-2:] == ["line-a", "line-b"]
@@ -61,6 +60,8 @@ def test_device_log_bus_replay_and_wait():
     assert nxt > cursor
     assert device_log_bus.unsubscribe(sid) == 0
     device_log_bus.drop(sid)
+    assert device_log_bus.append(sid, ["line-after-drop"]) == 0
+    assert device_log_bus.is_closed(sid) is True
 
 
 def test_device_log_stream_token_and_sse_isolated_from_media(client: TestClient):

@@ -9,7 +9,7 @@ from typing import Any
 
 from ...runtime.paths import safe_path_under_project
 from ..context import ExecutionContext
-from ..registry import KeywordError, keyword
+from ..registry import KeywordError, keyword, python_dependency
 
 
 def _project_root_from_ctx(ctx: ExecutionContext) -> str:
@@ -129,13 +129,8 @@ def json_assert_schema(
     **_kw: Any,
 ) -> dict:
     """用 JSON Schema 校验报文；依赖可选包 jsonschema。"""
-    try:
-        # noinspection PyPackageRequirements
+    with python_dependency("JSON Schema 校验", "jsonschema", "jsonschema"):
         import jsonschema  # 延迟：主依赖已列；未装时关键字给出明确提示
-    except ImportError as exc:
-        raise KeywordError(
-            "json_assert_schema 需要安装 jsonschema：pip install jsonschema"
-        ) from exc
 
     body = json_text
     if body in (None, ""):

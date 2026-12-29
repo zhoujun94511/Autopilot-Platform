@@ -126,7 +126,7 @@ describe("connectRemoteTransport", () => {
     expect(sock.sent.length).toBe(2);
   });
 
-  it("does not close CONNECTING socket on ready timeout", () => {
+  it("closes CONNECTING socket on ready timeout so it does not leak", () => {
     vi.useFakeTimers();
     vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
     const states: string[] = [];
@@ -138,7 +138,7 @@ describe("connectRemoteTransport", () => {
     expect(sock.readyState).toBe(FakeWebSocket.CONNECTING);
     vi.advanceTimersByTime(8000);
     expect(states).toContain("fallback");
-    expect(sock.readyState).toBe(FakeWebSocket.CONNECTING);
+    expect(sock.readyState).toBe(3);
   });
 
   it("schedules reconnect after socket close", () => {

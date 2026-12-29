@@ -51,19 +51,18 @@ def _persist_turn(db: Session, session: DesignChatSessionRow, *, user_text: str,
     return _msg_out(u), _msg_out(a)
 
 def send_message(db: Session, body: ChatMessageIn, auth: AuthContext) -> dict[str, Any]:
-    _ = auth
     session = get_session(db, body.session_id)
     text = (body.message or '').strip()
     if not text:
         raise ValueError('message 不能为空')
+    call_kwargs = _resolve_call_kwargs(body, auth=auth)
+    model = _resolve_model_name(body, auth=auth)
     billing_project_id, billing_org_id = _fill_scope(session.project_id or '', project_org_id(db, session.project_id or ''))
     scope_token = ai_usage.set_ai_billing_scope(project_id=billing_project_id, org_id=billing_org_id)
     try:
         want_knowledge = bool(body.use_knowledge) and bool(session.project_id)
         messages = _build_messages(db, session, text, use_knowledge=want_knowledge)
         from autopilot_platform.platform.ai import ai_client  # 延迟：HTTP LLM 客户端
-        call_kwargs = _resolve_call_kwargs(body)
-        model = _resolve_model_name(body)
         try:
             reply = ai_client.chat_completions(messages, **call_kwargs)
         except Exception as exc:

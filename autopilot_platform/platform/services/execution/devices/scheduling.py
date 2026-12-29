@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import timezone
+from collections.abc import Collection
+from datetime import datetime, timezone
+from typing import Any
 
 # noinspection PyPackageRequirements
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 # noinspection PyPackageRequirements
 from sqlalchemy.orm import Session, selectinload
 
@@ -20,6 +22,7 @@ from ....core import api_messages as msg
 from ....core.list_page import slice_page
 from ....core.models import DeviceRow, JobRow, utcnow, db_get
 from ...shared import BEST_EFFORT_ERRS, is_online
+from ..job_claims import cancellation_ack_pending, cancellation_lease_cutoff
 from ..resources.pools import device_allowed_for_project
 
 
@@ -31,6 +34,12 @@ def _remaining_seconds(expires_at, now) -> int:
     if now.tzinfo is None and expires_at.tzinfo is not None:
         now = now.replace(tzinfo=timezone.utc)
     return max(0, int((expires_at - now).total_seconds()))
+
+
+def _is_not_expired(expires_at: datetime | None, now: datetime) -> bool:
+    if expires_at is None:
+        return True
+    return _remaining_seconds(expires_at, now) > 0
 
 
 # 人工预占原因标签（前端预设；写入 reason 前缀，便于摘要与日后远控旁路对齐）
@@ -87,6 +96,86 @@ def _clear_multi_runner_note(device: DeviceRow) -> None:
         device.health_note = ""
 
 
+def _runner_security_domain(runner) -> tuple[str, str]:
+    """多租户设备安全域：(org_id, private_owner_user_id)。跨组织或跨私有 IDE 互不冲突、不泄 runner_id。"""
+    if runner is None:
+        return ("", "")
+    from ...remote.policy import runner_is_private
+
+    oid = (getattr(runner, "org_id", None) or "").strip()
+    owner = (
+        (getattr(runner, "owner_user_id", None) or "").strip()
+        if runner_is_private(runner)
+        else ""
+    )
+    return (oid, owner)
+
+
+def _item_security_domain(item: dict) -> tuple[str, str]:
+    """看板/列表字典对应的安全域，与 ``_runner_security_domain`` 严格同构。"""
+    oid = str(item.get("runner_org_id") or "").strip()
+    src = (
+        str(item.get("registration_source") or "platform").strip().lower()
+        or "platform"
+    )
+    raw_owner = str(item.get("owner_user_id") or "").strip()
+    owner = raw_owner if (src == "ide" and raw_owner) else ""
+    return (oid, owner)
+
+
+def _active_device_hold(
+    db: Session,
+    device: DeviceRow,
+    *,
+    now: datetime | None = None,
+) -> tuple[str, str, Any]:
+    """返回设备当前生效的排他占用：(kind, ref_id, reservation_row_or_none)。
+
+    kind ∈ {"job", "remote", "reservation", ""}。不触发 commit，可在事务中途安全调用。
+    """
+    from ....core.models import DeviceRemoteSessionRow, DeviceReservationRow
+
+    cur = now or utcnow()
+    jid = (device.busy_job_id or "").strip()
+    if jid:
+        return ("job", jid, None)
+
+    active_res = None
+    for res_row in db.scalars(
+        select(DeviceReservationRow)
+        .where(
+            DeviceReservationRow.device_id == device.id,
+            DeviceReservationRow.status == "active",
+        )
+        .order_by(DeviceReservationRow.start_at.desc())
+    ).all():
+        if _is_not_expired(res_row.expires_at, cur):
+            active_res = res_row
+            break
+
+    for remote_row in db.scalars(
+        select(DeviceRemoteSessionRow).where(
+            DeviceRemoteSessionRow.device_id == device.id,
+            DeviceRemoteSessionRow.status.in_(("pending", "ready", "connected")),
+        )
+    ).all():
+        if _is_not_expired(remote_row.expires_at, cur):
+            return ("remote", str(remote_row.id), active_res)
+
+    if active_res is not None:
+        return ("reservation", str(active_res.id), active_res)
+
+    rid = (device.reservation_id or "").strip()
+    if rid:
+        linked = db_get(db, DeviceReservationRow, rid)
+        if linked is None:
+            return ("reservation", rid, None)
+        if linked.status == "active" and _is_not_expired(linked.expires_at, cur):
+            return ("reservation", str(linked.id), linked)
+
+    return ("", "", None)
+
+
 def reconcile_multi_runner_udids(
     db: Session,
     *,
@@ -94,67 +183,111 @@ def reconcile_multi_runner_udids(
     seen_udids: set[str],
     now=None,
 ) -> None:
-    """多 Runner 同 UDID 在线冲突调和。
+    """同一安全域（组织 / 私有 IDE owner）内多 Runner 同 UDID 在线冲突调和。
 
     策略（稳定优先，避免 last-heartbeat 抖动夺权）：
-    - 仅一台在线挂载 → 清除 conflict 标记（恢复为可调度语义由本机上报 state 决定）
-    - 多台在线且某台已 busy → 忙的一侧保持；其余标 conflict
-    - 多台在线且皆空闲 → ``runner_id`` 字典序最小者为 primary，其余 conflict
+    - 不同组织或不同私有 IDE 互不干扰，避免模拟器默认 UDID / 伪造 UDID 跨租户 DoS 或泄露节点名
+    - 同域内仅一台在线挂载 → 清除 conflict 标记（恢复为可调度语义由本机上报 state 决定）
+    - 同域内多台在线且某台已 busy / 预占 / 远控中 → 占用侧保持；其余标 conflict
+    - 同域内多台在线且皆空闲 → ``runner_id`` 字典序最小者为 primary，其余 conflict
 
-    ``runner_id`` 为触发本次调和的心跳方（诊断用）；裁决只看全局在线 peer 集合。
+    ``runner_id`` 为触发本次调和的心跳方（诊断用）；裁决只看同安全域在线 peer 集合。
     """
     if not seen_udids:
         return
     # 心跳方 id：供调试/断点；primary 裁决不依赖「谁先到」
     _heartbeat_runner_id = (runner_id or "").strip()
     now = now or utcnow()
-    for uid in seen_udids:
-        peers = list(
-            db.scalars(
-                select(DeviceRow)
-                .where(DeviceRow.udid == uid)
-                .options(selectinload(DeviceRow.runner))
-            ).all()
-        )
-        online = [
-            d
-            for d in peers
-            if d.runner is not None and is_online(d.runner.last_heartbeat_at, now=now)
-        ]
-        if len(online) <= 1:
-            for d in online:
-                if (d.state or "").strip().lower() == DEVICE_STATE_CONFLICT:
-                    d.state = DEVICE_STATE_READY
-                    _clear_multi_runner_note(d)
-                    d.updated_at = now
-            continue
+    hold_priority = {"job": 0, "remote": 1, "reservation": 2}
+    ordered_udids = sorted(seen_udids)
+    all_peers = list(
+        db.scalars(
+            select(DeviceRow)
+            .where(DeviceRow.udid.in_(ordered_udids))
+            .options(selectinload(DeviceRow.runner))
+        ).all()
+    )
+    peers_by_udid: dict[str, list[DeviceRow]] = {}
+    for d in all_peers:
+        peers_by_udid.setdefault(d.udid, []).append(d)
+    for uid in ordered_udids:
+        peers = peers_by_udid.get(uid, [])
+        by_domain_all: dict[tuple[str, str], list[DeviceRow]] = {}
+        for d in peers:
+            if d.runner is not None:
+                by_domain_all.setdefault(_runner_security_domain(d.runner), []).append(d)
 
-        busy = next((d for d in online if (d.busy_job_id or "").strip()), None)
-        if busy is not None:
-            primary_id = busy.runner_id
-            reason = (
-                f"multi-runner conflict: UDID also online on {primary_id} "
-                f"(busy_job={busy.busy_job_id}); not schedulable here"
-                f" (heartbeat={_heartbeat_runner_id})"
-            )
-        else:
-            primary_id = min(d.runner_id for d in online)
-            reason = (
-                f"multi-runner conflict: UDID also online on {primary_id}; "
-                f"primary wins until the other runner goes offline"
-                f" (heartbeat={_heartbeat_runner_id})"
-            )
-
-        for d in online:
-            if d.runner_id == primary_id:
-                if (d.state or "").strip().lower() == DEVICE_STATE_CONFLICT:
-                    d.state = DEVICE_STATE_READY
-                    _clear_multi_runner_note(d)
-                    d.updated_at = now
+        for domain_peers in by_domain_all.values():
+            online = [
+                d
+                for d in domain_peers
+                if d.runner is not None and is_online(d.runner.last_heartbeat_at, now=now)
+            ]
+            if not online:
                 continue
-            d.state = DEVICE_STATE_CONFLICT
-            d.health_note = reason[:512]
-            d.updated_at = now
+
+            online_ids = {d.runner_id for d in online}
+            occupied: list[tuple[int, int, str, DeviceRow, str, str]] = []
+            for d in domain_peers:
+                hold_kind, hold_ref, _ = _active_device_hold(db, d, now=now)
+                if hold_kind:
+                    occupied.append(
+                        (
+                            hold_priority.get(hold_kind, 9),
+                            0 if d.runner_id in online_ids else 1,
+                            d.runner_id,
+                            d,
+                            hold_kind,
+                            hold_ref,
+                        )
+                    )
+            if occupied:
+                occupied.sort(key=lambda item: (item[0], item[1], item[2]))
+                _, _, _, holder, hold_kind, hold_ref = occupied[0]
+                primary_id = holder.runner_id
+                hold_label = (
+                    f"busy_job={hold_ref}"
+                    if hold_kind == "job"
+                    else f"{hold_kind}={hold_ref}"
+                )
+                reason = (
+                    f"multi-runner conflict: UDID also active on {primary_id} "
+                    f"({hold_label}); not schedulable here"
+                    f" (heartbeat={_heartbeat_runner_id})"
+                )
+            elif len(online) <= 1:
+                for d in online:
+                    if (d.state or "").strip().lower() == DEVICE_STATE_CONFLICT:
+                        d.state = DEVICE_STATE_READY
+                        _clear_multi_runner_note(d)
+                        d.updated_at = now
+                continue
+            else:
+                def _idle_primary_key(dev: DeviceRow) -> tuple[int, str]:
+                    st = (getattr(dev, "state", None) or "ready").strip().lower()
+                    healthy = (
+                        not bool(getattr(dev, "admin_disabled", False))
+                        and (st in DEVICE_STATES_SCHEDULABLE or st == DEVICE_STATE_CONFLICT)
+                    )
+                    return (0 if healthy else 1, dev.runner_id)
+
+                primary_id = min(online, key=_idle_primary_key).runner_id
+                reason = (
+                    f"multi-runner conflict: UDID also online on {primary_id}; "
+                    f"primary wins until the other runner goes offline"
+                    f" (heartbeat={_heartbeat_runner_id})"
+                )
+
+            for d in online:
+                if d.runner_id == primary_id:
+                    if (d.state or "").strip().lower() == DEVICE_STATE_CONFLICT:
+                        d.state = DEVICE_STATE_READY
+                        _clear_multi_runner_note(d)
+                        d.updated_at = now
+                    continue
+                d.state = DEVICE_STATE_CONFLICT
+                d.health_note = reason[:512]
+                d.updated_at = now
 
 
 def udid_exclusive_for_runner(
@@ -164,16 +297,20 @@ def udid_exclusive_for_runner(
     *,
     now=None,
 ) -> bool:
-    """该 UDID 对 runner 是否全局可独占调度。
+    """该 UDID 在当前 Runner 所属安全域内是否可独占调度。
 
-    - 其它 Runner 行已 busy → 否
-    - 其它 **在线且非 conflict** 的挂载 → 否（双主）
-    - 其它在线但已标 conflict → 允许（本侧为 primary）
+    - 同安全域其它 Runner 行已 busy / 有有效预占 / 远控会话活跃 → 否
+    - 同安全域其它 **在线且非 conflict** 的挂载 → 否（双主）
+    - 同安全域其它在线但已标 conflict 且无占用 → 允许（本侧为 primary）
     """
+    from ....core.models import RunnerRow
+
     uid = (udid or "").strip()
     if not uid:
         return False
     now = now or utcnow()
+    self_runner = db_get(db, RunnerRow, runner_id)
+    self_domain = _runner_security_domain(self_runner)
     rows = list(
         db.scalars(
             select(DeviceRow)
@@ -184,7 +321,10 @@ def udid_exclusive_for_runner(
     for d in rows:
         if d.runner_id == runner_id:
             continue
-        if (d.busy_job_id or "").strip():
+        if _runner_security_domain(d.runner) != self_domain:
+            continue
+        hold_kind, _, _ = _active_device_hold(db, d, now=now)
+        if hold_kind:
             return False
         if d.runner is None or not is_online(d.runner.last_heartbeat_at, now=now):
             continue
@@ -203,19 +343,20 @@ def _board_row_rank(item: dict) -> tuple:
 
 
 def _collapse_devices_by_udid(items: list[dict]) -> list[dict]:
-    """同一 UDID 多 Runner 在线时，看板只展示 primary 一行（调度侧仍保留全量行）。"""
+    """同一安全域内同 UDID 多 Runner 在线时，看板只展示 primary 一行（跨租户/跨私有 IDE 绝不跨组折叠）。"""
     from autopilot_platform.core.constants import DEVICE_STATE_CONFLICT
 
-    groups: dict[str, list[dict]] = {}
+    groups: dict[tuple[tuple[str, str], str], list[dict]] = {}
     for item in items:
         uid = str(item.get("udid") or "").strip()
         if not uid:
             continue
-        groups.setdefault(uid, []).append(item)
+        key = (_item_security_domain(item), uid)
+        groups.setdefault(key, []).append(item)
 
     out: list[dict] = []
-    for uid in sorted(groups.keys()):
-        peers = groups[uid]
+    for key in sorted(groups.keys(), key=lambda k: (k[1], k[0])):
+        peers = groups[key]
         primary = sorted(peers, key=_board_row_rank)[0]
         row = dict(primary)
         # 展示层容错：不把 conflict 副本和 multi-runner 告警推给用户
@@ -344,11 +485,14 @@ def _collect_tr_devices(
                 ),
                 "can_reserve": bool(
                     runner_online
+                    and not bool(getattr(d, "admin_disabled", False))
+                    and (state or "").strip().lower() in DEVICE_STATES_SCHEDULABLE
                     and auth is not None
                     and getattr(auth, "kind", "") == "user"
                     and can_user_use_device(db, auth, d)
                     and not jid
                     and reservation is None
+                    and d.id not in active_remote
                 ),
                 "busy": bool(jid or reservation),
                 "busy_kind": busy_kind,
@@ -391,8 +535,8 @@ def _collect_tr_devices(
                 ),
             }
         )
-    collapsed = _collapse_devices_by_udid(raw)
-    return _filter_devices_for_auth(db, collapsed, auth, project_id=project_id)
+    filtered = _filter_devices_for_auth(db, raw, auth, project_id=project_id)
+    return _collapse_devices_by_udid(filtered)
 
 
 def _normalize_platform_bucket(raw: str) -> str:
@@ -623,63 +767,213 @@ def device_board(
     }
 
 
-def release_device(db: Session, udid: str) -> dict:
+def _select_target_udid_rows(
+    db: Session,
+    uid: str,
+    *,
+    runner_ids: Collection[str] | None = None,
+    auth: Any = None,
+) -> list[DeviceRow]:
+    all_rows = list(
+        db.scalars(
+            select(DeviceRow)
+            .where(DeviceRow.udid == uid)
+            .options(selectinload(DeviceRow.runner))
+        ).all()
+    )
+    if not all_rows:
+        raise LookupError(msg.DEVICE_NOT_FOUND.format(udid=uid))
+    rows = all_rows
+    if runner_ids is not None:
+        allowed_rids = {str(r).strip() for r in runner_ids if str(r).strip()}
+        rows = [d for d in rows if d.runner_id in allowed_rids]
+    if auth is not None:
+        from ...remote.reservations import can_user_manage_device
+
+        ctx_org = (getattr(auth, "org_id", None) or "").strip()
+        if ctx_org:
+            rows = [
+                d
+                for d in rows
+                if str(getattr(d.runner, "org_id", "") or "").strip() == ctx_org
+            ]
+        rows = [d for d in rows if can_user_manage_device(db, auth, d)]
+    if not rows:
+        raise PermissionError("无权管理该设备")
+    return rows
+
+
+def release_device(
+    db: Session,
+    udid: str,
+    *,
+    runner_ids: Collection[str] | None = None,
+    auth: Any = None,
+) -> dict:
     """强制释放设备占用（admin 运维）。
 
-    会取消占用任务；claimed/running 的 busy 保留到 Runner complete ACK，
+    会取消目标行上的全部占用任务；claimed/running 的 busy 保留到 Runner complete ACK，
     防止旧进程仍在使用设备时被新任务领取。
     """
     uid = (udid or "").strip()
     if not uid:
         raise ValueError("udid required")
-    rows = list(db.scalars(select(DeviceRow).where(DeviceRow.udid == uid)).all())
-    if not rows:
-        raise LookupError(msg.DEVICE_NOT_FOUND.format(udid=uid))
-    prev = ""
-    for d in rows:
-        if d.busy_job_id:
-            prev = d.busy_job_id
+    rows = _select_target_udid_rows(
+        db, uid, runner_ids=runner_ids, auth=auth
+    )
+    scoped = runner_ids is not None or auth is not None
+    allowed_rids = {d.runner_id for d in rows} if scoped else None
 
-    cancelled_job_id = None
-    was_active = False
-    jid = (prev or "").strip()
-    if jid:
-        job = db_get(db, JobRow, jid)
-        if job is not None and job.status in (
-            JobStatus.PENDING.value,
-            JobStatus.CLAIMED.value,
-            JobStatus.RUNNING.value,
-        ):
-            was_active = job.status in (
-                JobStatus.CLAIMED.value,
-                JobStatus.RUNNING.value,
-            )
-            job.status = JobStatus.CANCELLED.value
-            job.error = (job.error or "") or "cancelled by device release"
-            job.updated_at = utcnow()
-            cancelled_job_id = jid
-        if not was_active:
-            for d in db.scalars(select(DeviceRow).where(DeviceRow.busy_job_id == jid)).all():
-                d.busy_job_id = None
-                d.updated_at = utcnow()
-    elif prev:
-        for d in rows:
+    busy_job_ids: list[str] = []
+    seen_jids: set[str] = set()
+    now = utcnow()
+    for d in rows:
+        raw_jid = (d.busy_job_id or "").strip()
+        if raw_jid:
+            if raw_jid not in seen_jids:
+                seen_jids.add(raw_jid)
+                busy_job_ids.append(raw_jid)
+        elif d.busy_job_id:
             d.busy_job_id = None
+            d.updated_at = now
+
+    cancelled_job_ids: list[str] = []
+    any_active = False
+    for jid in busy_job_ids:
+        job = db_get(db, JobRow, jid)
+        job_was_active = False
+        if job is not None:
+            from ..jobs.lifecycle import cancel_job
+
+            outcome = cancel_job(
+                db, jid, reason="cancelled by device release", allow_terminal=True
+            )
+            if outcome.status == JobStatus.CANCELLED:
+                cancelled_job_ids.append(jid)
+                job_was_active = not _lock_releasable_cancelled_job(db, job, utcnow())
+        if job_was_active:
+            any_active = True
+        else:
+            _clear_device_busy(db, jid, runner_ids=allowed_rids)
+            for d in rows:
+                if (d.busy_job_id or "").strip() == jid:
+                    d.busy_job_id = None
+                    d.updated_at = utcnow()
+
+    released_res_count, closed_remote_count = release_device_reservations_and_remote_sessions(
+        db, [d.id for d in rows], reason="device_released", now=utcnow()
+    )
+    for d in rows:
+        if d.reservation_id:
+            d.reservation_id = None
             d.updated_at = utcnow()
 
     db.commit()
     warning = ""
-    if was_active:
+    if any_active:
         warning = (
             "cancel signaled; device remains busy until the runner acknowledges completion"
         )
     return {
         "udid": uid,
-        "released_job_id": prev or None,
-        "cancelled_job_id": cancelled_job_id,
-        "cleared": not was_active,
+        "released_job_id": busy_job_ids[0] if busy_job_ids else None,
+        "released_job_ids": busy_job_ids,
+        "cancelled_job_id": cancelled_job_ids[0] if cancelled_job_ids else None,
+        "cancelled_job_ids": cancelled_job_ids,
+        "released_reservations": released_res_count,
+        "closed_remote_sessions": closed_remote_count,
+        "cleared": not any_active,
         "warning": warning,
     }
+
+
+def release_device_reservations_and_remote_sessions(
+    db: Session,
+    device_ids: Collection[str],
+    *,
+    reason: str = "device_released",
+    now: datetime | None = None,
+) -> tuple[int, int]:
+    """释放目标设备行上的活跃人工预占并关闭活跃远控会话（不提交事务）。"""
+    from ....core.models import (
+        DeviceRemoteParticipantRow,
+        DeviceRemoteSessionRow,
+        DeviceReservationRow,
+    )
+    from ...remote import device_log_bus
+
+    dids = [str(did).strip() for did in device_ids if str(did).strip()]
+    if not dids:
+        return 0, 0
+    cur = now or utcnow()
+    res_rows = list(
+        db.scalars(
+            select(DeviceReservationRow).where(
+                DeviceReservationRow.device_id.in_(dids),
+                DeviceReservationRow.status == "active",
+            )
+        ).all()
+    )
+    released_res = 0
+    for res_row in res_rows:
+        res_row.status = "released"
+        res_row.released_at = cur
+        released_res += 1
+
+    db.execute(
+        update(DeviceRow)
+        .where(
+            DeviceRow.id.in_(dids),
+            DeviceRow.reservation_id.is_not(None),
+        )
+        .values(reservation_id=None, updated_at=cur)
+    )
+
+    remote_rows = list(
+        db.scalars(
+            select(DeviceRemoteSessionRow).where(
+                DeviceRemoteSessionRow.device_id.in_(dids),
+                DeviceRemoteSessionRow.status.in_(("pending", "ready", "connected")),
+            )
+        ).all()
+    )
+    closed_remote = 0
+    closed_session_events: list[tuple[str, str]] = []
+    for remote_row in remote_rows:
+        remote_row.status = "closed"
+        remote_row.closed_at = cur
+        remote_row.error_message = remote_row.error_message or reason
+        parts = list(
+            db.scalars(
+                select(DeviceRemoteParticipantRow).where(
+                    DeviceRemoteParticipantRow.session_id == remote_row.id,
+                    DeviceRemoteParticipantRow.status.in_(("joining", "connected")),
+                )
+            ).all()
+        )
+        for part in parts:
+            part.status = "left"
+            part.left_at = cur
+        device_log_bus.drop(remote_row.id)
+        closed_session_events.append((str(remote_row.id), str(remote_row.error_message or reason)))
+        closed_remote += 1
+    if closed_session_events:
+        from ...remote.hub import get_remote_socket_hub
+
+        socket_hub = get_remote_socket_hub()
+        for sid, close_reason in closed_session_events:
+            socket_hub.notify_and_close_session(
+                sid,
+                {
+                    "channel": "event",
+                    "type": "event",
+                    "name": "session.closed",
+                    "request_id": "",
+                    "participant_id": "",
+                    "payload": {"status": "closed", "reason": close_reason},
+                },
+            )
+    return released_res, closed_remote
 
 
 def set_device_maintenance(
@@ -688,12 +982,14 @@ def set_device_maintenance(
     disabled: bool,
     *,
     release: bool = False,
+    runner_ids: Collection[str] | None = None,
+    auth: Any = None,
 ) -> dict:
     """设置/解除管理员维护态（admin 运维）。
 
     - True=停用：该物理设备不再参与调度（与 Runner 上报的 state 分离，心跳不覆盖）。
     - False=恢复：重新可调度。
-    对所有匹配该 UDID 的设备行统一设置（多 Runner 同挂载时保持一致）。
+    对所有匹配作用域的该 UDID 设备行统一设置（同域多 Runner 同挂载时保持一致）。
 
     ``release=True`` 且 ``disabled=True`` 时「停用即腾空」：同时中断在跑任务并释放占用
     （复用 release_device 语义）；否则停用不影响正在执行的任务。
@@ -701,18 +997,21 @@ def set_device_maintenance(
     uid = (udid or "").strip()
     if not uid:
         raise ValueError("udid required")
-    rows = list(db.scalars(select(DeviceRow).where(DeviceRow.udid == uid)).all())
-    if not rows:
-        raise LookupError(msg.DEVICE_NOT_FOUND.format(udid=uid))
+    rows = _select_target_udid_rows(
+        db, uid, runner_ids=runner_ids, auth=auth
+    )
     now = utcnow()
     for d in rows:
         d.admin_disabled = bool(disabled)
         d.updated_at = now
     released: dict | None = None
     if disabled and release:
-        # release_device 会 select 同 UDID 行（identity map 命中上面已改的对象），
-        # 中断在跑任务并 commit，一并持久化 admin_disabled。
-        released = release_device(db, uid)
+        scoped_rids = (
+            [d.runner_id for d in rows]
+            if (runner_ids is not None or auth is not None)
+            else None
+        )
+        released = release_device(db, uid, runner_ids=scoped_rids)
     else:
         db.commit()
     return {
@@ -723,11 +1022,43 @@ def set_device_maintenance(
     }
 
 
-def _clear_device_busy(db: Session, job_id: str) -> None:
-    rows = db.scalars(select(DeviceRow).where(DeviceRow.busy_job_id == job_id)).all()
-    for d in rows:
-        d.busy_job_id = None
-        d.updated_at = utcnow()
+def _clear_device_busy(
+    db: Session,
+    job_id: str,
+    *,
+    runner_ids: Collection[str] | None = None,
+) -> None:
+    stmt = update(DeviceRow).where(DeviceRow.busy_job_id == job_id)
+    if runner_ids is not None:
+        rids = [str(r).strip() for r in runner_ids if str(r).strip()]
+        if not rids:
+            return
+        stmt = stmt.where(DeviceRow.runner_id.in_(rids))
+    db.execute(stmt.values(busy_job_id=None, updated_at=utcnow()))
+
+
+def _lock_releasable_cancelled_job(db: Session, job: JobRow, now: datetime) -> bool:
+    if cancellation_ack_pending(job, now):
+        return False
+    # Recheck under the job lock in case a valid heartbeat renewed the lease.
+    locked = db.execute(
+        update(JobRow)
+        .where(
+            JobRow.id == job.id,
+            JobRow.status == JobStatus.CANCELLED.value,
+            JobRow.runner_id == job.runner_id,
+            JobRow.claimed_at == job.claimed_at,
+            or_(
+                JobRow.runner_id.is_(None),
+                JobRow.runner_id == "",
+                JobRow.cancel_ack_at.is_not(None),
+                JobRow.updated_at <= cancellation_lease_cutoff(now),
+            ),
+        )
+        .values(claimed_at=JobRow.claimed_at)
+        .execution_options(synchronize_session=False)
+    )
+    return getattr(locked, "rowcount", 0) == 1
 
 
 def reconcile_orphan_device_busy(db: Session) -> list[str]:
@@ -743,27 +1074,31 @@ def reconcile_orphan_device_busy(db: Session) -> list[str]:
         }
     )
     now = utcnow()
-    rows = list(
-        db.scalars(select(DeviceRow).where(DeviceRow.busy_job_id.is_not(None))).all()
+    rows = db.scalars(
+        select(DeviceRow)
+        .where(DeviceRow.busy_job_id.is_not(None))
+        .order_by(DeviceRow.busy_job_id, DeviceRow.id)
     )
     cleared: list[str] = []
+    releasable: dict[str, bool] = {}
     for d in rows:
         jid = (d.busy_job_id or "").strip()
         if not jid:
             continue
-        job = db_get(db, JobRow, jid)
-        if job is not None and (job.status or "") == JobStatus.CANCELLED.value:
-            fin = getattr(job, "finished_at", None)
-            if fin is not None:
-                fin_cmp = fin.replace(tzinfo=None) if fin.tzinfo else fin
-                now_cmp = now.replace(tzinfo=None) if now.tzinfo else now
-                # 刚取消的运行中任务需给 Runner 留出收尾宽限，避免抢占物理设备
-                if (now_cmp - fin_cmp).total_seconds() < 120:
-                    continue
-        if job is None or (job.status or "") in terminal:
-            d.busy_job_id = None
-            d.updated_at = now
-            cleared.append(str(d.udid or ""))
+        if jid not in releasable:
+            job = db_get(db, JobRow, jid)
+            if job is not None and job.status == JobStatus.CANCELLED.value:
+                releasable[jid] = _lock_releasable_cancelled_job(db, job, now)
+            else:
+                releasable[jid] = job is None or job.status in terminal
+        if releasable[jid]:
+            result = db.execute(
+                update(DeviceRow)
+                .where(DeviceRow.id == d.id, DeviceRow.busy_job_id == jid)
+                .values(busy_job_id=None, updated_at=now)
+            )
+            if getattr(result, "rowcount", 0) == 1:
+                cleared.append(str(d.udid or ""))
     cleared = [u for u in cleared if u]
     if cleared:
         db.commit()
@@ -794,16 +1129,17 @@ def _occupy_devices(
     project_id: str = "",
     job_username: str = "",
 ) -> None:
-    """原子占用：本 Runner 行空闲写入；并拒绝其它 Runner 已 busy / 在线同挂载。"""
+    """原子占用：本 Runner 行空闲写入；并拒绝其它 Runner 已 busy / 预占 / 远控 / 在线同挂载。"""
     if not udids:
         return
     now = utcnow()
     # 延迟：reservations → board → scheduling，避免模块顶循环依赖
     from ...remote.reservations import (
-        active_reservation,
+        expire_reservations,
         username_can_use_device,
     )
-    for uid in set(udids):
+    uname = (job_username or "").strip()
+    for uid in sorted({str(u).strip() for u in udids if str(u).strip()}):
         target = db.scalar(
             select(DeviceRow).where(
                 DeviceRow.runner_id == runner_id, DeviceRow.udid == uid
@@ -811,9 +1147,14 @@ def _occupy_devices(
         )
         if target is None or not username_can_use_device(db, job_username, target):
             raise RuntimeError(f"device not authorized for job owner: {uid}")
-        reservation = active_reservation(db, target.id)
-        if reservation is not None and reservation.username != (job_username or "").strip():
-            raise RuntimeError(f"device reserved by another user: {uid}")
+        expire_reservations(db, device_id=target.id, commit=False)
+        hold_kind, _, reservation = _active_device_hold(db, target, now=now)
+        if hold_kind == "remote":
+            raise RuntimeError(f"device has active remote session: {uid}")
+        if hold_kind == "reservation":
+            res_uname = (getattr(reservation, "username", "") or "").strip()
+            if reservation is None or not uname or not res_uname or res_uname != uname:
+                raise RuntimeError(f"device reserved by another user: {uid}")
         if project_id:
             if not device_allowed_for_project(db, target, project_id):
                 raise RuntimeError(f"device not authorized by resource pool: {uid}")
@@ -872,21 +1213,24 @@ def _device_backends_ok(device: DeviceRow, platform: str, backend_mode: str) -> 
 def _device_schedulable(
     db: Session, device: DeviceRow, *, job_username: str = ""
 ) -> bool:
-    """可调度：非占用、未被管理员停用，且健康态为 ready（空态兼容旧数据）。"""
-    if device.busy_job_id:
+    """可调度：非占用、无活跃远控、未被管理员停用，且健康态为 ready（空态兼容旧数据）。"""
+    if (device.busy_job_id or "").strip():
         return False
     if getattr(device, "admin_disabled", False):
         return False
     # 延迟：reservations → board → scheduling，避免模块顶循环依赖
-    from ...remote.reservations import (
-        reservation_allows_username,
-        username_can_use_device,
-    )
+    from ...remote.reservations import username_can_use_device
 
     if not username_can_use_device(db, job_username, device):
         return False
-    if not reservation_allows_username(db, device, job_username):
+    hold_kind, _, reservation = _active_device_hold(db, device)
+    if hold_kind == "remote":
         return False
+    if hold_kind == "reservation":
+        uname = (job_username or "").strip()
+        res_uname = (getattr(reservation, "username", "") or "").strip()
+        if reservation is None or not uname or not res_uname or res_uname != uname:
+            return False
     state = (getattr(device, "state", None) or "ready").strip().lower()
     return state in DEVICE_STATES_SCHEDULABLE
 
@@ -936,7 +1280,8 @@ def _runner_has_schedulable_device(
     project_id: str = "",
     job_username: str = "",
 ) -> bool:
-    """无指定 UDID 的 Job：本 Runner 上至少有一台匹配平台/后端的可调度设备。"""
+    """无指定 UDID 的 Job：本 Runner 上至少有一台匹配平台/后端且同域无占用的可调度设备。"""
+    now = utcnow()
     rows = db.scalars(select(DeviceRow).where(DeviceRow.runner_id == runner_id)).all()
     plat = (platform or "").strip().lower()
     for d in rows:
@@ -949,6 +1294,8 @@ def _runner_has_schedulable_device(
         if project_id:
             if not device_allowed_for_project(db, d, project_id):
                 continue
+        if not udid_exclusive_for_runner(db, runner_id, d.udid, now=now):
+            continue
         return True
     return False
 

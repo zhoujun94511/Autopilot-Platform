@@ -11,6 +11,8 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "refresh_token",
         "id_token",
         "token",
+        "code",
+        "invite",
     }
 )
 
@@ -56,17 +58,27 @@ class RedactSensitiveQueryMiddleware:
         self.app = app
 
     async def __call__(self, scope: MutableMapping[str, Any], receive, send) -> None:
-        if scope.get("type") != "http":
-            # WebSocket 不在此脱敏：握手鉴权可能仍读兼容 query；
-            # Browser 主路径已改首帧 auth，URL 默认不含 token。
+        scope_type = scope.get("type")
+        if scope_type == "websocket":
+            # WebSocket 握手鉴权可能仍读兼容 query；结束后在 finally 脱敏以降低日志泄漏面。
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                redact_scope_query_string(scope)
+            return
+        if scope_type != "http":
             await self.app(scope, receive, send)
             return
 
         async def send_wrapper(message: MutableMapping[str, Any]) -> None:
-            if message.get("type") == "http.response.body" and not message.get(
-                "more_body", False
+            msg_type = message.get("type")
+            if msg_type == "http.response.start" or (
+                msg_type == "http.response.body" and not message.get("more_body", False)
             ):
                 redact_scope_query_string(scope)
             await send(message)
 
-        await self.app(scope, receive, send_wrapper)
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            redact_scope_query_string(scope)

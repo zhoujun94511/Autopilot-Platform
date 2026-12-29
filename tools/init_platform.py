@@ -86,6 +86,7 @@ fresh
 
 migrate-data
   一次性：旧路径 ``autopilot_platform/data/`` → 仓库根 ``data/``（统一存储目录后遗留时用）。
+  执行前先停止使用两处 SQLite 数据库的服务，确保数据库已干净关闭。
 
   .venv\Scripts\python.exe tools\init_platform.py migrate-data --yes
 
@@ -103,9 +104,11 @@ migrate-data
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import shutil
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -309,41 +312,101 @@ def cmd_vector_init() -> int:
     return 0
 
 
+def _fk_safe_delete_order(inspector: Any, tables: list[str], skip: set[str]) -> list[str]:
+    """返回子表优先（依赖方在前、被引用父表在后）的删除顺序。"""
+    candidates = [t for t in tables if t not in skip and not t.startswith("sqlite_")]
+    candidate_set = set(candidates)
+    parents_of: dict[str, set[str]] = {t: set() for t in candidates}
+    for t in candidates:
+        try:
+            fks = inspector.get_foreign_keys(t) or []
+        except Exception:  # noqa: BLE001
+            fks = []
+        for fk in fks:
+            ref = fk.get("referred_table")
+            if ref and ref != t and ref in candidate_set:
+                parents_of[t].add(ref)
+
+    remaining = set(candidates)
+    ordered: list[str] = []
+    # 每轮挑出「没有任何未删除子表指向它」的表（即没有 other 满足 t in parents_of[other]）
+    while remaining:
+        referenced = {p for child in remaining for p in parents_of[child] if p in remaining}
+        leaves = sorted(remaining - referenced)
+        if not leaves:
+            # 若存在循环外键，按倒序兜底推进
+            leaves = [sorted(remaining, reverse=True)[0]]
+        ordered.extend(leaves)
+        remaining.difference_update(leaves)
+    return ordered
+
+
 def cmd_clear_data(*, yes: bool, keep_admin: bool = True) -> int:
-    """清空业务数据，保留表结构；默认保留用户表（bootstrap admin）。"""
+    """清空业务数据，保留表结构；默认保留用户表（bootstrap admin）及 alembic_version。"""
     if not yes:
         _print("拒绝：清空数据需加 --yes")
         return 2
 
     from sqlalchemy import inspect, text
+    from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-    from autopilot_platform.platform.core.db import get_engine, init_db
+    from autopilot_platform.platform.core.db import (
+        ensure_bootstrap_admin,
+        get_engine,
+        init_db,
+    )
 
     init_db()
     engine = get_engine()
-    tables = sorted(inspect(engine).get_table_names())
-    skip = {"users"} if keep_admin else set()
+    inspector = inspect(engine)
+    tables = sorted(inspector.get_table_names())
+    skip = {"alembic_version", "users"} if keep_admin else {"alembic_version"}
+    ordered_tables = _fk_safe_delete_order(inspector, tables, skip)
     deleted = 0
-    with engine.begin() as conn:
-        if engine.dialect.name == "sqlite":
-            conn.execute(text("PRAGMA foreign_keys=OFF"))
-        # 先删有外键依赖的，简单起见按名字倒序 + 多轮
-        for _ in range(3):
-            for t in reversed(tables):
-                if t in skip or t.startswith("sqlite_"):
-                    continue
-                try:
-                    conn.execute(text(f"DELETE FROM {t}"))
-                    deleted += 1
-                except (OSError, RuntimeError):
-                    continue
-        if engine.dialect.name == "sqlite":
-            conn.execute(text("PRAGMA foreign_keys=ON"))
-    _print(f"OK: cleared data from ~{deleted} table passes (keep_admin={keep_admin})")
-    if keep_admin:
-        from autopilot_platform.platform.core.db import ensure_bootstrap_admin
 
-        ensure_bootstrap_admin()
+    if engine.dialect.name == "sqlite":
+        # SQLite PRAGMA foreign_keys 必须在事务外（AUTOCOMMIT）执行才生效
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(text("PRAGMA foreign_keys=OFF"))
+            try:
+                conn.execute(text("BEGIN"))
+                try:
+                    pending = list(ordered_tables)
+                    for _ in range(3):
+                        if not pending:
+                            break
+                        still_pending: list[str] = []
+                        for t in pending:
+                            try:
+                                conn.execute(text(f'DELETE FROM "{t}"'))
+                                deleted += 1
+                            except (IntegrityError, SQLAlchemyError, OSError, RuntimeError):
+                                still_pending.append(t)
+                        pending = still_pending
+                    conn.execute(text("COMMIT"))
+                except Exception:
+                    conn.execute(text("ROLLBACK"))
+                    raise
+            finally:
+                conn.execute(text("PRAGMA foreign_keys=ON"))
+    else:
+        with engine.begin() as conn:
+            pending = list(ordered_tables)
+            for _ in range(3):
+                if not pending:
+                    break
+                still_pending = []
+                for t in pending:
+                    try:
+                        with conn.begin_nested():
+                            conn.execute(text(f'DELETE FROM "{t}"'))
+                            deleted += 1
+                    except (IntegrityError, SQLAlchemyError, OSError, RuntimeError):
+                        still_pending.append(t)
+                pending = still_pending
+
+    _print(f"OK: cleared data from ~{deleted} table passes (keep_admin={keep_admin})")
+    ensure_bootstrap_admin()
     return 0
 
 
@@ -414,36 +477,90 @@ def cmd_migrate_data(*, yes: bool) -> int:
     if legacy.resolve() == unified.resolve():
         _print("OK: 已在统一 data 目录")
         return 0
+    # Moving a database separately from its WAL/journal can lose committed data.
+    sidecars = [
+        root / f"autopilot_platform.db{suffix}"
+        for root in (legacy, unified)
+        for suffix in ("-wal", "-shm", "-journal")
+    ]
+    if busy := next((path for path in sidecars if path.exists()), None):
+        _print(f"迁移已暂停：检测到 SQLite 辅助文件 {busy}。请先确认数据库已干净关闭。")
+        return 1
     unified.mkdir(parents=True, exist_ok=True)
     moved = 0
+    failed = 0
     for item in legacy.iterdir():
         dest = unified / item.name
-        if dest.exists():
-            if item.name == "autopilot_platform.db":
-                try:
-                    if item.stat().st_mtime > dest.stat().st_mtime:
-                        bak = dest.with_name(f"{dest.name}.pre_migrate.bak")
-                        shutil.copy2(dest, bak)
-                        dest.unlink()
-                        _print(f"  备份旧库: {bak.name}")
-                    else:
-                        _print("跳过 autopilot_platform.db（data/ 中已有较新库）")
-                        continue
-                except OSError as e:
-                    _print(f"跳过 autopilot_platform.db: {e}")
+        try:
+            if os.path.lexists(dest):
+                if item.name != "autopilot_platform.db":
+                    _print(f"跳过（目标已存在）: {item.name}")
                     continue
+                if item.stat().st_mtime <= dest.stat().st_mtime:
+                    _print("跳过 autopilot_platform.db（data/ 中已有较新库）")
+                    continue
+                backup = dest.with_name(f"{dest.name}.pre_migrate.bak")
+                _copy_migration_file(dest, backup)
+                _print(f"  备份旧库: {backup.name}")
+                try:
+                    os.replace(item, dest)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    # Publish the completed copy on the destination volume
+                    # before removing the original across volumes.
+                    _copy_migration_file(item, dest)
+                    item.unlink()
             else:
-                _print(f"跳过（目标已存在）: {item.name}")
-                continue
-        shutil.move(str(item), str(dest))
+                try:
+                    item.rename(dest)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    _copy_legacy_item_across_volumes(item, dest)
+        except OSError as exc:
+            failed += 1
+            _print(f"迁移失败（{item.name}）：{exc}")
+            continue
         moved += 1
         _print(f"  迁移: {item.name}")
-    if moved:
+    if failed:
+        _print(f"迁移未完成：成功 {moved} 项，失败 {failed} 项。请解除占用后重试。")
+    elif moved:
         _print(f"OK: 已迁移 {moved} 项 → {unified}")
         _print("建议：确认 status 正常后手动删除空目录 autopilot_platform/data/")
     else:
         _print("OK: 无需迁移（目标已齐全或旧目录为空）")
-    return 0
+    return 1 if failed else 0
+
+
+def _copy_migration_file(source: Path, destination: Path) -> None:
+    """Copy to a closed temporary sibling before replacing the destination."""
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".migration-", delete=False) as stream:
+        staged = Path(stream.name)
+    try:
+        shutil.copy2(source, staged)
+        os.replace(staged, destination)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _copy_legacy_item_across_volumes(source: Path, destination: Path) -> None:
+    """Publish only a complete staged copy before removing the source."""
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".migration-") as folder:
+        staged = Path(folder) / destination.name
+        if source.is_dir() and not source.is_symlink():
+            shutil.copytree(source, staged, symlinks=True)
+        else:
+            shutil.copy2(source, staged, follow_symlinks=False)
+        if os.path.lexists(destination):
+            raise FileExistsError(f"迁移目标已存在：{destination}")
+        staged.rename(destination)
+
+    if source.is_dir() and not source.is_symlink():
+        shutil.rmtree(source)
+    else:
+        source.unlink()
 
 
 def main(argv: list[str] | None = None) -> int:

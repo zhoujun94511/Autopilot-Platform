@@ -25,6 +25,7 @@ export type RemoteSessionInfo = {
   udid: string;
   platform: string;
   status: string;
+  error_message?: string;
   capabilities: string[];
   access_token: string;
   signaling_base_path: string;
@@ -143,6 +144,7 @@ function normalizeSession(
     udid: String(out.udid || device?.udid || ""),
     platform: String(out.platform || device?.platform || ""),
     status: String(out.status || "pending"),
+    error_message: out.error_message,
     capabilities: Array.isArray(out.capabilities) ? out.capabilities : [],
     access_token: String(out.access_token || ""),
     signaling_base_path: String(
@@ -162,8 +164,8 @@ function normalizeSession(
   };
 }
 
-export async function closeRemoteSession(sessionId: string, bearer?: string): Promise<void> {
-  await apiCloseRemoteSession(sessionId, bearer);
+export async function closeRemoteSession(sessionId: string, bearer?: string, signal?: AbortSignal): Promise<void> {
+  await apiCloseRemoteSession(sessionId, bearer, signal);
 }
 
 export async function getRemoteSession(

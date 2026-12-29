@@ -16,8 +16,19 @@ from autopilot_platform.platform.services.design import access as design_access
 from autopilot_platform.platform.ops.runtime_config import design_max_memory_mb
 
 logger = logging.getLogger(__name__)
-ALLOWED_DOC_EXT = {'.txt', '.md', '.csv', '.json', '.yaml', '.yml', '.docx', '.pdf', '.xlsx', '.xls'}
+ALLOWED_DOC_EXT = {'.txt', '.md', '.csv', '.json', '.yaml', '.yml', '.docx', '.pdf', '.xlsx'}
 _DOC_SORT = {'created_at': DesignDocumentRow.created_at, 'filename': DesignDocumentRow.filename, 'title': DesignDocumentRow.filename, 'file_type': DesignDocumentRow.file_type, 'size_bytes': DesignDocumentRow.size_bytes}
+
+
+def _safe_project_dir(project_id: str) -> tuple[str, Path]:
+    pid = (project_id or '').strip()
+    if not pid or '..' in pid or '/' in pid or '\\' in pid or '\x00' in pid:
+        raise ValueError(f'非法 project_id: {project_id!r}')
+    root = uploads_root().resolve()
+    dest_dir = (root / pid).resolve()
+    if not dest_dir.is_relative_to(root) or dest_dir == root:
+        raise ValueError(f'非法 project_id 路径: {project_id!r}')
+    return pid, dest_dir
 
 def _doc_out(row: DesignDocumentRow, *, with_preview: bool=True) -> DesignDocumentOut:
     preview = ''
@@ -35,12 +46,14 @@ def save_document(db: Session, *, project_id: str, filename: str, data: bytes, a
     text = extract_text_from_bytes(filename, data)
     ext = Path(filename).suffix.lower().lstrip('.')
     doc_id = new_id()
-    dest_dir = uploads_root() / project_id.strip()
+    pid, dest_dir = _safe_project_dir(project_id)
     dest_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub('[^\\w.\\-]+', '_', Path(filename).name) or 'upload.bin'
-    stored = dest_dir / f'{doc_id}_{safe_name}'
+    stored = (dest_dir / f'{doc_id}_{safe_name}').resolve()
+    if not stored.is_relative_to(dest_dir):
+        raise ValueError('非法存储路径')
     stored.write_bytes(data)
-    row = DesignDocumentRow(id=doc_id, project_id=project_id.strip(), filename=Path(filename).name, stored_path=str(stored.resolve()), content_text=text, file_type=ext, size_bytes=len(data), uploaded_by=_actor(auth))
+    row = DesignDocumentRow(id=doc_id, project_id=pid, filename=Path(filename).name, stored_path=str(stored), content_text=text, file_type=ext, size_bytes=len(data), uploaded_by=_actor(auth))
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -71,30 +84,58 @@ def list_documents(db: Session, project_id: str | None=None, project_ids: list[s
     items, _, _, _ = query_documents(db, project_id=project_id, project_ids=project_ids, page=None)
     return items
 
-def batch_delete_documents(db: Session, item_ids: list[str], auth: AuthContext) -> dict:
-    for iid in item_ids or []:
-        rid = (iid or '').strip()
-        if not rid:
-            continue
-        try:
-            row = get_document(db, rid)
-        except LookupError:
-            continue
+def _unlink_stored_file(stored: str) -> None:
+    if not stored:
+        return
+    try:
+        root = uploads_root().resolve()
+        stored_path = Path(stored).resolve()
+        if not stored_path.is_relative_to(root):
+            logger.warning('拒绝删除 uploads 目录之外的文件: %s', stored_path)
         else:
-            design_access.ensure_row_project_write(db, auth, row.project_id)
+            stored_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def batch_delete_documents(db: Session, item_ids: list[str], auth: AuthContext) -> dict:
+    raw_ids = [str(iid or '').strip() for iid in (item_ids or [])]
+    non_empty = list(dict.fromkeys(rid for rid in raw_ids if rid))
+    rows_by_id: dict[str, DesignDocumentRow] = {}
+    if non_empty:
+        rows = list(
+            db.scalars(
+                select(DesignDocumentRow).where(DesignDocumentRow.id.in_(non_empty))
+            ).all()
+        )
+        rows_by_id = {str(r.id): r for r in rows}
+    checked_projects: set[str] = set()
+    for row in rows_by_id.values():
+        pid = str(row.project_id or '')
+        if pid not in checked_projects:
+            design_access.ensure_row_project_write(db, auth, pid)
+            checked_projects.add(pid)
     deleted = 0
     failed = 0
     errors: list[str] = []
-    for iid in item_ids or []:
-        try:
-            delete_document(db, iid, auth)
-            deleted += 1
-        except LookupError as exc:
+    stored_to_unlink: list[str] = []
+    seen_deleted: set[str] = set()
+    for rid in raw_ids:
+        row = rows_by_id.get(rid) if rid else None
+        if row is None or rid in seen_deleted:
             failed += 1
-            errors.append(str(exc))
-        except Exception as exc:
-            failed += 1
-            errors.append(f'{iid}: {exc}')
+            errors.append('文档不存在')
+            continue
+        seen_deleted.add(rid)
+        stored = (row.stored_path or '').strip()
+        if stored:
+            stored_to_unlink.append(stored)
+        db.delete(row)
+        deleted += 1
+    if deleted > 0:
+        db.commit()
+        for stored in stored_to_unlink:
+            _unlink_stored_file(stored)
     return {'success': failed == 0 and deleted > 0, 'deleted_count': deleted, 'failed_count': failed, 'message': f'已删除 {deleted} 条，失败 {failed} 条', 'errors': errors[:20]}
 
 def get_document(db: Session, document_id: str) -> DesignDocumentRow:
@@ -120,6 +161,11 @@ def delete_document(db: Session, document_id: str, auth: AuthContext) -> None:
     db.commit()
     if stored:
         try:
-            Path(stored).unlink(missing_ok=True)
+            root = uploads_root().resolve()
+            stored_path = Path(stored).resolve()
+            if not stored_path.is_relative_to(root):
+                logger.warning('拒绝删除 uploads 目录之外的文件: %s', stored_path)
+            else:
+                stored_path.unlink(missing_ok=True)
         except OSError:
             pass

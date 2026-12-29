@@ -25,7 +25,7 @@ from .config import (
     intent_webhook_port,
     intent_webhook_secret,
 )
-from .watch import filter_new_cases, load_seen_ids, save_seen_ids
+from .watch import filter_new_cases, load_seen_revisions, save_seen_revisions
 from ..runtime import settings
 from ..runtime.env_file import load_project_dotenv
 
@@ -73,14 +73,14 @@ def _cmd_import(args: argparse.Namespace) -> int:
 def _write_cases(args: argparse.Namespace, project_dir: Path, cases: list[dict]) -> int:
     # 延迟：写草稿/回写 automation_status 只在导入子命令命中时需要
     from ..mgmt.logical_import import write_logical_cases_as_drafts
-    from ..mgmt.status_sync import collect_logical_case_ids, patch_automation_status
+    from ..mgmt.status_sync import collect_logical_case_ids, collect_logical_case_revisions, patch_automation_status
 
     if getattr(args, "only_new", False):
-        seen = load_seen_ids(project_dir)
+        seen_revs = load_seen_revisions(project_dir)
 
         before = len(cases)
-        cases = filter_new_cases(cases, seen)
-        print(f"增量过滤：{before} → {len(cases)} 条新 APPROVED")
+        cases = filter_new_cases(cases, seen_revs)
+        print(f"增量过滤：{before} → {len(cases)} 条新/修订 APPROVED")
 
     subdir = (getattr(args, "subdir", None) or "").strip() or intent_import_subdir()
     pkg = (getattr(args, "package", None) or "").strip()
@@ -107,12 +107,12 @@ def _write_cases(args: argparse.Namespace, project_dir: Path, cases: list[dict])
         print(f"  {p}")
 
     if cases:
-        seen = load_seen_ids(project_dir)
+        seen_revs = load_seen_revisions(project_dir)
         for c in cases:
             cid = str(c.get("logical_case_id") or c.get("id") or "").strip()
             if cid:
-                seen.add(cid)
-        save_seen_ids(project_dir, seen)
+                seen_revs[cid] = str(c.get("revision_id") or "").strip()
+        save_seen_revisions(project_dir, seen_revs)
 
     if getattr(args, "sync_status", False) and not getattr(args, "from_file", "") and cases:
         # 延迟：仅 --sync-status 且未指定 --from-file 时需要 Platform 会话
@@ -121,7 +121,8 @@ def _write_cases(args: argparse.Namespace, project_dir: Path, cases: list[dict])
         client, _ = ensure_user_session(require=True)
         try:
             ids = collect_logical_case_ids(cases)
-            ok, bad = patch_automation_status(client, ids, "INTENT_READY")
+            revs = collect_logical_case_revisions(cases)
+            ok, bad = patch_automation_status(client, ids, "INTENT_READY", revisions=revs)
             print(f"automation_status→INTENT_READY：成功 {ok}，失败 {bad}")
         finally:
             client.close()

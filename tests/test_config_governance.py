@@ -44,15 +44,27 @@ def test_frontend_bootstrap_module():
     assert "apiPath" in boot
 
 
+def _runners_sources() -> tuple[str, str, str, str, str]:
+    panel = (FE / "components" / "RunnersPanel.vue").read_text(encoding="utf-8")
+    detail = (FE / "components" / "runners" / "RunnerDetailDrawer.vue").read_text(
+        encoding="utf-8"
+    )
+    modal = (FE / "components" / "runners" / "RunnerDeviceManagerModal.vue").read_text(
+        encoding="utf-8"
+    )
+    helpers = (FE / "composables" / "useRunnersHelpers.ts").read_text(encoding="utf-8")
+    return panel, detail, modal, helpers, "\n".join((panel, detail, modal, helpers))
+
+
 def test_no_hardcoded_runner_8000_in_ui():
     runtime = (FE / "composables" / "platformRuntime.ts").read_text(encoding="utf-8")
-    runners = (FE / "components" / "RunnersPanel.vue").read_text(encoding="utf-8")
+    _, _, _, _, runners_all = _runners_sources()
     assert "127.0.0.1:8000" not in runtime
-    assert "127.0.0.1:8000" not in runners
+    assert "127.0.0.1:8000" not in runners_all
 
 
 def test_runner_onboarding_distinguishes_registration_from_managed_mode():
-    runners = (FE / "components" / "RunnersPanel.vue").read_text(encoding="utf-8")
+    panel, _, modal, _, runners = _runners_sources()
     assert "接入新节点" in runners
     assert "管理测试设备" in runners
     assert "创建远程节点" in runners
@@ -71,7 +83,7 @@ def test_runner_onboarding_distinguishes_registration_from_managed_mode():
     assert "/api/v1/runners/provision" in runners
     assert "toggleAllInventory" in runners
     assert 'applyDeviceSelection("register")' in runners or "applyDeviceSelection('register')" in runners
-    assert ":disabled=\"Boolean(d.rejection_reason)\"" in runners
+    assert ':disabled="Boolean(d.rejection_reason)"' in runners
     assert "请勾选待注册设备" in runners
     assert "请勾选要取消注册的设备" in runners
     assert "请先在顶栏选择设备归属组织" not in runners
@@ -109,31 +121,33 @@ def test_runner_onboarding_distinguishes_registration_from_managed_mode():
     assert "needsOrgOnRegister" in runners
     assert "所选设备已注册，无需重复登记" in runners
     assert "attempt < 10" not in runners
-    assert "/scope" in runners.split("async function applyDeviceSelection", 1)[1].split(
-        "function openProvision", 1
+    apply = modal.split("async function applyDeviceSelection", 1)[1].split(
+        "</script>", 1
     )[0]
-    assert "deviceManagerOpen.value = false" in runners.split("async function applyDeviceSelection", 1)[1].split(
-        "function openProvision", 1
-    )[0]
+    assert "/scope" in apply
+    assert 'emit("close")' in apply
+    assert '@close="deviceManagerOpen = false"' in panel
 
 
 def test_runner_device_register_uses_node_org_not_header_filter():
-    runners = (FE / "components" / "RunnersPanel.vue").read_text(encoding="utf-8")
+    panel, _, modal, _, runners = _runners_sources()
     actions = (FE / "composables" / "mcExecActions.ts").read_text(encoding="utf-8")
     assert "请先在顶栏选择设备归属组织" not in runners
-    assert "boundDeviceOrgId" in runners
-    assert "registerOrgId" in runners
-    assert "filterOrgId.value.trim()" not in runners.split("async function applyDeviceSelection", 1)[1].split(
-        "function openProvision", 1
+    assert "boundDeviceOrgId" in panel
+    assert "registerOrgId" in modal
+    apply = modal.split("async function applyDeviceSelection", 1)[1].split(
+        "</script>", 1
     )[0]
+    assert "filterOrgId.value.trim()" not in apply
     assert "existing || filterOrgId.value.trim()" in actions
     assert 'body: oid ? JSON.stringify({ org_id: oid }) : undefined' in actions
 
 
 def test_platform_admin_register_not_blocked_by_org_gate():
-    runners = (FE / "components" / "RunnersPanel.vue").read_text(encoding="utf-8")
-    block = runners.split("const needsOrgOnRegister = computed(", 1)[1].split(");", 1)[0]
-    assert "!caps.canOps" in block.replace(" ", "")
+    panel, _, modal, _, _ = _runners_sources()
+    block = modal.split("const needsOrgOnRegister = computed(", 1)[1].split(");", 1)[0]
+    assert "!props.canOps" in block.replace(" ", "")
+    assert ':can-ops="caps.canOps"' in panel
     pools = (FE / "components" / "ResourcePoolsPanel.vue").read_text(encoding="utf-8")
     assert "不是「在线设备」列表" in pools
     hub = (FE / "components" / "DevicesHub.vue").read_text(encoding="utf-8")
@@ -144,26 +158,26 @@ def test_platform_admin_register_not_blocked_by_org_gate():
 
 
 def test_device_register_flow_frontend_has_no_inventory_poll_or_duplicate_submit():
-    runners = (FE / "components" / "RunnersPanel.vue").read_text(encoding="utf-8")
+    _, _, modal, _, runners = _runners_sources()
     util = (FE / "utils" / "inventoryRegister.ts").read_text(encoding="utf-8")
-    apply = runners.split("async function applyDeviceSelection", 1)[1].split(
-        "function openProvision", 1
+    apply = modal.split("async function applyDeviceSelection", 1)[1].split(
+        "</script>", 1
     )[0]
     assert apply.count("device-inventory") == 1
     assert "for (let attempt" not in apply
     assert "setTimeout" not in apply
     assert "partitionCheckedUdids" in apply
-    assert "checkedPendingUdids" in runners
-    assert "checkedRegisteredUdids" in runners
-    assert "inventoryStatusFilter" in runners
-    assert "deviceIsRegistered" in runners
-    assert "inventory-status-chips" in runners
-    assert "inventory-row-registered" in runners
-    assert "默认只列出待注册设备" in runners
+    assert "checkedPendingUdids" in modal
+    assert "checkedRegisteredUdids" in modal
+    assert "inventoryStatusFilter" in modal
+    assert "deviceIsRegistered" in modal
+    assert "inventory-status-chips" in modal
+    assert "inventory-row-registered" in modal
+    assert "默认只列出待注册设备" in modal
     assert "所选设备已注册，无需重复登记" in apply
     assert "所选设备尚未注册" in apply
     assert "needsOrgOnRegister" in apply
-    assert 'v-else-if="needsOrgOnRegister"' in runners
+    assert 'v-else-if="needsOrgOnRegister"' in modal
     assert "willStartManagedOnRegister && orgOptions" not in runners
     assert "/scope" in apply
     assert "isInventoryDeviceRegistered" in util

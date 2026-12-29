@@ -306,7 +306,7 @@ def test_polling_installs_active_tab_watcher_and_visibility():
 def test_projects_install_filter_watcher():
     text = (FE / "composables" / "mcProjectsActions.ts").read_text(encoding="utf-8")
     assert "export function installProjectFilterWatcher" in text
-    assert "persistProjectId" in text
+    assert "persistWorkspace" in text
     assert "400" in text  # debounce ms
 
 
@@ -560,10 +560,12 @@ def test_project_filter_watcher_source_debounce_and_gate():
     text = (FE / "composables" / "mcProjectsActions.ts").read_text(encoding="utf-8")
     start = text.find("export function installProjectFilterWatcher")
     assert start >= 0, "installProjectFilterWatcher missing"
-    body = text[start : start + 700]
-    assert "persistProjectId" in body
+    body = re.search(r"\): void \{([\s\S]*?)\n}", text[start:])
+    assert body is not None
+    body = body.group(1)
     assert "() => opts.loggedIn.value" in body
     assert "if (!loggedIn || !wasLoggedIn) return" in body
+    assert "authVersion !== getAuthSessionVersion()" in body
     assert "refreshForTab" in body
     assert "400" in body
 

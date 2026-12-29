@@ -47,7 +47,7 @@ export async function listOrgsPage(
   if (opts?.page != null) q.set("page", String(opts.page));
   if (opts?.pageSize != null) q.set("page_size", String(opts.pageSize));
   const qs = q.toString() ? `?${q.toString()}` : "";
-  const raw = await api<PagedResult<Organization>>(`/api/v1/orgs${qs}`);
+  const raw = await api<PagedResult<Organization>>(`/api/v1/orgs${qs}`, { useOrgContext: false });
   return normalizePagedResult(raw, opts?.page ?? 1, opts?.pageSize ?? PAGE_SIZE);
 }
 

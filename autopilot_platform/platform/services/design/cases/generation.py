@@ -16,7 +16,7 @@ from autopilot_platform.platform.design.design_schemas import (
     LogicalCaseGenerateIn,
     LogicalCaseOut,
 )
-from autopilot_platform.platform.design.design_models import TestPointRow
+from autopilot_platform.platform.design.design_models import LogicalCaseRow, TestPointRow
 from autopilot_platform.platform.design.intent_normalize import texts_to_intent_steps
 from autopilot_platform.platform.ops.runtime_config import (
     cfg_bool,
@@ -51,7 +51,7 @@ def generate_logical_cases(db: Session, body: LogicalCaseGenerateIn, auth: AuthC
 
 def _generate_logical_cases_inner(db: Session, body: LogicalCaseGenerateIn, auth: AuthContext) -> list[LogicalCaseOut]:
     rag_info: dict = {'context_text': '', 'hits': [], 'engine': 'none'}
-    requirement_for_model = body.requirement_text
+    rag_context = ''
     if body.use_rag:
         # 延迟：RAG/embedding 为可选 design extra，仅 use_rag 时加载
         from autopilot_platform.platform.rag.service import retrieve_for_generation  # 延迟：RAG extra
@@ -59,14 +59,14 @@ def _generate_logical_cases_inner(db: Session, body: LogicalCaseGenerateIn, auth
         tp_ctx = _test_points_context(db, body.project_id)
         parts = [p for p in (rag_info.get('context_text'), tp_ctx) if p]
         if parts:
-            requirement_for_model = f'{body.requirement_text}\n\n' + '\n\n'.join(parts)
+            rag_context = '\n\n'.join(parts)
     db.commit()
     drafts: list[LogicalCaseCreate]
     degraded = False
     try:
         # 延迟：LLM 生成器仅走模型路径时加载
         from autopilot_platform.platform.ai.ai_case_generator import generate_logical_case_drafts  # 延迟：LLM
-        drafts = generate_logical_case_drafts(requirement_for_model, max_cases=body.max_cases, module=body.module, rag_context='')
+        drafts = generate_logical_case_drafts(body.requirement_text, max_cases=body.max_cases, module=body.module, rag_context=rag_context)
         generator = 'llm_v1'
     except Exception as exc:
         # 延迟：拒绝降级与 HTTP 错误仅失败分支需要
@@ -147,20 +147,17 @@ def regenerate_logical_case(db: Session, case_id: str, auth: AuthContext, *, max
     body = LogicalCaseGenerateIn(project_id=existing.project_id, requirement_text=requirement_text, requirement_ids=list(existing.source_requirement_ids or []), max_cases=cap, module=existing.module or '', use_rag=rag)
     created = generate_logical_cases(db, body, auth)
     if created:
-        from ....core.models import LogicalCaseRow
-
-        by_id = {c.id: c for c in created if c.id}
+        by_id = {case.logical_case_id: case for case in created}
         rows = list(
             db.scalars(
-                select(LogicalCaseRow).where(LogicalCaseRow.id.in_(list(by_id.keys())))
+                select(LogicalCaseRow).where(LogicalCaseRow.id.in_(list(by_id)))
             ).all()
         )
         for row in rows:
             meta = dict(row.generation_metadata or {})
             meta["regenerated_from"] = case_id
             row.generation_metadata = meta
-            if row.id in by_id:
-                by_id[row.id].generation_metadata = dict(meta)
+            by_id[row.id].generation_metadata = dict(meta)
         db.commit()
     return created
 

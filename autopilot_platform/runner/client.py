@@ -208,16 +208,54 @@ class PlatformClient:
         except ValueError:
             return {}
 
+    def _stream_download_to_dir(
+        self,
+        url: str,
+        dest_dir: str,
+        *,
+        default_name: str,
+        use_content_disposition: bool = False,
+        timeout: float = 300.0,
+    ) -> Path:
+        from urllib.parse import unquote
+
+        root = Path(dest_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        target_path: Path | None = None
+        try:
+            with self._client.stream("GET", url, timeout=timeout) as r:
+                if not r.is_success:
+                    r.read()
+                    _raise_for_status(r)
+                name = default_name
+                if use_content_disposition:
+                    cd = r.headers.get("content-disposition") or ""
+                    if "filename=" in cd:
+                        part = cd.split("filename=", 1)[1].strip().strip("\"'")
+                        if part:
+                            name = Path(unquote(part)).name or name
+                target_path = root / name
+                with target_path.open("wb") as fh:
+                    for chunk in r.iter_bytes(chunk_size=1024 * 1024):
+                        if chunk:
+                            fh.write(chunk)
+            return target_path
+        except BaseException:
+            if target_path is not None:
+                target_path.unlink(missing_ok=True)
+            raise
+
     def download_artifact(self, artifact_id: str, dest_dir: str) -> str:
         import zipfile
         from autopilot_platform.core.safe_zip import safe_extractall
 
-        r = self._client.get(self._url(f"/artifacts/{artifact_id}/download"))
-        _raise_for_status(r)
+        zip_path = self._stream_download_to_dir(
+            self._url(f"/artifacts/{artifact_id}/download"),
+            dest_dir,
+            default_name="project.zip",
+            timeout=300.0,
+        )
         root = Path(dest_dir)
-        root.mkdir(parents=True, exist_ok=True)
-        zip_path = root / "project.zip"
-        zip_path.write_bytes(r.content)
         extract = root / "project"
         extract.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -228,20 +266,13 @@ class PlatformClient:
         return str(extract.resolve())
 
     def download_app_build(self, build_id: str, dest_dir: str) -> str:
-        from urllib.parse import unquote
-
-        r = self._client.get(self._url(f"/app-builds/{build_id}/download"))
-        _raise_for_status(r)
-        root = Path(dest_dir)
-        root.mkdir(parents=True, exist_ok=True)
-        name = "app.bin"
-        cd = r.headers.get("content-disposition") or ""
-        if "filename=" in cd:
-            part = cd.split("filename=", 1)[1].strip().strip("\"'")
-            if part:
-                name = Path(unquote(part)).name or name
-        path = root / name
-        path.write_bytes(r.content)
+        path = self._stream_download_to_dir(
+            self._url(f"/app-builds/{build_id}/download"),
+            dest_dir,
+            default_name="app.bin",
+            use_content_disposition=True,
+            timeout=600.0,
+        )
         return str(path.resolve())
 
     # ---- device remote (Platform Web 远控) ----

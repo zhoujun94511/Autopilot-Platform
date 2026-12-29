@@ -7,6 +7,7 @@ import { listUsersPage, OPS_LIST_PAGE_SIZE, type PlatformUser } from "../api/ops
 import { useProjectsStore } from "../stores/projectsStore";
 import { useAuthStore } from "../stores/auth";
 import { useCapabilities } from "../composables/useCapabilities";
+import { useManualPageRefresh } from "../composables/useManualPageRefresh";
 import { usePagedList } from "../composables/usePagedList";
 import { useAdminStore } from "../stores/adminStore";
 import DataPager from "./common/DataPager.vue";
@@ -29,11 +30,13 @@ const saving = ref(false);
 const list = usePagedList<PlatformUser>({
   immediate: false,
   pageSize: OPS_LIST_PAGE_SIZE,
+  resetSources: [filterOrgId],
   fetchPage: ({ page, pageSize }) => listUsersPage({ page, pageSize }),
 });
 
 const { items, total, page, pageSize, loading, hasLoaded, error, reload, setPage, setPageSize } = list;
 
+useManualPageRefresh("users", () => reload(false));
 watch(usersListVersion, () => void reload(false));
 void reload(true);
 

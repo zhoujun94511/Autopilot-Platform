@@ -11,7 +11,7 @@ import json
 import os
 import sys
 import zipfile
-from dataclasses import replace
+from unittest.mock import patch
 from io import BytesIO
 from pathlib import Path
 
@@ -34,6 +34,7 @@ from autopilot_platform.core.constants import (
 from autopilot_platform.core.schemas import DeviceInfo
 from autopilot_platform.platform.app import create_app
 from autopilot_platform.platform.core.db import reset_engine
+from autopilot_platform.runner.client import PlatformClient
 from autopilot_platform.runner.contract import JobOut, JobStatus
 from autopilot_platform.runner.execute import execute_job
 
@@ -57,6 +58,7 @@ def client(tmp_path, monkeypatch):
     url = f"sqlite:///{db_path.as_posix()}"
     monkeypatch.setenv("MC_ARTIFACTS_DIR", str(tmp_path / "artifacts"))
     monkeypatch.setenv("MC_APP_BUILDS_DIR", str(tmp_path / "app_builds"))
+    monkeypatch.setenv("MC_API_TOKEN", DEFAULT_API_TOKEN)
     monkeypatch.setenv("MC_ADMIN_USER", "admin")
     monkeypatch.setenv("MC_ADMIN_PASSWORD", "admin")
     monkeypatch.setenv("MC_SCHEDULE_ENABLED", "0")
@@ -199,11 +201,11 @@ def _patch_execute(monkeypatch, *, local_devices: list[DeviceInfo] | None = None
     return captured
 
 
-def _execute_claimed(claimed: dict, captured: dict, *, project_dir: str):
+def _execute_claimed(claimed: dict, captured: dict, client: TestClient):
     job = JobOut.from_dict(claimed)
-    if not (job.project_dir and os.path.isdir(job.project_dir)):
-        job = replace(job, project_dir=project_dir, artifact_id=None)
-    result = execute_job(job)
+    with PlatformClient("http://testserver") as runner:
+        with patch.object(runner, "_client", client), patch.dict(client.headers, TOKEN):
+            result = execute_job(job, runner)
     assert result.status == JobStatus.SUCCEEDED, result.error
     assert "base_vars" in captured
     return job, captured
@@ -244,6 +246,82 @@ def _assert_mobile_keywords(base_vars: dict, *, platform: str, udid: str, backen
     assert "__device_udid__" in src
 
 
+@pytest.mark.parametrize("order_visible", [True, False])
+def test_approved_order_expectation_survives_runner_delivery(client, tmp_path, monkeypatch, order_visible):
+    import tempfile
+    from autopilot_platform.ap.intent.runtime import IntentRuntime
+    from autopilot_platform.ap.mgmt.logical_import import write_logical_cases_as_drafts
+    from autopilot_platform.platform.artifacts.artifact_manifest import compute_artifact_content_sha256
+
+    # Keep the Runner's retained report directory inside this test's temporary space.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    headers = _admin(client)
+    project = "p-order"
+    response = client.post("/api/v1/design/logical-cases", headers=headers, json={
+        "project_id": project, "title": "Checkout", "review_status": "APPROVED",
+        "intent_steps": [{"id": "submit", "action": "click", "target": "Submit", "text": "Click submit"}],
+        "logical_steps": ["Click submit"], "expected_results": ["Order number appears"],
+    })
+    assert response.status_code == 200, response.text
+    case = response.json()
+    assert case["expectation_coverage"][0]["status"] == "visible"
+    root = tmp_path / "checkout"
+    root.mkdir()
+    path, = write_logical_cases_as_drafts(root, [case], project_id=project)
+    relative_path = path.relative_to(root).as_posix()
+    manifest = {
+        "schema_version": "1.0", "artifact_version": "1", "project_id": project,
+        "sha256": compute_artifact_content_sha256(root), "required_runtime_version": "0.1.0",
+        "required_capabilities": ["web"],
+        "case_index": [{"relative_path": relative_path, "logical_case_id": case["logical_case_id"],
+                        "revision_id": case["revision_id"]}],
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for source in root.rglob("*"):
+            if source.is_file():
+                archive.write(source, source.relative_to(root).as_posix())
+    artifact = client.post("/api/v1/artifacts", headers=headers,
+                           files={"file": ("checkout.zip", buf.getvalue(), "application/zip")},
+                           data={"project_id": project, "name": "checkout"})
+    assert artifact.status_code == 200, artifact.text
+    rid = "checkout-web"
+    _register_runner(client, rid, capabilities=["web", "web-selenium", "report"])
+    queued = client.post("/api/v1/design/logical-cases/enqueue-job", headers=headers, json={
+        "project_id": project, "artifact_id": artifact.json()["id"], "platform": "web",
+        "logical_case_ids": [case["logical_case_id"]], "preferred_runner_id": rid,
+    })
+    assert queued.status_code == 200, queued.text
+    job = JobOut.from_dict(_claim(client, rid))
+    assert job.entry_paths == [relative_path]
+    calls = []
+
+    def dispatch(_runtime, keyword, params):
+        calls.append(keyword)
+        if keyword == "web_verify_element_existed":
+            assert "Order number" in params["locator"]
+            assert order_visible, "Order number missing"
+
+    monkeypatch.setattr(IntentRuntime, "_invoke", dispatch)
+    with PlatformClient("http://testserver") as runner:
+        with patch.object(runner, "_client", client), patch.dict(client.headers, TOKEN):
+            result = execute_job(job, runner)
+            assert result.status == (JobStatus.SUCCEEDED if order_visible else JobStatus.FAILED), result.log
+            assert calls.count("web_element_click") == 1
+            assert result.report
+            report = Path(result.report.report_path).with_name("result.json")
+            evidence, = json.loads(report.read_text(encoding="utf-8"))["cases"]
+            assert evidence["revision_id"] == case["revision_id"]
+            check, = [s for s in evidence["steps"] if s.get("expected_result") == "Order number appears"]
+            assert check["verification_status"] == ("passed" if order_visible else "failed")
+            runner.upload_result_json(job.id, rid, str(report), claimed_at=job.claimed_at)
+            runner.complete(job.id, rid, result, claimed_at=job.claimed_at)
+    updated = client.get(f"/api/v1/design/logical-cases/{case['logical_case_id']}", headers=headers)
+    assert updated.status_code == 200
+    assert updated.json()["automation_status"] == evidence["automation_status_evidence"]
+
+
 def test_create_claim_execute_web_playwright_edge(client: TestClient, tmp_path, monkeypatch):
     proj = _seed_project(tmp_path)
     rid = "exec-web-pw"
@@ -254,7 +332,7 @@ def test_create_claim_execute_web_playwright_edge(client: TestClient, tmp_path, 
     )
     created = client.post(
         "/api/v1/jobs",
-        headers=TOKEN,
+        headers=_admin(client),
         json={
             "project_id": "p-mc",
             "name": "web-pw",
@@ -275,7 +353,7 @@ def test_create_claim_execute_web_playwright_edge(client: TestClient, tmp_path, 
     captured = _patch_execute(monkeypatch)
     claimed = _claim(client, rid)
     assert claimed["id"] == job_row["id"]
-    _execute_claimed(claimed, captured, project_dir=proj)
+    _execute_claimed(claimed, captured, client)
 
     base = captured["base_vars"] or {}
     assert base.get("__web_engine__") == "playwright"
@@ -305,7 +383,7 @@ def test_create_claim_execute_android_uia2(client: TestClient, tmp_path, monkeyp
     )
     created = client.post(
         "/api/v1/jobs",
-        headers=TOKEN,
+        headers=_admin(client),
         json={
             "project_id": "p-mc",
             "name": "and-uia2",
@@ -330,7 +408,7 @@ def test_create_claim_execute_android_uia2(client: TestClient, tmp_path, monkeyp
     )
     claimed = _claim(client, rid)
     assert claimed["id"] == created.json()["id"]
-    _execute_claimed(claimed, captured, project_dir=proj)
+    _execute_claimed(claimed, captured, client)
 
     base = captured["base_vars"] or {}
     assert base.get("__device_udid__") == udid
@@ -363,7 +441,7 @@ def test_create_claim_execute_ios_wda_bundle(client: TestClient, tmp_path, monke
     )
     created = client.post(
         "/api/v1/jobs",
-        headers=TOKEN,
+        headers=_admin(client),
         json={
             "project_id": "p-mc",
             "name": "ios-wda",
@@ -388,7 +466,7 @@ def test_create_claim_execute_ios_wda_bundle(client: TestClient, tmp_path, monke
         ],
     )
     claimed = _claim(client, rid)
-    _execute_claimed(claimed, captured, project_dir=proj)
+    _execute_claimed(claimed, captured, client)
 
     base = captured["base_vars"] or {}
     assert base.get("__device_udid__") == udid
@@ -431,7 +509,7 @@ def test_enqueue_claim_execute_web_chrome(client: TestClient, tmp_path, monkeypa
     captured = _patch_execute(monkeypatch)
     claimed = _claim(client, rid)
     assert claimed["id"] == job_row["id"]
-    _execute_claimed(claimed, captured, project_dir=_seed_project(tmp_path))
+    _execute_claimed(claimed, captured, client)
     base = captured["base_vars"] or {}
     assert base.get("__web_engine__") == "playwright"
     assert base.get("__web_browser__") == "chrome"
@@ -498,7 +576,7 @@ def test_schedule_run_now_claim_execute_ios(client: TestClient, tmp_path, monkey
     )
     claimed = _claim(client, rid)
     assert claimed["id"] == jid
-    _execute_claimed(claimed, captured, project_dir=proj)
+    _execute_claimed(claimed, captured, client)
     assert (captured.get("base_vars") or {}).get("__mobile_backend_mode__") == "wda"
     assert captured.get("wda_bundle") == wda
 
@@ -513,7 +591,7 @@ def test_create_claim_execute_http_env_profile(client: TestClient, tmp_path, mon
     _register_runner(client, rid, capabilities=["http", "parallel", "report"])
     created = client.post(
         "/api/v1/jobs",
-        headers=TOKEN,
+        headers=_admin(client),
         json={
             "project_id": "p-mc",
             "name": "http-stg",
@@ -533,7 +611,7 @@ def test_create_claim_execute_http_env_profile(client: TestClient, tmp_path, mon
     captured = _patch_execute(monkeypatch)
     claimed = _claim(client, rid)
     assert claimed["id"] == job_row["id"]
-    _execute_claimed(claimed, captured, project_dir=str(proj))
+    _execute_claimed(claimed, captured, client)
     base = captured["base_vars"] or {}
     assert base.get("__http_env_profile__") == "staging"
     assert base.get("base_url") == "https://api.example.test"
@@ -553,7 +631,7 @@ def test_require_job_devices_allows_http_without_udids(client: TestClient, tmp_p
     proj = _seed_project(tmp_path)
     r = client.post(
         "/api/v1/jobs",
-        headers=TOKEN,
+        headers=_admin(client),
         json={
             "project_id": "p-mc",
             "name": "http-exempt",

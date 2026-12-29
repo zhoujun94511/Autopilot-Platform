@@ -21,7 +21,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import median
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
 from playwright.async_api import async_playwright
@@ -217,8 +217,9 @@ async def sample(browser, origin, route, credentials, poll_seconds=0):
             "storage": {
                 "mc_jwt": credentials["token"],
                 "mc_user": json.dumps(credentials["user"]),
-                "mc_filter_org_id": credentials["org_id"],
-                "mc_filter_project_id": credentials["project_id"],
+                f'ap.mc.workspace.v1:{quote(credentials["user"]["id"], safe="")}': json.dumps({
+                    "orgId": credentials["org_id"], "projectId": credentials["project_id"],
+                }),
                 "autopilot-mc-theme": "light",
             },
         }

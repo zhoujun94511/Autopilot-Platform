@@ -152,10 +152,10 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
   let buffer: DeviceLogLine[] = [];
   let seq = 0;
   let es: EventSource | null = null;
+  let streamVersion = 0;
   let flushTimer: number | null = null;
   let reconnectTimer = 0;
   let reconnects = 0;
-  let openedAt = 0;
   let stoppedByUs = false;
   let mounted = true;
   let copyTimer = 0;
@@ -252,6 +252,7 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
   }
 
   function stopStream() {
+    streamVersion += 1;
     stoppedByUs = true;
     window.clearTimeout(reconnectTimer);
     reconnectTimer = 0;
@@ -262,11 +263,13 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
   }
 
   async function openStream() {
+    const version = ++streamVersion;
     closeSource();
     window.clearTimeout(reconnectTimer);
     reconnectTimer = 0;
     if (!mounted) return;
     const sid = sessionId();
+    const current = () => mounted && version === streamVersion && sid === sessionId();
     if (!sid) {
       error.value = "";
       streaming.value = false;
@@ -278,7 +281,7 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
     stoppedByUs = false;
     try {
       const tokenOut = await apiCreateDeviceLogStreamToken(sid);
-      if (!mounted || stoppedByUs) return;
+      if (!current() || stoppedByUs) return;
       const token = (tokenOut.access_token || "").trim();
       if (!token) throw new Error("短时流令牌为空");
       const params = new URLSearchParams({
@@ -287,36 +290,37 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
       });
       if (android && tag.value.trim()) params.set("tag", tag.value.trim());
       const url = `${apiPath(`/device-remote-sessions/${encodeURIComponent(sid)}/logs/stream`)}?${params}`;
-      es = new EventSource(url);
+      const source = new EventSource(url);
+      let openedAt: number | undefined;
+      es = source;
       streaming.value = true;
-      es.onopen = () => {
-        if (!mounted) {
-          closeSource();
-          return;
-        }
+      const isLiveSource = () => current() && es === source;
+      source.onopen = () => {
+        if (!isLiveSource()) return;
         error.value = "";
         status.value = "实时";
         openedAt = performance.now();
       };
-      es.onmessage = (ev) => {
+      source.onmessage = (ev) => {
+        if (!isLiveSource()) return;
         const raw = String(ev.data || "");
         if (!raw) return;
         seq += 1;
         pending.push({ k: seq, ...parseLine(raw, android) });
       };
-      es.onerror = () => {
-        if (stoppedByUs || !mounted) return;
+      source.onerror = () => {
+        if (!isLiveSource() || stoppedByUs) return;
         closeSource();
         stopFlush();
         streaming.value = false;
-        const ranLong = openedAt > 0 && performance.now() - openedAt > 15_000;
+        const ranLong = openedAt !== undefined && performance.now() - openedAt > 15_000;
         if (ranLong) reconnects = 0;
         if (reconnects < MAX_RECONNECT) {
           reconnects += 1;
           error.value = "";
           status.value = `重连中（${reconnects}/${MAX_RECONNECT}）`;
           reconnectTimer = window.setTimeout(() => {
-            if (mounted && !stoppedByUs) void openStream();
+            if (current() && !stoppedByUs) void openStream();
           }, RECONNECT_MS);
           return;
         }
@@ -325,8 +329,8 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
       };
       startFlush();
     } catch (cause) {
+      if (!current()) return;
       streaming.value = false;
-      if (!mounted) return;
       error.value = cause instanceof Error ? cause.message : "无法开始日志流";
       status.value = "未开始";
     }
@@ -427,7 +431,11 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
   watch(
     () => remoteDialogState.value?.session?.id || "",
     (sid, previous) => {
-      if (!mounted || !sid || sid === previous) return;
+      if (!mounted || sid === previous) return;
+      if (!sid) {
+        stopStream();
+        return;
+      }
       reconnects = 0;
       void openStream();
     },

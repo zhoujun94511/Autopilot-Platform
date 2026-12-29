@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
@@ -445,13 +446,25 @@ async def api_stream_device_logs(
     try:
         try:
             remote_svc.assert_device_log_stream_access(db, session_id, auth)
-            remote_svc.request_device_log_control(
-                db,
-                session_id,
-                auth,
-                name="log.start",
-                payload={"level": (level or "I").upper(), "tag": tag or ""},
-            )
+            is_readonly_viewer = False
+            try:
+                sess_info = remote_svc.get_remote_session(db, session_id, auth)
+                is_readonly_viewer = (
+                    getattr(sess_info, "participant_role", "controller") != "controller"
+                )
+            except (LookupError, PermissionError, ValueError):
+                is_readonly_viewer = False
+            if not (
+                is_readonly_viewer
+                and device_log_bus.subscriber_count(session_id) > 0
+            ):
+                remote_svc.request_device_log_control(
+                    db,
+                    session_id,
+                    auth,
+                    name="log.start",
+                    payload={"level": (level or "I").upper(), "tag": tag or ""},
+                )
         except PermissionError as exc:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
@@ -467,37 +480,59 @@ async def api_stream_device_logs(
     finally:
         db.close()
 
-    cursor, snapshot = device_log_bus.subscribe(session_id)
+    def _stream_access_alive() -> bool:
+        if device_log_bus.is_closed(session_id):
+            return False
+        check_db = factory()
+        try:
+            remote_svc.assert_device_log_stream_access(
+                check_db, session_id, auth
+            )
+            return True
+        except (LookupError, PermissionError, ValueError):
+            return False
+        finally:
+            check_db.close()
 
     async def _events():
-        current = cursor
+        subscribed = False
+        last_keepalive = time.monotonic()
         try:
+            current, snapshot = device_log_bus.subscribe(session_id)
+            subscribed = True
             yield "retry: 86400000\n: connected\n\n"
             for line in snapshot:
                 yield f"data: {line}\n\n"
             while True:
                 if await request.is_disconnected():
                     return
+                if device_log_bus.is_closed(session_id):
+                    return
                 current, lines = await asyncio.to_thread(
-                    device_log_bus.wait_lines, session_id, current, 15.0
+                    device_log_bus.wait_lines, session_id, current, 2.0
                 )
+                if not await asyncio.to_thread(_stream_access_alive):
+                    return
                 if lines:
                     for line in lines:
                         yield f"data: {line}\n\n"
-                else:
+                    last_keepalive = time.monotonic()
+                elif time.monotonic() - last_keepalive >= 15.0:
                     yield ": keepalive\n\n"
+                    last_keepalive = time.monotonic()
         finally:
-            remaining = device_log_bus.unsubscribe(session_id)
-            if remaining == 0:
-                stop_db = factory()
-                try:
-                    remote_svc.request_device_log_control(
-                        stop_db, session_id, auth, name="log.stop"
-                    )
-                except (LookupError, PermissionError, ValueError):
-                    pass
-                finally:
-                    stop_db.close()
+            if subscribed:
+                remaining = device_log_bus.unsubscribe(session_id)
+                if remaining == 0:
+                    stop_db = factory()
+                    try:
+                        remote_svc.request_device_log_control(
+                            stop_db, session_id, auth, name="log.stop"
+                        )
+                    except (LookupError, PermissionError, ValueError):
+                        pass
+                    finally:
+                        stop_db.close()
 
     return StreamingResponse(
         _events(),

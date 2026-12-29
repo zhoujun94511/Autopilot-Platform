@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..core.db import Base
@@ -75,6 +75,10 @@ class LogicalCaseRow(Base):
     project_id: Mapped[str] = mapped_column(String(128), index=True, default="")
     case_key: Mapped[str] = mapped_column(String(128), default="", index=True)
     revision_id: Mapped[str] = mapped_column(String(64), default="")
+    requires_versioned_evidence: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
+    )
+    __mapper_args__ = {"version_id_col": revision_id, "version_id_generator": False}
     title: Mapped[str] = mapped_column(String(512), default="")
     description: Mapped[str] = mapped_column(Text, default="")
     preconditions_json: Mapped[str] = mapped_column(Text, default="[]")

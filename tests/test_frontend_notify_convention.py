@@ -21,10 +21,11 @@ def test_notify_convention_docs_exist():
     assert "xxxMsg" in md or "内联" in md
 
 
-def _fn_body(src: str, name: str, span: int = 900) -> str:
-    start = src.find(f"export async function {name}")
-    assert start >= 0, name
-    return src[start : start + span]
+def _fn_body(src: str, name: str) -> str:
+    # Named top-level functions in the checked TS and Vue files close at column zero.
+    match = re.search(rf"^(?:export )?async function {re.escape(name)}\(.*?^}}[ \t]*$", src, re.M | re.S)
+    assert match is not None, name
+    return match.group()
 
 
 def test_list_actions_use_notify_not_form_msg():
@@ -58,10 +59,10 @@ def test_list_actions_use_notify_not_form_msg():
 def test_form_bound_results_still_use_inline_msg():
     """表单提交结果仍走内联通道（不强制改 Toast）。"""
     exec_src = (FE / "composables" / "mcExecActions.ts").read_text(encoding="utf-8")
-    create_job = _fn_body(exec_src, "onCreateJob", span=2000)
+    create_job = _fn_body(exec_src, "onCreateJob")
     assert "jobMsg" in create_job
 
-    upload = _fn_body(exec_src, "onUpload", span=500)
+    upload = _fn_body(exec_src, "onUpload")
     assert "artMsg" in upload
 
     admin_src = (FE / "composables" / "mcAdminActions.ts").read_text(encoding="utf-8")
@@ -188,34 +189,28 @@ def test_toast_kind_ttl_and_stack_tokens():
     assert 'notify(reason, "warn")' in remote
 
 
-def _script_fn(src: str, name: str, span: int = 800) -> str:
-    start = src.find(f"async function {name}")
-    assert start >= 0, name
-    return src[start : start + span]
-
-
 def test_notify_alignment_silent_success_and_inline_validation():
     """审计对齐：列表静默成功补回执；表单校验不走 Toast；文件动作失败不双写。"""
     docs = (FE / "components" / "design" / "DesignDocsPanel.vue").read_text(encoding="utf-8")
-    remove_doc = _script_fn(docs, "onRemove")
+    remove_doc = _fn_body(docs, "onRemove")
     assert "已删除文档" in remove_doc
     assert "info.value" in remove_doc
-    remove_req = _script_fn(docs, "onRemoveReq")
+    remove_req = _fn_body(docs, "onRemoveReq")
     assert "已删除需求" in remove_req
     assert "info.value" in remove_req
 
     invite = (FE / "components" / "projects" / "ProjectInviteCard.vue").read_text(
         encoding="utf-8"
     )
-    revoke = _script_fn(invite, "onRevoke")
+    revoke = _fn_body(invite, "onRevoke")
     assert 'notify("已撤销邀请", "success")' in revoke
     assert "error.value = apiErrorMessage" not in revoke
 
     ios = (FE / "components" / "remote" / "RemoteIosControls.vue").read_text(encoding="utf-8")
     assert "function reportError" in ios
-    assert "reportError(exc)" in _script_fn(ios, "checkAlert", 400)
-    assert "reportError(exc)" in _script_fn(ios, "doAlert", 400)
-    assert "reportError(exc)" in _script_fn(ios, "sendKey", 400)
+    assert "reportError(exc)" in _fn_body(ios, "checkAlert")
+    assert "reportError(exc)" in _fn_body(ios, "doAlert")
+    assert "reportError(exc)" in _fn_body(ios, "sendKey")
 
     info = (FE / "components" / "remote" / "RemoteDeviceInfoPanel.vue").read_text(
         encoding="utf-8"
@@ -237,11 +232,15 @@ def test_notify_alignment_silent_success_and_inline_validation():
     assert 'notify("请填写设备池名称"' not in pools
 
     runners = (FE / "components" / "RunnersPanel.vue").read_text(encoding="utf-8")
+    runner_modal = (
+        FE / "components" / "runners" / "RunnerDeviceManagerModal.vue"
+    ).read_text(encoding="utf-8")
     assert 'notify("请勾选待注册设备"' not in runners
-    assert "deviceActionResult.value =" in _script_fn(runners, "applyDeviceSelection", 500)
+    assert 'notify("请勾选待注册设备"' not in runner_modal
+    assert "actionResult.value =" in _fn_body(runner_modal, "applyDeviceSelection")
     assert 'provisionError.value = "请选择归属组织并填写节点 ID"' in runners
     assert 'notify("请选择归属组织并填写节点 ID"' not in runners
 
     app = (FE / "App.vue").read_text(encoding="utf-8")
     assert "Global Error Toast banner" not in app
-    assert "shell.error，不是 Toast" in app
+    assert re.search(r'<div\b[^>]*\bv-if="error"[^>]*\brole="alert"[^>]*>', app)

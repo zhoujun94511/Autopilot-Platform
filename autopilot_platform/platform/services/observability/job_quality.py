@@ -138,7 +138,7 @@ def job_quality_snapshot(
     rq = (
         select(ReportRow, JobRow.project_id)
         .join(JobRow, JobRow.id == ReportRow.job_id)
-        .where(ReportRow.result_json_path != "")
+        .where(ReportRow.result_json_path != "", ReportRow.pending_delete_at.is_(None))
         .order_by(ReportRow.created_at.desc())
         .limit(lim * 2)
     )

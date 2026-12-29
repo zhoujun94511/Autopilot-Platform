@@ -145,6 +145,8 @@ def testcase_to_dict(tc: TestCase) -> dict[str, Any]:
             "fault": _shell_to_list(tc.fault),
         },
     }
+    if tc.expected_results:
+        d["expected_results"] = list(tc.expected_results)
     if schema_ver:
         d["schema_version"] = schema_ver
     for key in (
@@ -153,6 +155,7 @@ def testcase_to_dict(tc: TestCase) -> dict[str, Any]:
         "automation_case_id",
         "revision_id",
         "case_key",
+        "import_content_sha256",
     ):
         val = str(getattr(tc, key, "") or "").strip()
         if val:
@@ -314,6 +317,9 @@ def dict_to_testcase(d: dict[str, Any]) -> TestCase:
         automation_case_id=str(d.get("automation_case_id") or ""),
         revision_id=str(d.get("revision_id") or ""),
         case_key=str(d.get("case_key") or ""),
+        import_content_sha256=str(d.get("import_content_sha256") or ""),
+        expected_results=[text for text in d["expected_results"] if isinstance(text, str) and text.strip()]
+        if isinstance(d.get("expected_results"), list) else [],
     )
     tc.before = _list_to_shell("before", shells.get("before"))
     tc.case = _list_to_shell("case", shells.get("case"))

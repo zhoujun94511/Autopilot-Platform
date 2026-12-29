@@ -81,19 +81,38 @@ def test_remote_files_panel_componentized():
     assert "event.get(\"install\")" in transfer
 
 
+def _remote_dialog_sources() -> tuple[str, str, str, str, str]:
+    dialog = (FE / "components" / "RemoteDeviceDialog.vue").read_text(encoding="utf-8")
+    webrtc_ts = (FE / "composables" / "remote" / "useRemoteWebRtc.ts").read_text(
+        encoding="utf-8"
+    )
+    input_ts = (FE / "composables" / "remote" / "useRemoteInputActions.ts").read_text(
+        encoding="utf-8"
+    )
+    quality_ts = (FE / "composables" / "remote" / "useRemoteQualityStats.ts").read_text(
+        encoding="utf-8"
+    )
+    return dialog, webrtc_ts, input_ts, quality_ts, "\n".join(
+        (dialog, webrtc_ts, input_ts, quality_ts)
+    )
+
+
 def test_remote_dialog_and_composables_exist():
     assert (FE / "components" / "RemoteDeviceDialog.vue").is_file()
     assert (FE / "composables" / "useRemoteSession.ts").is_file()
-    dialog = (FE / "components" / "RemoteDeviceDialog.vue").read_text(encoding="utf-8")
-    assert "RTCPeerConnection" in dialog
+    assert (FE / "composables" / "remote" / "useRemoteWebRtc.ts").is_file()
+    assert (FE / "composables" / "remote" / "useRemoteInputActions.ts").is_file()
+    assert (FE / "composables" / "remote" / "useRemoteQualityStats.ts").is_file()
+    dialog, webrtc_ts, input_ts, _, combined = _remote_dialog_sources()
+    assert "RTCPeerConnection" in webrtc_ts
     assert dialog.find("const readonlySession") < dialog.find("const stageStreaming")
-    assert "postSignaling" in dialog
-    assert "pollSignaling" in dialog
+    assert "postSignaling" in webrtc_ts
+    assert "pollSignaling" in webrtc_ts
     assert "pollMedia" in dialog
     assert "prefersMjpeg" in dialog
-    assert "function emitTo(" in dialog
-    assert "emitInputFallback" in dialog
-    assert "needsSignalingDrain" in dialog or "drainSignaling" in dialog
+    assert "function emitTo(" in input_ts
+    assert "emitInputFallback" in input_ts
+    assert "needsSignalingDrain" in combined or "drainSignaling" in combined
     assert "apiPostRemoteCommand" in dialog
     stream_panel = (FE / "components" / "remote" / "RemoteStreamPanel.vue").read_text(
         encoding="utf-8"
@@ -237,7 +256,7 @@ def test_can_open_remote_gate_semantics():
     actions = (FE / "composables" / "mcExecActions.ts").read_text(encoding="utf-8")
     assert "canObserveRemote(device, sessionUser.value)" in actions
     assert "canOpenRemote(device, sessionUser.value)" in actions
-    dialog = (FE / "components" / "RemoteDeviceDialog.vue").read_text(encoding="utf-8")
+    dialog, webrtc_ts, _, _, _ = _remote_dialog_sources()
     assert 'mode === "viewer"' in dialog
     assert "apiLeaveRemoteParticipant" in dialog
     assert "applyParticipantRole" in dialog
@@ -250,7 +269,8 @@ def test_can_open_remote_gate_semantics():
     assert "handleRemoteSessionEnded" in dialog
     assert "session.closed" in dialog
     assert "isSignalingForThisPeer" in dialog
-    assert "participant_role" in dialog.split("const offerBody", 1)[1].split("async function collectWebRtcStats", 1)[0]
+    offer_block = webrtc_ts.split("const offerBody", 1)[1].split("};", 1)[0]
+    assert "participant_role" in offer_block
     clipboard = (FE / "components" / "remote" / "RemoteClipboardPanel.vue").read_text(
         encoding="utf-8"
     )
@@ -263,23 +283,27 @@ def test_can_open_remote_gate_semantics():
 
 
 def test_remote_dialog_webrtc_and_touch_wiring():
-    dialog = (FE / "components" / "RemoteDeviceDialog.vue").read_text(encoding="utf-8")
-    assert "RTCPeerConnection" in dialog
+    dialog, webrtc_ts, input_ts, _, combined = _remote_dialog_sources()
+    assert "RTCPeerConnection" in webrtc_ts
     assert "xwide" in dialog
     assert " wide" not in dialog.split("<ApModal", 1)[1].split(">", 1)[0]
     # 对齐 WebAppFlaskscrcpy：浏览器不自建 input，而用 ondatachannel
-    assert "ondatachannel" in dialog
-    assert "client-bootstrap" in dialog
-    assert 'createDataChannel("input"' not in dialog
-    assert "pollTimer = null" not in dialog.split("function startTransport", 1)[1].split("function recoverWebRtcAfterTransport", 1)[0]
-    assert "participant_id" in dialog.split("const offerBody", 1)[1].split("async function collectWebRtcStats", 1)[0]
-    assert "resendWebRtcOfferIfNeeded" in dialog
-    assert "renegotiateWebRtc" in dialog
-    assert "recoverWebRtcAfterTransport" in dialog
-    assert "schedulePcRecovery" in dialog
-    assert "startOfferRetry" in dialog
-    assert "MAX_OFFER_RETRIES" in dialog
-    assert "stopOfferRetry" in dialog
+    assert "ondatachannel" in webrtc_ts
+    assert "client-bootstrap" in webrtc_ts
+    assert 'createDataChannel("input"' not in combined
+    start_transport_block = dialog.split("function startTransport", 1)[1].split(
+        "function stopFallbackPoll", 1
+    )[0]
+    assert "pollTimer = null" not in start_transport_block
+    offer_block = webrtc_ts.split("const offerBody", 1)[1].split("};", 1)[0]
+    assert "participant_id" in offer_block
+    assert "resendWebRtcOfferIfNeeded" in webrtc_ts
+    assert "renegotiateWebRtc" in webrtc_ts
+    assert "recoverWebRtcAfterTransport" in webrtc_ts
+    assert "schedulePcRecovery" in webrtc_ts
+    assert "startOfferRetry" in webrtc_ts
+    assert "MAX_OFFER_RETRIES" in webrtc_ts
+    assert "stopOfferRetry" in webrtc_ts
     transport = (FE / "composables" / "remote" / "useRemoteTransport.ts").read_text(encoding="utf-8")
     assert "remoteWebSocketUrl" in transport
     assert "WS_READY_TIMEOUT_MS" in transport
@@ -346,14 +370,12 @@ def test_remote_dialog_webrtc_and_touch_wiring():
     assert "等待 WDA/HEVC" in dialog
     assert "等待 MJPEG 首帧" in dialog
     assert "等待 HEVC 首帧" in dialog
-    assert "if (!useMjpeg.value)" in dialog.split("function startTransport", 1)[1].split(
-        "async function recoverWebRtcAfterTransport", 1
-    )[0]
-    assert "sendIosHome" in dialog or "Home" in dialog
-    assert "sendIosHardwareButton" in dialog
-    assert 'dispatchRemoteCommand({' in dialog
-    assert 't: "home"' in dialog
-    assert "sendRemoteCommand({ t: \"home\"" not in dialog
+    assert "if (!useMjpeg.value)" in start_transport_block
+    assert "sendIosHome" in combined or "Home" in combined
+    assert "sendIosHardwareButton" in input_ts
+    assert 'dispatchRemoteCommand({' in input_ts
+    assert 't: "home"' in input_ts
+    assert "sendRemoteCommand({ t: \"home\"" not in combined
     session_src = (
         ROOT / "autopilot_platform" / "runner" / "remote" / "ios" / "session.py"
     ).read_text(encoding="utf-8")
@@ -365,8 +387,8 @@ def test_remote_dialog_webrtc_and_touch_wiring():
     )
     assert 'iosApp.value ? "/Documents"' in files_panel
     assert 'next ? "/Documents"' in files_panel
-    assert "sendIosLock" not in dialog
-    assert "二期" not in dialog
+    assert "sendIosLock" not in combined
+    assert "二期" not in combined
 
 
 def test_reserve_dialog_hints_remote_after_occupy():

@@ -33,13 +33,14 @@ import {
   artifacts,
   appBuilds,
 } from "./mcExecState";
-import { closeJobLog, closeJobReport } from "./mcExecActions";
+import { closeJobLog, closeJobReport, resetReportComparison } from "./mcExecActions";
 import { resolvePersonaLandingTab } from "./personaLanding";
 import { filterProjectId, orgs } from "./mcProjectsState";
 import { scopesForTab } from "./mcRefreshScopes";
 import { closeRemoteDialog } from "./useRemoteSession";
 import { reserveDialogState } from "./useReserveDialog";
 import { clearTransientNotifications } from "./useNotify";
+import { resetWorkspace } from "./mcProjectsActions";
 
 export type SessionDeps = {
   activeTab: Ref<string>;
@@ -57,6 +58,13 @@ export type SessionDeps = {
 let d: SessionDeps;
 let sessionChangeBound = false;
 let lastPlatformBootId = "";
+let workspaceUserId: string | undefined;
+
+function prepareWorkspace(userId?: string) {
+  if (userId === workspaceUserId) return;
+  workspaceUserId = userId;
+  resetWorkspace(userId);
+}
 
 export function bindSessionDeps(deps: SessionDeps): void {
   d = deps;
@@ -69,6 +77,11 @@ export function bindSessionDeps(deps: SessionDeps): void {
         clearAuthenticatedUi();
         return;
       }
+      const nextUserId = session.user?.id || S.user.value?.id;
+      if (S.loggedIn.value && nextUserId !== S.user.value?.id) {
+        clearAuthenticatedUi();
+      }
+      prepareWorkspace(nextUserId);
       S.jwt.value = session.access_token;
       if (session.user) S.user.value = session.user;
       d?.onAuthChanged?.();
@@ -90,6 +103,11 @@ function closeSessionOverlays() {
 }
 
 function clearAuthenticatedUi() {
+  S.loginForm.password = "";
+  S.sessionHydrating.value = false;
+  workspaceUserId = undefined;
+  resetWorkspace();
+  resetReportComparison();
   closeSessionOverlays();
   d.stopPolling();
   lastPlatformBootId = "";
@@ -119,11 +137,53 @@ export async function refreshSsoStatus() {
   }
 }
 
+const SSO_INIT_STORAGE_KEY = "ap-mc-sso-init";
+const SSO_PENDING_INVITE_KEY = "ap-mc-sso-pending-invite";
+
+let ssoAlreadyHydrated = false;
+
+function markSsoInitiated(provider: "oidc" | "saml") {
+  try {
+    sessionStorage.setItem(
+      SSO_INIT_STORAGE_KEY,
+      JSON.stringify({ provider, ts: Date.now() }),
+    );
+    const invite = new URLSearchParams(window.location.search).get("invite")?.trim();
+    if (invite) {
+      sessionStorage.setItem(SSO_PENDING_INVITE_KEY, invite);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function consumeSsoInitFlag() {
+  try {
+    sessionStorage.removeItem(SSO_INIT_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function restorePendingInvite(url: URL) {
+  try {
+    const pending = (sessionStorage.getItem(SSO_PENDING_INVITE_KEY) || "").trim();
+    sessionStorage.removeItem(SSO_PENDING_INVITE_KEY);
+    if (pending && !url.searchParams.get("invite")) {
+      url.searchParams.set("invite", pending);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 export function onOidcLogin() {
+  markSsoInitiated("oidc");
   window.location.href = "/api/v1/auth/oidc/start";
 }
 
 export function onSamlLogin() {
+  markSsoInitiated("saml");
   window.location.href = "/api/v1/auth/saml/login";
 }
 
@@ -154,6 +214,7 @@ function clearSsoParams(url: URL, hashParams: URLSearchParams, searchParams: URL
 }
 
 export async function consumeSsoCallbackFromUrl(): Promise<boolean> {
+  ssoAlreadyHydrated = false;
   const url = new URL(window.location.href);
   const hashRaw = url.hash.startsWith("#") ? url.hash.slice(1) : url.hash;
   const hashParams = new URLSearchParams(hashRaw);
@@ -174,6 +235,7 @@ export async function consumeSsoCallbackFromUrl(): Promise<boolean> {
     try {
       const out = await postIdeHandoffConsume(ideCode);
       await applyAuthSession(out);
+      ssoAlreadyHydrated = true;
       return true;
     } catch {
       return false;
@@ -185,6 +247,7 @@ export async function consumeSsoCallbackFromUrl(): Promise<boolean> {
     return false;
   }
 
+  consumeSsoInitFlag();
   const token =
     hashParams.get("access_token") || searchParams.get("access_token") || "";
   const refresh =
@@ -198,12 +261,16 @@ export async function consumeSsoCallbackFromUrl(): Promise<boolean> {
   if (!token || !username) return false;
   const role = roleFromJwt(token, roleHint);
   if (S.loggedIn.value) clearAuthenticatedUi();
+  S.loginForm.password = "";
   beginAuthSession();
+  prepareWorkspace(user_id);
   S.jwt.value = token;
   S.user.value = { id: user_id, username, role };
   saveJwt(token);
   if (refresh) saveRefresh(refresh);
+  else noteRefreshCookieActive();
   saveUser(S.user.value);
+  restorePendingInvite(url);
   clearSsoParams(url, hashParams, searchParams);
   requireDeps().onAuthChanged?.();
   return true;
@@ -211,8 +278,12 @@ export async function consumeSsoCallbackFromUrl(): Promise<boolean> {
 
 export async function refreshHealth() {
   const authVersion = getAuthSessionVersion();
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 3_000);
   try {
-    const h = (await fetch("/health").then((r) => r.json())) as Record<string, unknown>;
+    const response = await fetch("/health", { signal: controller.signal });
+    if (!response.ok) throw new Error("Platform health check failed");
+    const h = await response.json() as Record<string, unknown>;
     if (authVersion !== getAuthSessionVersion()) return false;
     S.healthOk.value = h.status === "ok";
     const bootId = String(h.platform_boot_id || "");
@@ -222,6 +293,8 @@ export async function refreshHealth() {
   } catch {
     if (authVersion === getAuthSessionVersion()) S.healthOk.value = false;
     return false;
+  } finally {
+    window.clearTimeout(timeout);
   }
 }
 
@@ -230,6 +303,7 @@ export async function onLogin(ev: Event) {
   S.loginError.value = "";
   try {
     const out = await postLogin(S.loginForm.username, S.loginForm.password);
+    S.loginForm.password = "";
     await applyAuthSession(out);
   } catch (e) {
     S.loginError.value = apiErrorMessage(e);
@@ -240,31 +314,35 @@ export async function applyAuthSession(
   accessOrPair: string | TokenPair,
   u?: AuthUser,
 ) {
-  const deps = requireDeps();
+  requireDeps();
   if (S.loggedIn.value) clearAuthenticatedUi();
+  S.loginForm.password = "";
   beginAuthSession();
   const authVersion = getAuthSessionVersion();
-  const current = () => authVersion === getAuthSessionVersion() && S.loggedIn.value;
-  if (typeof accessOrPair === "string") {
-    S.jwt.value = accessOrPair;
-    if (u) S.user.value = u;
-    saveJwt(accessOrPair);
-    if (u) saveUser(u);
-  } else {
-    S.jwt.value = accessOrPair.access_token;
-    S.user.value = accessOrPair.user;
-    saveJwt(accessOrPair.access_token);
-    saveUser(accessOrPair.user);
-    if (accessOrPair.refresh_token) {
-      // postLogin 已 Set-Cookie + noteRefreshCookieActive；邀请等路径需 body 换 Cookie
-      if (hasRefreshSession() && !loadRefresh()) {
-        noteRefreshCookieActive();
-      } else {
-        saveRefresh(accessOrPair.refresh_token);
-        await tryRefreshSession();
-      }
+  const nextUser = typeof accessOrPair === "string" ? u || S.user.value : accessOrPair.user;
+  prepareWorkspace(nextUser?.id);
+  S.sessionHydrating.value = true;
+  const token = typeof accessOrPair === "string" ? accessOrPair : accessOrPair.access_token;
+  const refresh = typeof accessOrPair === "string" ? undefined : accessOrPair.refresh_token;
+  try {
+    const hadRefreshBefore = hasRefreshSession();
+    S.jwt.value = token;
+    S.user.value = nextUser ?? null;
+    saveJwt(token);
+    saveUser(nextUser ?? null);
+    if (refresh && (!hadRefreshBefore || loadRefresh())) {
+      saveRefresh(refresh);
+      await tryRefreshSession();
     }
+    await finishAuthSession(authVersion);
+  } finally {
+    if (authVersion === getAuthSessionVersion()) S.sessionHydrating.value = false;
   }
+}
+
+async function finishAuthSession(authVersion: number) {
+  const deps = requireDeps();
+  const current = () => authVersion === getAuthSessionVersion() && S.loggedIn.value;
   if (!current()) return;
   deps.onAuthChanged?.();
   await deps.refreshOrgs();
@@ -308,14 +386,19 @@ export async function bootstrap() {
   try {
     await deps.waitForInitialRoute();
     const fromSso = await consumeSsoCallbackFromUrl();
+    if (fromSso && ssoAlreadyHydrated) {
+      return;
+    }
     if (!(fromSso || S.loggedIn.value || hasRefreshSession()) || !(await ensureFreshSession())) {
       void refreshHealth();
       return;
     }
-    if (!scopesForTab(deps.activeTab.value).includes("projects")) {
-      await deps.refreshOrgs();
-      await deps.refreshProjects();
-    }
+    prepareWorkspace(S.user.value?.id);
+    const authVersion = getAuthSessionVersion();
+    await deps.refreshOrgs();
+    if (authVersion !== getAuthSessionVersion()) return;
+    await deps.refreshProjects();
+    if (authVersion !== getAuthSessionVersion()) return;
     await deps.enforceRouteAccess();
     // The overview can show its loading state while the first scoped requests run.
     if (deps.activeTab.value === "dashboard") S.sessionHydrating.value = false;

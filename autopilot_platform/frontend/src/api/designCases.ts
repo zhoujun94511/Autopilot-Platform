@@ -43,11 +43,14 @@ export type IntentStep = {
   target?: string;
   value?: string;
   platform_hint?: string;
+  channel?: "ui" | "http" | "auto";
+  expected_result?: string;
   text: string;
 };
 
 export type LogicalCase = {
   schema_version?: string;
+  revision_id?: string;
   logical_case_id: string;
   case_key: string;
   project_id: string;
@@ -59,6 +62,7 @@ export type LogicalCase = {
   logical_steps: string[];
   intent_steps?: IntentStep[];
   expected_results: string[];
+  expectation_coverage?: { expected_result: string; step_id: string; status: "linked" | "visible" | "manual"; target: string }[];
   generation_metadata?: {
     generator?: string;
     degraded?: boolean;
@@ -169,6 +173,7 @@ export async function batchGenerateLogicalCases(body: {
 export async function patchLogicalCase(
   caseId: string,
   body: {
+    expected_revision_id?: string;
     title?: string;
     priority?: string;
     review_status?: string;
@@ -242,6 +247,7 @@ export type EnqueueApprovedJobBody = {
   project_id: string;
   artifact_id: string;
   logical_case_ids?: string[];
+  entry_paths_by_case?: Record<string, string>;
   name?: string;
   app_build_id?: string;
   platform?: string;

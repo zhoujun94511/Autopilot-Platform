@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from ..model.mapfile import Locator, MapFile
+from ..model.mapfile import Locator, MapFile, map_file_stem
 
 
 _VAR_BRACE = re.compile(r"\$\{([^}]+)}")
@@ -35,6 +35,18 @@ _DIRECT_LOCATOR_PREFIXES = {
     "linktext": "TEXT",
     "commonid": "ID",
 }
+
+
+def _looks_like_fallback_segment(seg: str) -> bool:
+    s = seg.strip()
+    if not s:
+        return False
+    if "${" in s or _VAR_DOLLAR.search(s) or _COLUMN.match(s):
+        return True
+    if s.startswith("map::"):
+        return True
+    head, sep, _ = s.partition("::")
+    return bool(sep and head in _DIRECT_LOCATOR_PREFIXES)
 
 
 class ExecutionContext:
@@ -81,6 +93,10 @@ class ExecutionContext:
 
     # ---- 对象库 ----
     def register_map(self, mapfile: MapFile) -> None:
+        # 工程树和旧用例可按文件名引用，显式声明的对象库名称优先。
+        file_name = map_file_stem(mapfile.source_path)
+        if file_name:
+            self.maps.setdefault(file_name, mapfile)
         self.maps[mapfile.name] = mapfile
 
     def resolve_locator(self, ref: str) -> Optional[Locator]:
@@ -104,8 +120,9 @@ class ExecutionContext:
             if el is None or loc is None:
                 raise KeyError(f"对象库元素未找到: {map_name}::{el_name}")
             return loc
-        if len(parts) == 2 and parts[0] in _DIRECT_LOCATOR_PREFIXES:
-            return Locator(type=_DIRECT_LOCATOR_PREFIXES[parts[0]], value=parts[1])
+        direct = ref.split("::", 1)
+        if len(direct) == 2 and direct[0] in _DIRECT_LOCATOR_PREFIXES:
+            return Locator(type=_DIRECT_LOCATOR_PREFIXES[direct[0]], value=direct[1])
         return None
 
     # ---- 参数值解析 ----
@@ -114,15 +131,17 @@ class ExecutionContext:
         if raw is None:
             return None
         stripped = raw.strip()
-        # 容错值列表 a||b||c：从左到右解析，取首个「非空」结果；全空则返回最后一段解析值。
-        # 每段递归解析（可含 ${}/COLUMN(...)/map::），段内不再含 ||，无递归风险。
+        # 容错值列表 a||b||c：仅当片段像变量/列绑定/定位符回退表达式时才按 || 拆分，
+        # 避免误伤 SQL/JS/JSON/SSH 中的逻辑或/拼接运算符。
         if "||" in stripped:
-            last: Any = None
-            for part in stripped.split("||"):
-                last = self.resolve(part.strip())
-                if last is not None and str(last).strip() != "":
-                    return last
-            return last
+            segs = stripped.split("||")
+            if any(_looks_like_fallback_segment(seg) for seg in segs):
+                last: Any = None
+                for part in segs:
+                    last = self.resolve(part.strip())
+                    if last is not None and str(last).strip() != "":
+                        return last
+                return last
         # 整串恰为单个变量引用 → 保留对象类型（header/cookie 对象、dict、list 等）
         whole = _WHOLE_BRACE.match(stripped) or _WHOLE_DOLLAR.match(stripped)
         if whole and whole.group(1) in self.variables:
@@ -135,12 +154,13 @@ class ExecutionContext:
             if col in self.data_row:
                 return self.data_row[col]
             return self.expand_vars(default)
-        # 对象库 / 直接定位
-        if "::" in raw:
-            loc = self.resolve_locator(raw)
+        # 先展开变量再解析对象库 / 直接定位，使 xpath:://btn[@text='${name}'] 等生效
+        expanded = self.expand_vars(raw)
+        if "::" in expanded:
+            loc = self.resolve_locator(expanded)
             if loc is not None:
                 return loc
-        return self.expand_vars(raw)
+        return expanded
 
     def log(self, msg: str) -> None:
         self.logs.append(msg)

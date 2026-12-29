@@ -32,33 +32,37 @@ export class HevcCanvasPlayer {
   private pending: Uint8Array[] = [];
   private keyAskedAt = 0;
   private closed = false;
+  private configGen = 0;
 
   constructor(private readonly hooks: HevcPlaybackHooks) {}
 
   close(): void {
     this.closed = true;
+    this.configGen += 1;
     this.pending = [];
     this.closeDecoder();
   }
 
   async pushConfig(codec: string, description: Uint8Array): Promise<void> {
     if (this.closed) return;
+    const gen = ++this.configGen;
     const descriptionCopy = new Uint8Array(description);
-    this.config = {
+    const nextConfig: VideoDecoderConfig = {
       codec,
       description: descriptionCopy,
       optimizeForLatency: true,
     };
+    this.config = nextConfig;
     this.configuring = true;
     let supported = false;
     try {
-      const res = await VideoDecoder.isConfigSupported(this.config);
+      const res = await VideoDecoder.isConfigSupported(nextConfig);
       supported = !!res.supported;
     } catch {
       supported = false;
     }
-    if (this.closed) return;
-    if (!supported || !this.config) {
+    if (this.closed || gen !== this.configGen) return;
+    if (!supported) {
       this.configuring = false;
       this.pending = [];
       this.hooks.onUnsupported("浏览器无法解码这路 HEVC");
@@ -67,13 +71,15 @@ export class HevcCanvasPlayer {
     try {
       this.closeDecoder();
       this.decoder = this.buildDecoder();
-      this.decoder.configure(this.config);
+      this.decoder.configure(nextConfig);
     } catch {
+      if (this.closed || gen !== this.configGen) return;
       this.configuring = false;
       this.pending = [];
       this.hooks.onUnsupported("浏览器无法配置 HEVC 解码器");
       return;
     }
+    if (this.closed || gen !== this.configGen) return;
     this.gotKey = false;
     this.needsResync = false;
     this.configuring = false;
@@ -98,17 +104,21 @@ export class HevcCanvasPlayer {
   private buildDecoder(): VideoDecoder {
     return new VideoDecoder({
       output: (frame) => {
-        const canvas = this.hooks.canvas();
-        const ctx = canvas?.getContext("2d");
-        if (ctx && canvas) {
-          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-            canvas.width = frame.displayWidth;
-            canvas.height = frame.displayHeight;
+        try {
+          if (this.closed) return;
+          const canvas = this.hooks.canvas();
+          const ctx = canvas?.getContext("2d");
+          if (ctx && canvas) {
+            if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+              canvas.width = frame.displayWidth;
+              canvas.height = frame.displayHeight;
+            }
+            ctx.drawImage(frame, 0, 0);
+            this.hooks.onFrame(frame.displayWidth, frame.displayHeight);
           }
-          ctx.drawImage(frame, 0, 0);
-          this.hooks.onFrame(frame.displayWidth, frame.displayHeight);
+        } finally {
+          frame.close();
         }
-        frame.close();
       },
       error: () => {
         this.noteGap();

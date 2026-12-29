@@ -231,6 +231,7 @@ def _case_search_text(rr, kw_names: dict[str, str]) -> str:
         getattr(rr, "source_path", "") or "",
         getattr(rr, "tag", "") or "",
         getattr(rr, "platform", "") or "",
+        "flaky" if bool(getattr(rr, "flaky", False)) else "",
     ]
     for sr in getattr(rr, "results", None) or []:
         kid = str(getattr(sr, "keyword_id", "") or "")
@@ -282,8 +283,12 @@ def _build_context(
             "index": i,
             "id": cid,
             "name": rr.case_name,
+            "revision_id": (getattr(rr, "source_trace", None) or {}).get("revision_id", ""),
             "passed": rr.passed,
             "cancelled": rr.is_cancelled,
+            "flaky": bool(getattr(rr, "flaky", False)),
+            "retry_count": int(getattr(rr, "retry_count", 0) or 0),
+            "attempts": list(getattr(rr, "attempts", None) or []),
             "counts": counts,
             "source_path": getattr(rr, "source_path", "") or "",
             "platform": getattr(rr, "platform", "") or "",
@@ -477,6 +482,7 @@ table.data tr.row-fail td{background:#fffbfa}
 }
 .badge.pass{color:var(--pass); background:var(--pass-bg)}
 .badge.fail{color:var(--fail); background:var(--fail-bg)}
+.badge.flaky{color:#b54708; background:#fffaeb; border:1px solid #fedf89}
 .badge.muted{color:var(--muted); background:#f2f4f7}
 .st{
   display:inline-block; min-width:48px; text-align:center; font-size:11px; font-weight:700;
@@ -648,7 +654,7 @@ details.env>summary::-webkit-details-marker{display:none}
       <a href="#{{ c.id }}">{{ c.name }}</a>
       {% if c.tag %}<div class="case-meta">{{ c.tag }}</div>{% endif %}
      </td>
-     <td>{% if c.cancelled %}<span class="badge">已取消</span>{% elif c.passed %}<span class="badge pass">通过</span>{% else %}<span class="badge fail">未通过</span>{% endif %}</td>
+     <td>{% if c.cancelled %}<span class="badge">已取消</span>{% elif c.passed %}<span class="badge pass">通过</span>{% if c.flaky %} <span class="badge flaky">FLAKY (重试{{ c.retry_count }}次)</span>{% endif %}{% else %}<span class="badge fail">未通过</span>{% endif %}</td>
      <td>{{ c.platform or '—' }}</td>
      <td>{{ c.pass_count }}/{{ c.steps|length }}{% if c.fail_count %} <span class="badge fail">{{ c.fail_count }}</span>{% endif %}</td>
      <td>{{ fmt_dur(c.duration_ms) }}</td>
@@ -679,10 +685,11 @@ details.env>summary::-webkit-details-marker{display:none}
       {% if c.platform %}{{ c.platform }} · {% endif %}
       {% if c.device_udid %}{{ c.device_udid }} · {% endif %}
       {{ c.steps|length }} 步 · {{ fmt_dur(c.duration_ms) }}
+      {% if c.revision_id %} · 修订 <code>{{ c.revision_id }}</code>{% endif %}
      </div>
     </div>
     <div class="case-right">
-     {% if c.cancelled %}<span class="badge">已取消</span>{% elif c.passed %}<span class="badge pass">通过</span>{% else %}<span class="badge fail">未通过</span>{% endif %}
+     {% if c.cancelled %}<span class="badge">已取消</span>{% elif c.passed %}<span class="badge pass">通过</span>{% if c.flaky %} <span class="badge flaky">FLAKY (重试{{ c.retry_count }}次)</span>{% endif %}{% else %}<span class="badge fail">未通过</span>{% endif %}
      <div style="margin-top:4px">{{ c.pass_count }} 通过{% if c.fail_count %} / {{ c.fail_count }} 失败{% endif %}</div>
     </div>
    </summary>
@@ -719,6 +726,10 @@ details.env>summary::-webkit-details-marker{display:none}
       </td>
       <td>
        {{ s.comment or '—' }}
+       {% if s.expected_result %}
+       <div>业务期望：{{ s.expected_result }}</div>
+       <div class="case-meta">核验结果：{% if s.verification_status == 'passed' and s.status == 'PASS' %}已验证{% elif s.verification_status == 'failed' %}未通过{% elif s.fail_reason == 'manual_expectation' %}待人工核验{% else %}缺少验证证据{% endif %}</div>
+       {% endif %}
        {% if s.remark %}<div class="case-meta">{{ s.remark }}</div>{% endif %}
        {% if s.status == 'FAIL' and step_fail_label(s) %}
        <div style="margin-top:4px"><span class="attr">{{ step_fail_label(s) }}</span></div>

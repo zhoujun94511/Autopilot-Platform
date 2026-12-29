@@ -34,6 +34,7 @@ export const useExecStore = defineStore("exec", () => {
     artifactEntries: exec.artifactEntries,
     artifactEntriesLoading: exec.artifactEntriesLoading,
     artifactEntriesError: exec.artifactEntriesError,
+    jobSourceError: ExecActions.jobSourceError,
     uploadName: exec.uploadName,
     uploadFile: exec.uploadFile,
     uploadingArtifact: exec.uploadingArtifact,

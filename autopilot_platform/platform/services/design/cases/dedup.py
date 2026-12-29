@@ -16,14 +16,52 @@ def case_fingerprint(*, title: str, logical_steps: Sequence[str] | None=None) ->
     steps = [str(x).strip() for x in logical_steps or [] if str(x).strip()]
     return _norm_text((title or '') + '\n' + '\n'.join(steps))
 
-def text_similarity(a: str, b: str) -> float:
+_TOKEN_RE = re.compile(r'[\w\u4e00-\u9fff]+', re.UNICODE)
+
+
+def _token_set(norm_text: str) -> frozenset[str]:
+    return frozenset(_TOKEN_RE.findall(norm_text))
+
+
+def _exceeds_threshold(
+    left: str,
+    left_tokens: frozenset[str],
+    right: str,
+    right_tokens: frozenset[str],
+    threshold: float,
+) -> bool:
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    la, lb = len(left), len(right)
+    # 数学上界：SequenceMatcher.ratio() <= 2*min(la,lb)/(la+lb)
+    if 2 * min(la, lb) < threshold * (la + lb):
+        return False
+    # 词元重叠快速预过滤：当存在足够词元且完全无交集时跳过昂贵编辑距离
+    if left_tokens and right_tokens and left_tokens.isdisjoint(right_tokens):
+        return False
+    sm = SequenceMatcher(None, left, right)
+    if sm.quick_ratio() < threshold:
+        return False
+    return float(sm.ratio()) >= threshold
+
+
+def text_similarity(a: str, b: str, *, threshold: float | None = None) -> float:
     left = _norm_text(a)
     right = _norm_text(b)
     if not left or not right:
         return 0.0
     if left == right:
         return 1.0
-    return float(SequenceMatcher(None, left, right).ratio())
+    if threshold is not None:
+        la, lb = len(left), len(right)
+        if 2 * min(la, lb) < threshold * (la + lb):
+            return 0.0
+    sm = SequenceMatcher(None, left, right)
+    if threshold is not None and sm.quick_ratio() < threshold:
+        return 0.0
+    return float(sm.ratio())
 
 def _existing_fingerprints(db: Session, project_id: str, *, limit: int) -> list[str]:
     from autopilot_platform.platform.design.design_models import LogicalCaseRow
@@ -46,20 +84,24 @@ def filter_duplicate_drafts(db: Session, *, project_id: str, drafts: list[Any]) 
         return list(drafts), meta
     threshold = float(meta['threshold'])
     batch = int(meta['batch_size'])
-    existing = _existing_fingerprints(db, project_id, limit=batch)
+    existing = [(fp, _token_set(fp)) for fp in _existing_fingerprints(db, project_id, limit=batch)]
     kept: list[Any] = []
-    kept_fps: list[str] = []
+    kept_fps: list[tuple[str, frozenset[str]]] = []
     dropped = 0
     for draft in drafts:
         title = str(getattr(draft, 'title', '') or '')
         steps = list(getattr(draft, 'logical_steps', None) or [])
         fp = case_fingerprint(title=title, logical_steps=steps)
-        dup = any((text_similarity(fp, other) >= threshold for other in existing + kept_fps))
+        fp_tokens = _token_set(fp)
+        dup = any(
+            _exceeds_threshold(fp, fp_tokens, other_fp, other_tokens, threshold)
+            for other_fp, other_tokens in existing + kept_fps
+        )
         if dup:
             dropped += 1
             continue
         kept.append(draft)
-        kept_fps.append(fp)
+        kept_fps.append((fp, fp_tokens))
     if not kept and drafts:
         kept = [drafts[0]]
         meta['kept_one_fallback'] = True

@@ -50,7 +50,11 @@ def run(base: str) -> dict:
         "devices": [ANDROID, IOS], "summary": {"online": 2, "busy": 2, "free": 0,
                                              "by_platform": {}, "by_runner": {}},
     }
-    state = {"media": False, "failed": False, "expired": False, "frame": test_frame(320, 680)}
+    state = {
+        "media": False, "failed": False, "expired": False, "hold_release": False,
+        "frame": test_frame(320, 680),
+    }
+    held_releases = []
     requests = []
     inputs = []
     unexpected_origins = []
@@ -85,7 +89,10 @@ def run(base: str) -> dict:
             if method != "GET":
                 requests.append((method, path))
             if method == "DELETE":
-                route.fulfill(status=204)
+                if state["hold_release"]:
+                    held_releases.append(route)
+                else:
+                    route.fulfill(status=204)
             elif endpoint == "media-poll":
                 route.fulfill(json={"session_status": "ready", "messages": [state["frame"]] if state["media"] else []})
             elif endpoint == "signaling-poll":
@@ -120,8 +127,11 @@ def run(base: str) -> dict:
             context.route("**/*", handle)
             context.add_init_script(
                 "Object.entries(" + json.dumps({
-                    "mc_jwt": token, "mc_session": "1", "mc_user": json.dumps(USER), "mc_filter_org_id": ORG["id"],
-                    "mc_filter_project_id": PROJECT["id"], "autopilot-mc-theme": "light",
+                    "mc_jwt": token, "mc_session": "1", "mc_user": json.dumps(USER),
+                    f'ap.mc.workspace.v1:{USER["id"]}': json.dumps({
+                        "orgId": ORG["id"], "projectId": PROJECT["id"],
+                    }),
+                    "autopilot-mc-theme": "light",
                 }) + ").forEach(([key, value]) => localStorage.setItem(key, value));"
             )
             page = context.new_page()
@@ -233,6 +243,17 @@ def run(base: str) -> dict:
             state["failed"] = False
             controller.click()
             expect(dialog.get_by_role("status")).to_have_text("已连接 · MJPEG")
+            state["hold_release"] = True
+            with page.expect_request(lambda request: request.method == "DELETE"
+                                     and request.url.endswith(f"{remote_prefix}/controller")):
+                page.keyboard.press("Escape")
+                expect(dialog).to_be_hidden(timeout=2000)
+            assert len(held_releases) == 1
+            held_releases.pop().fulfill(status=204)
+            state["hold_release"] = False
+
+            controller.click()
+            expect(dialog.get_by_role("status")).to_have_text("已连接 · MJPEG")
             with page.expect_response(lambda response: response.request.method == "DELETE"
                                       and response.url.endswith(f"{remote_prefix}/controller")):
                 state["expired"] = True
@@ -244,6 +265,7 @@ def run(base: str) -> dict:
                     "viewports": [[1440, 900], [390, 844]], "remote_states": ["connecting", "controller",
                     "readonly viewer", "failure"], "touch_centers": [[160, 340], [340, 160]], "drag_mapped": True,
                     "exit_verified": ["controller close", "viewer leave", "focus restored",
+                                      "dialog dismissed while server release pending",
                                       "active remote removed on browser session expiry"],
                     "page_errors": errors, "external_http_requests": unexpected_origins}
         finally:

@@ -33,7 +33,7 @@ _device_config: dict = {}
 
 def _attach_lifecycle(client, device_id: str) -> None:
     """Best-effort lifecycle wiring（Platform 无 Socket.IO 广播，仅本地日志）。"""
-    if client is None:
+    if client is None or getattr(client, "_ap_lifecycle_attached", False):
         return
     try:
         from . import scrcpy_lifecycle
@@ -354,7 +354,7 @@ def get_client(device_id):
             mark("scrcpy.client.build.begin", udid=device_id)
             t_build = _time.monotonic()
             new_client = Client(device, **_client_kwargs(device_id))
-            if not new_client.start(threaded=True):
+            if not new_client.start(threaded=True, daemon_threaded=True):
                 new_client.stop()
                 mark(
                     "scrcpy.client.build.failed",
@@ -409,8 +409,13 @@ def reconfigure(device_id, **kwargs):
         return new_client
 
 
-def stop_client(device_id):
+def stop_client(device_id, *, expected_client=None):
     with _client_lock:
+        current = _clients.get(device_id)
+        if expected_client is not None and current is not expected_client:
+            return False
         client = _clients.pop(device_id, None)
     if client is not None:
         client.stop()
+        return True
+    return False

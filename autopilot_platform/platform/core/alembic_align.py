@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import Engine, inspect, text
+from sqlalchemy import Engine, create_engine, inspect, text
+from sqlalchemy.pool import NullPool
 
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
 HEAD = "head"
+_SCHEMA_LOCK_ID = 0x4155544F50494C4F  # Stable, database-local key for AutoPilot schema changes.
 
 
 def _is_sqlite_memory(db_url: str) -> bool:
@@ -77,8 +80,30 @@ def _verify_head(engine: Engine, db_url: str) -> None:
         )
 
 
+@contextmanager
+def _serialize_schema_cutover(engine: Engine):
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    # Use a dedicated transaction while Alembic and compatibility repairs use
+    # their own connections. The lock ends on both success and failure.
+    lock_engine = create_engine(engine.url, poolclass=NullPool)
+    try:
+        with lock_engine.begin() as lock:
+            lock.execute(text("SET LOCAL lock_timeout = '120s'"))
+            lock.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _SCHEMA_LOCK_ID})
+            yield
+    finally:
+        lock_engine.dispose()
+
+
 def apply_schema_cutover(engine: Engine, db_url: str) -> str:
-    """Upgrade tracked schemas first, or adopt a legacy schema after applying compatibility repairs."""
+    """Serialize PostgreSQL startup inspection, migration and legacy adoption."""
+    with _serialize_schema_cutover(engine):
+        return _apply_schema_cutover(engine, db_url)
+
+
+def _apply_schema_cutover(engine: Engine, db_url: str) -> str:
     from .db import Base, migrate_schema
 
     names = set(inspect(engine).get_table_names())

@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-from ..registry import keyword, KeywordError
+from ..registry import keyword, KeywordError, python_dependency
 from ..context import ExecutionContext
 
 
@@ -44,11 +44,8 @@ def default_ssh_factory(
     allow_unknown_host: bool = False,
     known_hosts: str = "",
 ):
-    try:
-        # noinspection PyUnresolvedReferences,PyPackageRequirements
+    with python_dependency("SSH 连接", "paramiko", "paramiko"):
         import paramiko
-    except ImportError as e:  # pragma: no cover
-        raise KeywordError("未安装 paramiko。pip install autopilot[data]") from e
 
     client = paramiko.SSHClient()
     # 系统 known_hosts（~/.ssh/known_hosts 等）
@@ -189,12 +186,27 @@ def close_ssh(ctx: ExecutionContext, alias="", **_kw) -> None:
             pass
 
 
+def _resolve_transfer_path(ctx: ExecutionContext, position: str, filename: str) -> str:
+    from ...runtime.paths import assert_contained_path, join_project, to_native
+
+    pos = str(position or "").strip()
+    fn = to_native(filename)
+    proj = str(ctx.get_var("__project_path__", "") or getattr(ctx, "project_path", None) or os.getcwd())
+    if pos in ("", "工程"):
+        target = join_project(proj, fn)
+        return assert_contained_path(target, raw_path=filename, project_dir=proj)
+    if pos == "本地":
+        return assert_contained_path(fn, raw_path=filename)
+    target = os.path.normpath(os.path.join(to_native(pos), fn))
+    return assert_contained_path(target, raw_path=target)
+
+
 # noinspection PyPep8Naming
 @keyword("linux_ssh_sftp_fileUpload", name="SFTP文件上传", category="Public",
          legacy_impl="SshKeyword:fileUpload")
 def linux_ssh_sftp_file_upload(ctx: ExecutionContext, alias="", srcPosition="工程",
                                srcFile="", dstFile="", **_kw) -> None:
-    local = os.path.join(srcPosition, srcFile)
+    local = _resolve_transfer_path(ctx, srcPosition, srcFile)
     sftp = _client(ctx, alias).open_sftp()
     try:
         sftp.put(local, dstFile)
@@ -207,7 +219,10 @@ def linux_ssh_sftp_file_upload(ctx: ExecutionContext, alias="", srcPosition="工
          legacy_impl="SshKeyword:fileDownload")
 def linux_ssh_sftp_file_download(ctx: ExecutionContext, alias="", srcFile="",
                                  dstPosition="工程", dstFile="", **_kw) -> None:
-    local = os.path.join(dstPosition, dstFile)
+    local = _resolve_transfer_path(ctx, dstPosition, dstFile)
+    parent = os.path.dirname(local)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     sftp = _client(ctx, alias).open_sftp()
     try:
         sftp.get(srcFile, local)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -100,6 +102,41 @@ def test_occupy_busy_device_leaves_second_job_pending(client: TestClient):
     assert client.get(f"/api/v1/jobs/{j2}", headers=TOKEN).json()["status"] == "pending"
 
 
+def test_failed_claim_does_not_undo_later_claim(client: TestClient, monkeypatch):
+    from sqlalchemy import event
+
+    from autopilot_platform.platform.core.db import session_factory
+    from autopilot_platform.platform.services.execution.jobs import lifecycle
+
+    rid = "q-reclaim"
+    _reg(client, rid, ["web"])
+    jid = _job(client, "retry", platform="web")
+    factory = session_factory()
+    assert factory is not None
+    original = lifecycle.occupy_devices
+    later_claim = []
+
+    def fail_only_first(db, *args, **kwargs):
+        if db is first:
+            raise OSError("first device claim failed")
+        original(db, *args, **kwargs)
+
+    with factory() as first:
+        def claim_after_rollback(_db, _previous_transaction):
+            if later_claim:
+                return
+            with factory() as later:
+                later_claim.append(lifecycle.claim_job(later, rid))
+
+        monkeypatch.setattr(lifecycle, "occupy_devices", fail_only_first)
+        event.listen(first, "after_soft_rollback", claim_after_rollback, once=True)
+        assert lifecycle.claim_job(first, rid) is None
+    assert len(later_claim) == 1 and later_claim[0].id == jid
+    current = client.get(f"/api/v1/jobs/{jid}", headers=TOKEN).json()
+    assert current["status"] == "claimed"
+    assert current["claimed_at"]
+
+
 def test_claim_skips_second_web_while_first_claimed(client: TestClient):
     rid = "q-web"
     _reg(client, rid, ["web", "android"])
@@ -114,6 +151,30 @@ def test_claim_skips_second_web_while_first_claimed(client: TestClient):
     android = _job(client, "and", platform="android", udids=["phone-w"])
     c3 = client.post(f"/api/v1/jobs/claim?runner_id={rid}", headers=TOKEN)
     assert c3.json()["id"] == android
+
+
+def test_concurrent_claims_allow_one_host_exclusive_job(client: TestClient):
+    from autopilot_platform.platform.core.db import session_factory
+    from autopilot_platform.platform.services.execution.jobs.lifecycle import claim_job
+
+    rid = "q-concurrent-web"
+    _reg(client, rid, ["web"])
+    first = _job(client, "first web", platform="web")
+    second = _job(client, "second web", platform="web")
+    factory = session_factory()
+    assert factory is not None
+    start = Barrier(2, timeout=5)
+
+    def claim():
+        with factory() as db:
+            start.wait()
+            return claim_job(db, rid)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = (pool.submit(claim), pool.submit(claim))
+        claimed = [result.id for request in requests if (result := request.result(timeout=10)) is not None]
+    assert claimed == [first]
+    assert client.get(f"/api/v1/jobs/{second}", headers=TOKEN).json()["status"] == "pending"
 
 
 def test_nack_returns_claimed_to_pending_and_clears_busy(client: TestClient):
@@ -149,7 +210,8 @@ def test_nack_returns_claimed_to_pending_and_clears_busy(client: TestClient):
     assert again["id"] == jid
 
 
-def test_nack_rejects_running_job(client: TestClient):
+def test_nack_requeues_running_job_and_rejects_terminal_job(client: TestClient):
+    """P1-1: 优雅停机时 Runner 可将 running 任务安全 nack 退回 pending 并释放设备，终态任务仍拒收 409。"""
     rid = "q-nack-run"
     udid = "phone-run"
     _reg(client, rid, ["android"])
@@ -158,11 +220,25 @@ def test_nack_rejects_running_job(client: TestClient):
     client.post(f"/api/v1/jobs/claim?runner_id={rid}", headers=TOKEN)
     running = client.post(f"/api/v1/jobs/{jid}/running?runner_id={rid}", headers=TOKEN)
     assert running.status_code == 200
-    nack = client.post(f"/api/v1/jobs/{jid}/nack?runner_id={rid}", headers=TOKEN)
-    assert nack.status_code == 409
-    assert client.get(f"/api/v1/jobs/{jid}", headers=TOKEN).json()["status"] == "running"
+    nack = client.post(
+        f"/api/v1/jobs/{jid}/nack?runner_id={rid}&reason=runner+shutting+down",
+        headers=TOKEN,
+    )
+    assert nack.status_code == 200, nack.text
+    assert nack.json()["status"] == "pending"
+    assert not nack.json().get("runner_id")
     devices = page_items(client.get("/api/v1/devices", headers=TOKEN).json())
-    assert any(d["udid"] == udid and d.get("busy_job_id") == jid for d in devices)
+    assert any(d["udid"] == udid and not d.get("busy") for d in devices)
+
+    # Re-claim and complete -> terminal job must still reject nack with 409
+    assert client.post(f"/api/v1/jobs/claim?runner_id={rid}", headers=TOKEN).json()["id"] == jid
+    assert client.post(
+        f"/api/v1/jobs/{jid}/complete?runner_id={rid}",
+        headers=TOKEN,
+        json={"status": "succeeded"},
+    ).status_code == 200
+    terminal_nack = client.post(f"/api/v1/jobs/{jid}/nack?runner_id={rid}", headers=TOKEN)
+    assert terminal_nack.status_code == 409
 
 
 def _claim(client: TestClient, rid: str):

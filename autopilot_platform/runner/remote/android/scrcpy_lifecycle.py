@@ -17,6 +17,8 @@ _log = logging.getLogger(__name__)
 def attach(client: Any, device_id: str) -> None:
     if client is None or not hasattr(client, "add_listener"):
         return
+    if getattr(client, "_ap_lifecycle_attached", False):
+        return
 
     def _on_init(_payload: Any = None) -> None:
         _log.info("scrcpy init device=%s", device_id)
@@ -27,5 +29,9 @@ def attach(client: Any, device_id: str) -> None:
     try:
         client.add_listener(EVENT_INIT, _on_init)
         client.add_listener(EVENT_DISCONNECT, _on_disconnect)
+        try:
+            setattr(client, "_ap_lifecycle_attached", True)
+        except (AttributeError, TypeError):
+            pass
     except (AttributeError, TypeError, RuntimeError) as exc:
         _log.debug("scrcpy_lifecycle attach skipped: %s", exc)

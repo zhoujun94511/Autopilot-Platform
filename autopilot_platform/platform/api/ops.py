@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import re
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from autopilot_platform.core.schemas import AuditListPage
@@ -27,11 +31,13 @@ from ..ops.runtime_compat import ap_runtime_version
 from ..ops.runtime_config import (
     DESIGN_CONFIG_KEYS,
     EDITABLE_KEYS,
+    OPS_CONFIG_KEYS,
     describe_config,
     export_runtime_config_payload,
     import_runtime_config_payload,
     save_runtime_config,
     validate_design_config_values,
+    validate_ops_config_values,
 )
 from ..ai import ai_config, ai_usage
 from ..design.design_schemas import EphemeralChatIn
@@ -39,7 +45,7 @@ from ..services.design import access as design_access
 from ..services.observability import agentops as agentops_svc
 from ..services.observability import job_quality as jq_svc
 from ..tenancy.projects import is_platform_admin
-from ..tenancy.rbac_response import sanitize_agentops_snapshot
+from ..tenancy.rbac_response import can_view_ops_budget, sanitize_agentops_snapshot
 
 router = APIRouter(tags=["ops"])
 
@@ -73,10 +79,87 @@ def api_list_audit(
     pg, size = normalize_page_params(
         page=page, page_size=page_size, limit=limit, offset=offset, default_size=100
     )
+    size = max(1, min(200, size))
     items, total = audit_svc.list_audits(
         db, page=pg, page_size=size, action=action, actor=actor, org_id=oid
     )
     return AuditListPage(items=items, total=total, page=pg, page_size=size)
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_AUDIT_CSV_COLUMNS = (
+    "id",
+    "created_at",
+    "action",
+    "actor",
+    "actor_kind",
+    "resource_type",
+    "resource_id",
+    "org_id",
+    "detail",
+)
+
+
+def _neutralize_csv_cell(value: str) -> str:
+    """防范 CSV 公式注入（Excel/LibreOffice 触发 =/+/-/@ 前缀公式执行）。"""
+    if value and value[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + value
+    return value
+
+
+@router.get("/audit/export")
+def api_export_audit(
+    export_format: Literal["csv", "jsonl"] = Query("csv", alias="format"),
+    limit: int = Query(10_000, ge=1, le=10_000),
+    action: str = Query(""),
+    actor: str = Query(""),
+    org_id: str = Query(""),
+    db: Session = Depends(get_session),
+    _auth: AuthContext = Depends(require_ops_admin),
+) -> Response:
+    """导出审计日志为 CSV（防公式注入）或 JSONL（仅平台运维管理员）。"""
+    items = audit_svc.list_audits_for_export(
+        db,
+        limit=limit,
+        action=action,
+        actor=actor,
+        org_id=(org_id or "").strip(),
+    )
+    if export_format == "jsonl":
+        lines = [
+            json.dumps(item.model_dump(mode="json"), ensure_ascii=False)
+            for item in items
+        ]
+        body = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+        return Response(
+            content=body,
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="audit-logs.jsonl"'},
+        )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(_AUDIT_CSV_COLUMNS)
+    for item in items:
+        created = item.created_at.isoformat() if item.created_at else ""
+        writer.writerow(
+            [
+                _neutralize_csv_cell(str(item.id or "")),
+                _neutralize_csv_cell(created),
+                _neutralize_csv_cell(str(item.action or "")),
+                _neutralize_csv_cell(str(item.actor or "")),
+                _neutralize_csv_cell(str(item.actor_kind or "")),
+                _neutralize_csv_cell(str(item.resource_type or "")),
+                _neutralize_csv_cell(str(item.resource_id or "")),
+                _neutralize_csv_cell(str(item.org_id or "")),
+                _neutralize_csv_cell(str(item.detail or "")),
+            ]
+        )
+    return Response(
+        content=buf.getvalue().encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="audit-logs.csv"'},
+    )
 
 
 
@@ -269,6 +352,22 @@ def api_ops_config_put(
             detail=msg.OPS_UNKNOWN_KEYS.format(keys=unknown),
 
         )
+
+    ops_subset = {str(k): v for k, v in raw.items() if str(k) in OPS_CONFIG_KEYS}
+
+    if ops_subset:
+
+        errs = validate_ops_config_values(ops_subset)
+
+        if errs:
+
+            raise HTTPException(
+
+                status_code=status.HTTP_400_BAD_REQUEST,
+
+                detail="; ".join(errs),
+
+            )
 
     design_subset = {str(k): v for k, v in raw.items() if str(k) in DESIGN_CONFIG_KEYS}
 
@@ -543,10 +642,12 @@ def api_ops_ai_chat_stream(
 ):
     """测试闲聊 SSE（无项目、不落库）。"""
     from ..services.design.chat import ephemeral as chat_svc  # 延迟：闲聊走 LLM 客户端
+    from ..services.design.chat import prompts as chat_prompts
 
     assert_ai_gateway_caller(auth)
     try:
         payload = EphemeralChatIn.model_validate(body or {})
+        chat_prompts.validate_chat_request_overrides(payload, auth=auth)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -554,6 +655,15 @@ def api_ops_ai_chat_stream(
         yield from chat_svc.iter_ephemeral_sse(payload, auth)
 
     return StreamingResponse(_gen(), media_type="text/event-stream")
+
+
+def _sanitize_upstream_ai_error(exc: BaseException) -> str:
+    """脱敏上游异常文本，防止将内部网关 Base URL 或密钥回传给普通调用方。"""
+    raw = str(exc or "").strip() or "AI 服务暂时不可用"
+    redacted = re.sub(r"https?://[^\s'\"<>]+", "[upstream]", raw)
+    redacted = re.sub(r"\bsk-[A-Za-z0-9_-]{6,}\b", "[redacted-key]", redacted)
+    redacted = re.sub(r"(?i)\bBearer\s+[^\s'\"<>]+", "Bearer [redacted]", redacted)
+    return redacted[:500]
 
 
 def _codegen_llm_content(
@@ -588,7 +698,7 @@ def _codegen_llm_content(
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"error": "ai_failed", "message": str(exc)[:500]},
+            detail={"error": "ai_failed", "message": _sanitize_upstream_ai_error(exc)},
         ) from exc
 
 
@@ -610,7 +720,7 @@ def _write_codegen_audit(db: Session, auth: AuthContext, purpose: str, detail: s
     )
 
 
-def _ai_codegen_capabilities() -> dict:
+def _ai_codegen_capabilities(auth: AuthContext | None = None) -> dict:
     """返回当前生效模型的非敏感能力和链路 3 消耗边界。"""
     from ..ai.provider_profile import model_accepts_images  # 延迟：仅能力探测
 
@@ -621,7 +731,7 @@ def _ai_codegen_capabilities() -> dict:
     base_url = ai_config.ai_base_url()
     accepts_images = model_accepts_images(provider, model, base_url=base_url)
     locate_accepts_images = model_accepts_images(provider, locate_model, base_url=base_url)
-    return {
+    out: dict = {
         "wire_contract_version": AI_CODEGEN_WIRE_VERSION,
         "prompt_max_chars": MAX_AI_PROMPT_CHARS,
         "supported_purposes": ["authoring", "planning", "locate"],
@@ -637,14 +747,16 @@ def _ai_codegen_capabilities() -> dict:
         "image_policy": "multimodal" if accepts_images else "text_only_ui_tree",
         "codegen_max_tokens": ai_config.ai_codegen_max_tokens(),
         "codegen_max_attempts": ai_config.ai_codegen_max_attempts(),
-        "token_budget": {
+    }
+    if can_view_ops_budget(auth):
+        out["token_budget"] = {
             "global_daily": ai_usage.daily_token_budget(),
             "project_daily": ai_usage.project_daily_token_budget(),
             "org_daily": ai_usage.org_daily_token_budget(),
             "enforced": ai_usage.enforce_token_budget(),
-        },
-        "budget_warnings": ai_usage.budget_config_warnings(),
-    }
+        }
+        out["budget_warnings"] = ai_usage.budget_config_warnings()
+    return out
 
 
 def _assert_codegen_text_only(prompt: str) -> None:
@@ -664,7 +776,7 @@ def _assert_codegen_text_only(prompt: str) -> None:
 def api_ops_ai_capabilities(auth: AuthContext = Depends(require_auth)) -> dict:
     """IDE 调用前预检；不调用厂商、不消耗 token，也不返回 Key/Base URL。"""
     assert_ai_gateway_caller(auth)
-    return _ai_codegen_capabilities()
+    return _ai_codegen_capabilities(auth)
 
 
 @router.post("/ops/ai/codegen")
@@ -703,7 +815,7 @@ def api_ops_ai_codegen(
     _assert_codegen_text_only(prompt)
     if len(prompt) > MAX_AI_PROMPT_CHARS:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=413,
             detail="内容过长，请缩短需求或拆成更小的步骤",
         )
     purpose = ai_config.normalize_codegen_purpose(
@@ -761,6 +873,6 @@ def api_ops_ai_codegen(
         "project_id": project_id,
         "org_id": org_id,
         "user": getattr(auth, "username", "") or getattr(auth, "sub", "") or "",
-        "capabilities": _ai_codegen_capabilities(),
+        "capabilities": _ai_codegen_capabilities(auth),
     }
 

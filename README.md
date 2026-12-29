@@ -171,8 +171,19 @@ autopilot_platform/
   runner/       独立 Runner
   ap/           执行内核副本
 contracts/      JSON Schema / OpenAPI / RUNTIME_PIN
+deploy/         Dockerfile / Docker Compose / Helm Chart / systemd / 生产环境变量模板
 docs/           架构、操作与配置
 ```
+
+---
+
+## 企业级治理、可观测与生产部署
+
+- **CI/CD 与开放集成**：支持作用域个人访问令牌 PAT（`POST/GET/DELETE /api/v1/tokens`）、JUnit XML 报告导出（`GET /api/v1/jobs/{id}/report/junit.xml`）、审计日志 CSV/JSONL 导出（`GET /api/v1/audit/export`）、项目级持久化重试 Webhook（`/api/v1/webhooks/*`）与 GitHub/GitLab Commit Status 回写。
+- **可观测性与生产加固**：提供 `/healthz`（存活）与 `/readyz`（DB + 存储就绪）探针、`/metrics` 黄金信号指标（HTTP RED 延迟直方图、DB 连接池、慢查询计数、待领队列等待时长、活跃 WS 会话）、纯 ASGI 安全响应头（CSP/HSTS/X-Frame-Options）及按 Token/IP 滑动窗口限流（`MC_API_RATE_LIMIT_PER_MIN`）。
+- **多副本扩展与对象存储**：支持 `MC_REDIS_URL`（WS Hub / 设备日志跨 Worker 背板与分布式限流）、`MC_STORAGE=s3`（含 `MC_S3_ENDPOINT_URL` 适配 MinIO/OSS 与本地缓存 LRU 驱逐）、`AP_RAG_BACKEND=pgvector`（分块 + RRF + 混合检索）及 DB 级跨 Worker AI Token/USD 成本配额。
+- **设备云自治与质量诊断**：支持任务间设备洁净室重置（`MC_RUNNER_DEVICE_CLEANROOM=1`）、Android 电池/温度健康遥测与超温/低电自动隔离（`MC_DEVICE_AUTO_QUARANTINE=1`）、远控 1 控 N 群控广播（`POST /api/v1/remote/group/input`）与操作审计回放（`GET /api/v1/remote/sessions/{id}/audit-events`）、单用例历史趋势（`GET /api/v1/reports/case-trends`）与自愈定位审批流（`/api/v1/intent/heals`）。
+- **Web 工作台体验与部署模板**：前端内置全局 `ErrorBoundary`、断网重连横幅、大日志固定行高虚拟滚动与中/英文切换（`中 / EN`）；生产部署详见 [deploy/Dockerfile](deploy/Dockerfile)、[deploy/docker-compose.yml](deploy/docker-compose.yml)、[deploy/helm/autopilot-platform](deploy/helm/autopilot-platform/Chart.yaml) 与 [deploy/production.env.example](deploy/production.env.example)。
 
 ---
 

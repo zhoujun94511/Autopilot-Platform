@@ -21,5 +21,12 @@ describe("toDataChannelEvent", () => {
       h: 3,
       v: 4,
     });
+    expect(toDataChannelEvent("pinch", { x: 50, y: 60, scale: 1.25 })).toEqual({
+      t: "pinch",
+      x: 50,
+      y: 60,
+      scale: 1.25,
+      duration: undefined,
+    });
   });
 });

@@ -7,10 +7,10 @@ import zipfile
 from datetime import datetime, timezone
 from typing import Any
 from fastapi.responses import StreamingResponse
-from sqlalchemy import false as sql_false, func, select
+from sqlalchemy import and_, false as sql_false, func, or_, select
 from sqlalchemy.orm import Session
 from autopilot_platform.platform.design.design_models import DesignDocumentRow, KnowledgeItemRow, LogicalCaseRow, RequirementRow
-from autopilot_platform.platform.core.models import AuditLogRow
+from autopilot_platform.platform.core.models import AuditLogRow, JobRow, ProjectRow
 from autopilot_platform.platform.services.design.activity import action_label
 from autopilot_platform.platform.services.design.cases import crud as design_svc
 from autopilot_platform.platform.services.design.knowledge import crud as knowledge_svc
@@ -49,11 +49,70 @@ def design_domain_stats(db: Session, project_id: str | None=None, project_ids: l
     review_q = select(LogicalCaseRow.review_status, func.count()).group_by(LogicalCaseRow.review_status)
     auto_q = _scope(auto_q, LogicalCaseRow.project_id)
     review_q = _scope(review_q, LogicalCaseRow.project_id)
-    aq = select(AuditLogRow).where(AuditLogRow.action.like('design.%')).order_by(AuditLogRow.created_at.desc()).limit(80 if ids is not None else 30)
     action_counts: dict[str, int] = {}
-    for row in db.scalars(aq).all():
-        action = row.action or ''
-        action_counts[action] = action_counts.get(action, 0) + 1
+    if ids is None:
+        aq = (
+            select(AuditLogRow)
+            .where(AuditLogRow.action.like('design.%'))
+            .order_by(AuditLogRow.created_at.desc())
+            .limit(30)
+        )
+        for row in db.scalars(aq).all():
+            action = row.action or ''
+            action_counts[action] = action_counts.get(action, 0) + 1
+    elif ids:
+        org_ids = [
+            str(oid).strip()
+            for oid in db.scalars(select(ProjectRow.org_id).where(ProjectRow.id.in_(ids))).all()
+            if str(oid or '').strip()
+        ]
+        resource_predicates = [
+            and_(AuditLogRow.resource_type == 'project', AuditLogRow.resource_id.in_(ids)),
+            and_(
+                AuditLogRow.resource_type == 'requirement',
+                AuditLogRow.resource_id.in_(
+                    select(RequirementRow.id).where(RequirementRow.project_id.in_(ids))
+                ),
+            ),
+            and_(
+                AuditLogRow.resource_type == 'logical_case',
+                AuditLogRow.resource_id.in_(
+                    select(LogicalCaseRow.id).where(LogicalCaseRow.project_id.in_(ids))
+                ),
+            ),
+            and_(
+                AuditLogRow.resource_type == 'knowledge',
+                AuditLogRow.resource_id.in_(
+                    select(KnowledgeItemRow.id).where(KnowledgeItemRow.project_id.in_(ids))
+                ),
+            ),
+            and_(
+                AuditLogRow.resource_type == 'document',
+                AuditLogRow.resource_id.in_(
+                    select(DesignDocumentRow.id).where(DesignDocumentRow.project_id.in_(ids))
+                ),
+            ),
+            and_(
+                AuditLogRow.resource_type == 'job',
+                AuditLogRow.resource_id.in_(
+                    select(JobRow.id).where(JobRow.project_id.in_(ids))
+                ),
+            ),
+        ]
+        if org_ids and not display:
+            resource_predicates.append(
+                and_(AuditLogRow.resource_id == '', AuditLogRow.org_id.in_(org_ids))
+            )
+        aq = select(AuditLogRow).where(
+            AuditLogRow.action.like('design.%'),
+            or_(*resource_predicates),
+        )
+        if org_ids:
+            aq = aq.where(or_(AuditLogRow.org_id.in_(org_ids), AuditLogRow.org_id == ''))
+        aq = aq.order_by(AuditLogRow.created_at.desc()).limit(80)
+        for row in db.scalars(aq).all():
+            action = row.action or ''
+            action_counts[action] = action_counts.get(action, 0) + 1
     try:
         token_summary = ai_usage.usage_summary(project_id=display)
         token_summary['design_audit_events'] = sum(action_counts.values())

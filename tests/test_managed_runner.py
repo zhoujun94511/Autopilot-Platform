@@ -102,6 +102,29 @@ class _FakeProc:
         self._code = -9
 
 
+def test_managed_runner_reserves_process_slot_until_stop_finishes(monkeypatch, tmp_path):
+    from autopilot_platform.platform.services.execution.runners import managed
+
+    monkeypatch.setattr(managed, "allow_managed_runner", lambda: True)
+    monkeypatch.setattr(managed, "managed_runner_log_path", lambda: tmp_path / "runner.log")
+    manager = managed.ManagedRunnerManager()
+    old_process = _FakeProc()
+    manager._proc = old_process
+    manager._open_log_file()
+
+    def wait_for_exit(process, _timeout):
+        assert process is old_process
+        assert not manager.status().running
+        with pytest.raises(ValueError, match="正在停止"):
+            manager.start(None)
+        return True
+
+    monkeypatch.setattr(manager, "_wait_for_exit", wait_for_exit)
+    assert not manager.stop().running
+    assert manager._log_file is None
+    assert not manager._stopping
+
+
 def test_allow_managed_runner_defaults(monkeypatch):
     monkeypatch.setenv("MC_HOST", "127.0.0.1")
     monkeypatch.delenv("MC_ALLOW_MANAGED_RUNNER", raising=False)
@@ -115,6 +138,30 @@ def test_allow_managed_runner_defaults(monkeypatch):
     assert allow_managed_runner() is True
     monkeypatch.setenv("MC_ALLOW_MANAGED_RUNNER", "0")
     assert allow_managed_runner() is False
+
+
+def test_rotation_failure_does_not_disable_managed_runner_log(tmp_path, monkeypatch):
+    from autopilot_platform.platform.services.execution.runners import managed
+
+    path = tmp_path / "managed-runner.log"
+    with path.open("wb") as stream:
+        stream.truncate(5_000_001)
+    monkeypatch.setattr(managed, "managed_runner_log_path", lambda: path)
+    manager = managed.ManagedRunnerManager()
+
+    def deny_rotation(source, destination):
+        assert source == path
+        assert destination == path.with_suffix(".log.1")
+        raise PermissionError("log file is open in a reader")
+
+    monkeypatch.setattr(managed.os, "replace", deny_rotation)
+    manager._open_log_file()
+    try:
+        manager._append_log("runner output after deferred rotation")
+        assert not manager.status().last_error
+    finally:
+        manager._close_log_file()
+    assert b"runner output after deferred rotation" in path.read_bytes()[-1024:]
 
 
 def test_allow_managed_runner_dev_lan_only_outside_production(monkeypatch):

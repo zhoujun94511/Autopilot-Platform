@@ -78,10 +78,18 @@ CAPABILITY_ROUTE_BINDINGS: tuple[RouteCapabilityBinding, ...] = (
         "platform_admin",
     ),
     RouteCapabilityBinding(
+        "cap.runners.issue_token",
+        "POST",
+        "/api/v1/runners/provision",
+        "org_admin",
+        "平台 admin 或本 org owner/admin 预配远程节点",
+    ),
+    RouteCapabilityBinding(
         "cap.runners.deregister",
         "DELETE",
         "/api/v1/runners/{runner_id}",
-        "platform_admin",
+        "org_admin",
+        "平台 admin 或共享节点所属 org owner/admin；私有 IDE 仅平台 admin",
     ),
     RouteCapabilityBinding(
         "cap.runners.view",

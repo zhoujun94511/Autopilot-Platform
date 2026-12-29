@@ -165,6 +165,8 @@ class ScrcpyVideoTrack(MediaStreamTrack):  # type: ignore[misc]
 
     @staticmethod
     def _build_packet(annexb: bytes, *, pts_90khz: int) -> Optional[Any]:
+        if av is None:
+            return None
         try:
             packet = av.Packet(annexb)
         except Exception as exc:  # noqa: BLE001

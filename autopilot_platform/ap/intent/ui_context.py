@@ -26,8 +26,13 @@ return (function() {
     if (el.disabled) return false;
     return true;
   }
+  function xpathLit(s) {
+    if (s.indexOf('"') === -1) return '"' + s + '"';
+    if (s.indexOf("'") === -1) return "'" + s + "'";
+    return 'concat("' + s.split('"').join('",\'"\',"') + '")';
+  }
   function xpath(el) {
-    if (el.id) return '//*[@id="' + el.id + '"]';
+    if (el.id) return '//*[@id=' + xpathLit(el.id) + ']';
     const parts = [];
     while (el && el.nodeType === 1 && parts.length < 6) {
       let ix = 1;
@@ -178,6 +183,25 @@ def _short_class(class_name: str) -> str:
     return s.split(".")[-1][:48]
 
 
+def _xpath_string_literal(value: str) -> str:
+    """安全构造 XPath 字符串字面量，正确转义单/双引号。"""
+    if '"' not in value:
+        return f'"{value}"'
+    if "'" not in value:
+        return f"'{value}'"
+    parts = value.split('"')
+    joined = ', \'"\', '.join(f'"{p}"' for p in parts)
+    return f"concat({joined})"
+
+
+def _xpath_attr_predicate(attr: str, value: str, *, max_len: int = 60) -> str:
+    """构造属性 XPath；超长文本改用 starts-with，避免截断精确匹配失效。"""
+    if len(value) > max_len:
+        lit = _xpath_string_literal(value[:max_len])
+        return f"//*[starts-with(@{attr}, {lit})]"
+    return f"//*[@{attr}={_xpath_string_literal(value)}]"
+
+
 def driver_from_ctx(ctx: Any) -> Any | None:
     """从 ctx 取底层 driver（移动/Web/裸 driver 三种挂法）。"""
     if ctx is None:
@@ -264,11 +288,11 @@ def _android_node_to_el(node: Any) -> dict[str, Any] | None:
     if desc:
         locators["accessibility_id"] = desc
     if text:
-        locators["xpath"] = f'//*[@text="{text[:60]}"]'
+        locators["xpath"] = _xpath_attr_predicate("text", text, max_len=60)
     elif desc:
-        locators["xpath"] = f'//*[@content-desc="{desc[:60]}"]'
+        locators["xpath"] = _xpath_attr_predicate("content-desc", desc, max_len=60)
     elif rid:
-        locators["xpath"] = f'//*[@resource-id="{rid[:80]}"]'
+        locators["xpath"] = _xpath_attr_predicate("resource-id", rid, max_len=80)
 
     low_short = short.lower()
     editable = any(h in low_short for h in ("edittext", "autocompletetextview", "searchview"))
@@ -346,9 +370,9 @@ def _ios_node_to_el(node: Any) -> dict[str, Any] | None:
     if label and label != name:
         locators["label"] = label
     if name:
-        locators["xpath"] = f'//*[@name="{name[:60]}"]'
+        locators["xpath"] = _xpath_attr_predicate("name", name, max_len=60)
     elif label:
-        locators["xpath"] = f'//*[@label="{label[:60]}"]'
+        locators["xpath"] = _xpath_attr_predicate("label", label, max_len=60)
 
     return {
         "platform": "ios",

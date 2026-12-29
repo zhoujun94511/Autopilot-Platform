@@ -68,7 +68,8 @@ def test_extract_usage_anthropic_aliases():
             }
         }
     )
-    assert u["prompt_tokens"] == 30
+    # Anthropic input_tokens 不含缓存部分，prompt_tokens = input + cache_read + cache_creation
+    assert u["prompt_tokens"] == 47
     assert u["completion_tokens"] == 7
     assert u["cached_tokens"] == 12
     assert u["cache_write_tokens"] == 5

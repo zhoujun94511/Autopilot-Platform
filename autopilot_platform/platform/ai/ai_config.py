@@ -201,11 +201,45 @@ def ai_reject_degraded() -> bool:
 
 
 def ai_provider() -> str:
-    return (
-        _cfg("AP_AI_PROVIDER")
-        or _cfg("MC_AI_PROVIDER")
-        or "openai"
-    ).strip().lower() or "openai"
+    explicit = (_cfg("AP_AI_PROVIDER") or _cfg("MC_AI_PROVIDER")).strip().lower()
+    if explicit:
+        return explicit
+    from .provider_profile import detect_provider
+
+    explicit_model = (_cfg("AP_AI_MODEL") or _cfg("MC_AI_MODEL")).strip()
+    explicit_url = (_cfg("AP_AI_BASE_URL") or _cfg("MC_AI_BASE_URL")).strip()
+    if explicit_model or explicit_url:
+        detected = detect_provider("", explicit_model, explicit_url)
+        if (
+            detected != "openai"
+            or "openai.com" in explicit_url.lower()
+            or explicit_model.lower().startswith(("gpt-", "o1", "o3", "o4"))
+        ):
+            return detected
+
+    generic_key = (_cfg("AP_AI_API_KEY") or _cfg("MC_AI_API_KEY")).strip()
+    if generic_key.startswith("sk-ant-"):
+        return "anthropic"
+    if not generic_key and not (os.environ.get("OPENAI_API_KEY") or "").strip():
+        if (
+            (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+            or _cfg("ANTHROPIC_BASE_URL").strip()
+            or _cfg("ANTHROPIC_MODEL").strip()
+        ):
+            return "anthropic"
+        if (os.environ.get("DEEPSEEK_API_KEY") or "").strip():
+            return "deepseek"
+        if (
+            (os.environ.get("DASHSCOPE_API_KEY") or "").strip()
+            or (os.environ.get("QWEN_API_KEY") or "").strip()
+        ):
+            return "qwen"
+        if (
+            (os.environ.get("GEMINI_API_KEY") or "").strip()
+            or (os.environ.get("GOOGLE_API_KEY") or "").strip()
+        ):
+            return "gemini"
+    return "openai"
 
 
 def ai_api_key() -> str:

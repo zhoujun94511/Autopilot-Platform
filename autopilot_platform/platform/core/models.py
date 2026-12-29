@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import TypeVar, cast
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from .db import Base
@@ -352,6 +352,7 @@ class DeviceRow(Base):
     state: Mapped[str] = mapped_column(String(32), default="ready")
     backends_json: Mapped[str] = mapped_column(Text, default="[]")
     health_note: Mapped[str] = mapped_column(String(512), default="")
+    health_json: Mapped[str] = mapped_column(Text, default="{}")
     labels_json: Mapped[str] = mapped_column(Text, default="[]")
     busy_job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     # 与 busy_job_id 共用同一 Device 行做条件 UPDATE，保证预约/任务领取互斥。
@@ -517,6 +518,7 @@ class JobRow(Base):
     platform: Mapped[str] = mapped_column(String(64), default="android")
     device_udids_json: Mapped[str] = mapped_column(Text, default="[]")
     entry_paths_json: Mapped[str] = mapped_column(Text, default="[]")
+    design_case_revisions: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True)
     parallel: Mapped[bool] = mapped_column(Boolean, default=False)
     parallel_workers: Mapped[int] = mapped_column(Integer, default=0)
     backend_mode: Mapped[str] = mapped_column(String(64), default="auto")
@@ -534,6 +536,7 @@ class JobRow(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    cancel_ack_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     report: Mapped[ReportRow | None] = relationship(
@@ -606,9 +609,21 @@ class ReportRow(Base):
     app_version_name: Mapped[str] = mapped_column(String(128), default="")
     app_platform: Mapped[str] = mapped_column(String(32), default="")
     result_json_path: Mapped[str] = mapped_column(Text, default="")  # 平台侧 result.json
+    # NULL reads the legacy directory, empty explicitly means no evidence.
+    evidence_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pending_delete_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     job: Mapped[JobRow] = relationship("JobRow", back_populates="report")
+
+
+class StorageDeletionRow(Base):
+    """Durable cleanup work captured in the transaction removing a resource."""
+    __tablename__ = "storage_deletions"
+
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    resource_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    stored_path: Mapped[str] = mapped_column(Text)
 
 
 class ScheduleRow(Base):
@@ -639,8 +654,9 @@ class ScheduleRow(Base):
     entry_paths_json: Mapped[str] = mapped_column(Text, default="[]")
     runs_done: Mapped[int] = mapped_column(Integer, default=0)
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
-    last_job_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     last_passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    creator_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -717,4 +733,115 @@ class LoginRateRow(Base):
 
     rate_key: Mapped[str] = mapped_column(String(320), primary_key=True)
     failures_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ApiTokenRow(Base):
+    """作用域 CI/CD 个人访问令牌（PAT / Service Account）。"""
+
+    __tablename__ = "api_tokens"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    token_prefix: Mapped[str] = mapped_column(String(24), index=True)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id"), index=True)
+    org_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    project_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    scopes_json: Mapped[str] = mapped_column(Text, default="[]")
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WebhookSubscriptionRow(Base):
+    """项目/组织级 Webhook 订阅。"""
+
+    __tablename__ = "webhook_subscriptions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    org_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    project_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    url: Mapped[str] = mapped_column(String(1024), default="")
+    secret_enc: Mapped[str] = mapped_column(Text, default="")
+    events_json: Mapped[str] = mapped_column(Text, default="[]")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WebhookDeliveryRow(Base):
+    """Webhook 持久化投递与指数退避重试队列。"""
+
+    __tablename__ = "webhook_deliveries"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
+    subscription_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    job_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    event: Mapped[str] = mapped_column(String(64), default="", index=True)
+    url: Mapped[str] = mapped_column(String(1024), default="")
+    secret_enc: Mapped[str] = mapped_column(Text, default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(
+        String(32), default="pending", index=True
+    )  # pending|delivered|dead
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=5)
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class CaseRunRow(Base):
+    """规范化用例执行历史（支撑单用例通过率、Flaky 率与 P50/P95 耗时趋势）。"""
+
+    __tablename__ = "case_runs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
+    job_id: Mapped[str] = mapped_column(String(64), ForeignKey("jobs.id"), index=True)
+    project_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    case_name: Mapped[str] = mapped_column(String(256), default="", index=True)
+    case_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    status: Mapped[str] = mapped_column(String(32), default="PASS", index=True)
+    flaky: Mapped[bool] = mapped_column(Boolean, default=False)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    fail_class: Mapped[str] = mapped_column(String(64), default="")
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+
+
+class AiUsageDailyRow(Base):
+    """跨 Worker 共享的 AI 按日 Token 与 USD 成本统计。"""
+
+    __tablename__ = "ai_usage_daily"
+
+    bucket_key: Mapped[str] = mapped_column(String(256), primary_key=True)
+    day: Mapped[str] = mapped_column(String(16), index=True)
+    scope_type: Mapped[str] = mapped_column(String(32), default="global", index=True)
+    scope_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cached_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost_usd_micros: Mapped[int] = mapped_column(Integer, default=0)
+    calls: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

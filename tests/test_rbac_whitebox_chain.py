@@ -337,6 +337,9 @@ def test_operator_cannot_issue_scoped_runner_token(client: TestClient, accounts:
 
 
 def test_user_management_and_audit_scope(client: TestClient, accounts: RbacAccounts):
+    from autopilot_platform.platform.core.db import session_factory
+    from autopilot_platform.platform.core.models import AuditLogRow
+
     ah, oh, op_h = (
         accounts.platform_admin,
         accounts.org_admin,
@@ -357,16 +360,29 @@ def test_user_management_and_audit_scope(client: TestClient, accounts: RbacAccou
     bare_org_admin = _login(client, "rbac-orgadmin", "OrgAdmin12")
     assert client.get("/api/v1/auth/users", headers=bare_org_admin).status_code == 403
 
-    # 审计：org_admin 本 org；operator 403
-    r = client.get("/api/v1/audit", headers=oh)
-    assert r.status_code == 200, r.text
-    assert all(a.get("org_id") in (ORG_ID, None, "") or True for a in page_items(r.json()))
+    other_org = "org-other"
+    audit_action = "rbac.scope"
+    factory = session_factory()
+    assert factory is not None
+    with factory.begin() as db:
+        db.add_all([
+            AuditLogRow(id="local-event", action=audit_action, org_id=ORG_ID),
+            AuditLogRow(id="other-event", action=audit_action, org_id=other_org),
+        ])
+
+    for params in ({"action": audit_action}, {"action": audit_action, "org_id": other_org}):
+        r = client.get("/api/v1/audit", headers=oh, params=params)
+        assert r.status_code == 200, r.text
+        assert r.json()["total"] == 1
+        assert [(row["id"], row["org_id"]) for row in page_items(r.json())] == [("local-event", ORG_ID)]
 
     assert client.get("/api/v1/audit", headers=op_h).status_code == 403
 
     # platform admin 全平台审计
-    r = client.get("/api/v1/audit", headers=ah)
+    r = client.get("/api/v1/audit", headers=ah, params={"action": audit_action})
     assert r.status_code == 200, r.text
+    assert r.json()["total"] == 2
+    assert {row["id"] for row in page_items(r.json())} == {"local-event", "other-event"}
 
 
 def test_operator_cannot_runner_control_plane(client: TestClient, accounts: RbacAccounts):

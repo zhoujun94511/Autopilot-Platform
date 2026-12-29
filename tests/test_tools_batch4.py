@@ -1,9 +1,11 @@
 """批次4：dump_ops_config / knowledge_vector_check 白盒。"""
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -155,11 +157,16 @@ def test_preflight_platform_loads_dotenv_for_config(tmp_path, monkeypatch):
     import tools.preflight as pf
 
     env = tmp_path / ".env"
-    env.write_text("MC_JWT_SECRET=test-jwt-from-dotenv\nMC_ADMIN_PASSWORD=strong-secret\n", encoding="utf-8")
+    test_secret = "test-only-jwt-secret-from-dotenv-32-bytes"
+    env.write_text(
+        f"MC_JWT_SECRET={test_secret}\nMC_ADMIN_PASSWORD=strong-secret\n", encoding="utf-8"
+    )
     monkeypatch.setattr(pf, "_ROOT", tmp_path)
-    monkeypatch.delenv("MC_JWT_SECRET", raising=False)
-    monkeypatch.delenv("MC_ADMIN_PASSWORD", raising=False)
-    pf._n_warn = 0
-    pf._n_fail = 0
-    pf.check_platform_config()
-    assert "test-jwt-from-dotenv" == __import__("os").environ.get("MC_JWT_SECRET")
+    monkeypatch.setattr(pf, "_n_warn", 0)
+    monkeypatch.setattr(pf, "_n_fail", 0)
+    with patch.dict(os.environ):
+        os.environ.pop("MC_JWT_SECRET", None)
+        os.environ.pop("MC_ADMIN_PASSWORD", None)
+        pf.check_platform_config()
+        assert os.environ["MC_JWT_SECRET"] == test_secret
+        assert os.environ["MC_ADMIN_PASSWORD"] == "strong-secret"

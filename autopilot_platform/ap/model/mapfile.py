@@ -7,11 +7,20 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Optional
 
 IOS_APPIUM_SLOT = "ios_appium"
 IOS_WDA_SLOT = "ios_wda"
+
+
+def map_file_stem(path: str) -> str:
+    name = os.path.basename(path)
+    for suffix in (".map.yaml", ".map.yml", ".map"):
+        if name.lower().endswith(suffix):
+            return name[:-len(suffix)]
+    return ""
 
 
 # locator type 取值

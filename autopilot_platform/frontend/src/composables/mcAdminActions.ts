@@ -93,19 +93,20 @@ export async function onToggleUserDisabled(u: {
 
 export async function onResetUserPassword(u: { id: string; username: string }) {
   requireDeps();
-  const pwd = await promptDialog(`为用户 ${u.username} 设置新密码（至少 4 位）`, {
+  const pwd = await promptDialog(`为用户 ${u.username} 设置新密码（≥8 位（需包含字母和数字））`, {
     title: "重置密码",
     password: true,
   });
   if (pwd == null) return;
-  if (pwd.trim().length < 4) {
-    notify("密码至少 4 位", "error");
+  const trimmed = pwd.trim();
+  if (trimmed.length < 8 || !/[A-Za-z]/.test(trimmed) || !/\d/.test(trimmed)) {
+    notify("密码需 ≥8 位（需包含字母和数字）", "error");
     return;
   }
   try {
     await api(`/api/v1/auth/users/${encodeURIComponent(u.id)}`, {
       method: "PATCH",
-      body: JSON.stringify({ password: pwd.trim() }),
+      body: JSON.stringify({ password: trimmed }),
     });
     notify(`已重置 ${u.username} 的密码`, "success");
   } catch (e) {

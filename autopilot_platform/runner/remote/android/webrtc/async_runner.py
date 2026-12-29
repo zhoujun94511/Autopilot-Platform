@@ -92,10 +92,24 @@ class AsyncRunner:
                 pass
             loop.close()
 
+    def is_loop_thread(self) -> bool:
+        if self._thread is not None and threading.current_thread() is self._thread:
+            return True
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return self._loop is not None and running is self._loop
+
     def submit(self, coro: Coroutine[Any, Any, Any]) -> "Future[Any]":
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
 
     def run_sync(self, coro: Coroutine[Any, Any, Any], timeout: float = 10.0) -> Any:
+        if self.is_loop_thread():
+            coro.close()
+            raise RuntimeError(
+                "AsyncRunner.run_sync cannot be called from its own event loop thread"
+            )
         return self.submit(coro).result(timeout=timeout)
 
     def call_soon(self, fn, *args) -> None:

@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { remoteDialogState } from "../useRemoteSession";
 import {
+  captureRemoteCommandSignal,
   configureRemoteCommandSender,
   emitRemoteCommandMessage,
   sendRemoteCommand,
@@ -13,6 +14,23 @@ afterEach(() => {
 });
 
 describe("remote command bus", () => {
+  it("settles pending command waits and prevents a transfer from using a replacement sender", async () => {
+    const original = vi.fn(() => true);
+    configureRemoteCommandSender(original);
+    const signal = captureRemoteCommandSignal();
+    const pending = sendRemoteCommand({ t: "file.push", request_id: "test-upload" }, 120_000, signal);
+    const outcome = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    await Promise.resolve();
+    expect(original).toHaveBeenCalledOnce();
+    const replacement = vi.fn(() => true);
+    configureRemoteCommandSender(null);
+    configureRemoteCommandSender(replacement);
+    await outcome;
+    await expect(sendRemoteCommand({ t: "file.chunk" }, 120_000, signal))
+      .rejects.toMatchObject({ name: "AbortError" });
+    expect(replacement).not.toHaveBeenCalled();
+  });
+
   it("correlates a terminal result by request id", async () => {
     configureRemoteCommandSender((message) => {
       queueMicrotask(() => {

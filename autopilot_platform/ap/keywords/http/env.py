@@ -8,15 +8,13 @@ from typing import Any
 
 from ...runtime.paths import safe_path_under_project
 from ..context import ExecutionContext
-from ..registry import KeywordError, keyword
+from ..registry import KeywordError, keyword, python_dependency
 from .session import get_http_session
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
-    try:
+    with python_dependency("HTTP 环境配置", "yaml", "PyYAML"):
         import yaml  # 延迟：可选 PyYAML extra
-    except ImportError as exc:
-        raise KeywordError("api_env_use 需要 PyYAML") from exc
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
         raise KeywordError(f"api_env 文件格式错误: {path}")

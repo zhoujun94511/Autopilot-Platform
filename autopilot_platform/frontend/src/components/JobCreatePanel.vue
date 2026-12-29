@@ -22,6 +22,7 @@ const {
   artifactEntries,
   artifactEntriesLoading,
   artifactEntriesError,
+  jobSourceError,
   submitting,
   jobMsg,
   jobMsgOk,
@@ -56,6 +57,18 @@ function setSourceMode(mode: "artifact" | "dir") {
 function syncSourceMode() {
   sourceMode.value =
     form.value.project_dir && !form.value.artifact_id ? "dir" : "artifact";
+}
+
+function selectFormProject(projectId: string) {
+  if (projectId === form.value.project_id) return;
+  if (form.value.project_id) {
+    Object.assign(form.value, {
+      project_dir: "", artifact_id: "", app_build_id: "", entry_paths: [],
+      device_udids: "", preferred_runner_id: "", webhook_url: "",
+    });
+    syncSourceMode();
+  }
+  form.value.project_id = projectId;
 }
 
 const filteredArtifacts = computed(() => {
@@ -127,12 +140,11 @@ const missing = computed(() => {
   const out: string[] = [];
   if (!form.value.name.trim()) out.push("名称");
   if (!hasSource.value) out.push("工程源");
-  if (artifactEntries.value.length && !form.value.entry_paths.length) out.push("用例勾选");
   return out;
 });
 const canEdit = computed(() => Boolean(caps.canEditProject));
 const canSubmit = computed(
-  () => canEdit.value && missing.value.length === 0 && !submitting.value && !submitLocked.value,
+  () => canEdit.value && missing.value.length === 0 && !jobSourceError.value && !submitting.value && !submitLocked.value,
 );
 
 async function onSubmit(ev: Event) {
@@ -251,7 +263,8 @@ watch(
             >
             <ApSelect
               id="job-project"
-              v-model="form.project_id"
+              :model-value="form.project_id"
+              @update:model-value="selectFormProject"
               required
               aria-label="项目"
               :options="projectOptions"
@@ -324,9 +337,10 @@ watch(
           <p v-if="artifactEntriesLoading" class="form-field-hint">正在加载用例清单…</p>
           <p v-else-if="artifactEntriesError" class="form-field-hint field-error">
             {{ artifactEntriesError }}
+            <button type="button" class="linkish" @click="exec.loadArtifactEntries()">重试</button>
           </p>
           <p v-else-if="!artifactEntries.length" class="form-field-hint">
-            该制品未发现 .tc / .ts / .tp 入口；提交后将按空工程处理。
+            该制品没有可执行入口，请选择其他制品。
           </p>
           <div v-else class="entry-pick-list">
             <label
@@ -463,6 +477,7 @@ watch(
           {{ caps.isProjectViewer ? "当前项目为只读，无法创建批跑。" : "请先在顶栏选择项目。" }}
         </p>
         <p v-else-if="missing.length" class="submit-missing-hint">还需填写：{{ missing.join("、") }}</p>
+        <p v-else-if="jobSourceError" class="submit-missing-hint">{{ jobSourceError }}</p>
         <div class="submit-buttons">
           <button
             v-if="embedded"

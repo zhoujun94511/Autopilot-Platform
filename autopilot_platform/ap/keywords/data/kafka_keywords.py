@@ -6,7 +6,7 @@ producer/consumer 工厂可通过 ctx.kafka_producer_factory / ctx.kafka_consume
 
 from __future__ import annotations
 
-from ..registry import keyword, KeywordError
+from ..registry import keyword, python_dependency
 from ..context import ExecutionContext
 
 
@@ -18,21 +18,18 @@ def _hosts_list(hosts: str):
 
 
 def _default_producer(hosts: str):
-    try:
-        # noinspection PyUnresolvedReferences,PyPackageRequirements
+    with python_dependency("Kafka 消息操作", "kafka", "kafka-python"):
         from kafka import KafkaProducer
-    except ImportError as e:  # pragma: no cover
-        raise KeywordError("未安装 kafka-python，pip install kafka-python") from e
     return KafkaProducer(bootstrap_servers=_hosts_list(hosts))
 
 
-def _default_consumer(hosts: str):
-    try:
-        # noinspection PyUnresolvedReferences,PyPackageRequirements
+def _default_consumer(hosts: str, timeout_ms: int = 10000):
+    with python_dependency("Kafka 消息操作", "kafka", "kafka-python"):
         from kafka import KafkaConsumer
-    except ImportError as e:  # pragma: no cover
-        raise KeywordError("未安装 kafka-python，pip install kafka-python") from e
-    return KafkaConsumer(bootstrap_servers=_hosts_list(hosts))
+    return KafkaConsumer(
+        bootstrap_servers=_hosts_list(hosts),
+        consumer_timeout_ms=max(100, int(timeout_ms)),
+    )
 
 
 def _producer(ctx: ExecutionContext, hosts: str):
@@ -40,9 +37,9 @@ def _producer(ctx: ExecutionContext, hosts: str):
     return factory(hosts) if factory else _default_producer(hosts)
 
 
-def _consumer(ctx: ExecutionContext, hosts: str):
+def _consumer(ctx: ExecutionContext, hosts: str, timeout_ms: int = 10000):
     factory = getattr(ctx, "kafka_consumer_factory", None)
-    return factory(hosts) if factory else _default_consumer(hosts)
+    return factory(hosts) if factory else _default_consumer(hosts, timeout_ms=timeout_ms)
 
 
 # --------------------------------------------------------------------------- #
@@ -58,43 +55,47 @@ def _decode(value, fmt: str) -> str:
 
 
 def _consume(ctx: ExecutionContext, hosts, topic, partition, begin_offset,
-             num, filter_words, fmt):
+             num, filter_words, fmt, *, timeout_ms: int = 10000):
     """从指定 partition/offset 起读取 num 条（经 filter 过滤后），返回 list[str]。
 
     begin_offset: -1=最新(tail), -2=最旧(head), >=0=指定 offset。
     """
-    # noinspection PyUnresolvedReferences,PyPackageRequirements
-    from kafka import TopicPartition, OffsetAndMetadata  # noqa: F401  懒加载校验
+    with python_dependency("Kafka 消息读取", "kafka", "kafka-python"):
+        from kafka import TopicPartition
 
-    consumer = _consumer(ctx, hosts)
-    part = int(partition)
-    tp = TopicPartition(topic, part)
-    consumer.assign([tp])
-
-    n = int(num)
-    if begin_offset == -1:  # 最新：从末尾往前取 num 条
-        consumer.seek_to_end(tp)
-        end = consumer.position(tp)
-        start = max(0, end - n)
-        consumer.seek(tp, start)
-    elif begin_offset == -2:  # 最旧
-        consumer.seek_to_beginning(tp)
-    else:
-        consumer.seek(tp, int(begin_offset))
-
-    results = []
-    for record in consumer:
-        text = _decode(getattr(record, "value", record), fmt)
-        if not filter_words or filter_words in text:
-            results.append(text)
-        if len(results) >= n:
-            break
-    # noinspection PyBroadException
+    consumer = _consumer(ctx, hosts, timeout_ms=timeout_ms)
     try:
-        consumer.close()
-    except Exception:
-        pass
-    return results
+        part = int(partition)
+        tp = TopicPartition(topic, part)
+        consumer.assign([tp])
+
+        n = int(num)
+        if begin_offset == -1:  # 最新：从末尾往前取 num 条
+            consumer.seek_to_end(tp)
+            end = consumer.position(tp) or 0
+            start = max(0, end - n)
+            consumer.seek(tp, start)
+        elif begin_offset == -2:  # 最旧
+            consumer.seek_to_beginning(tp)
+        else:
+            consumer.seek(tp, int(begin_offset))
+
+        results = []
+        for record in consumer:
+            text = _decode(getattr(record, "value", record), fmt)
+            if not filter_words or filter_words in text:
+                results.append(text)
+            if len(results) >= n:
+                break
+        return results
+    finally:
+        close = getattr(consumer, "close", None)
+        if callable(close):
+            # noinspection PyBroadException
+            try:
+                close()
+            except Exception:
+                pass
 
 
 def _result_value(messages):
@@ -112,23 +113,32 @@ def _result_value(messages):
 def produce_kafka_msg(ctx: ExecutionContext, msg="", topic="", partition="-1",
                       hosts="", offset="", **_kw) -> dict:
     producer = _producer(ctx, hosts)
-    value = msg.encode("utf-8") if isinstance(msg, str) else msg
-    part = int(partition)
-    kwargs = {} if part < 0 else {"partition": part}
-    future = producer.send(topic, value=value, **kwargs)
-    return_offset = ""
-    # noinspection PyBroadException
     try:
-        meta = future.get(timeout=30) if hasattr(future, "get") else future
-        return_offset = str(getattr(meta, "offset", meta))
-    except Exception:
-        pass
-    # noinspection PyBroadException
-    try:
-        producer.flush()
-    except Exception:
-        pass
-    return {offset: return_offset} if offset else {}
+        value = msg.encode("utf-8") if isinstance(msg, str) else msg
+        part = int(partition)
+        kwargs = {} if part < 0 else {"partition": part}
+        future = producer.send(topic, value=value, **kwargs)
+        return_offset = ""
+        # noinspection PyBroadException
+        try:
+            meta = future.get(timeout=30) if hasattr(future, "get") else future
+            return_offset = str(getattr(meta, "offset", meta))
+        except Exception:
+            pass
+        # noinspection PyBroadException
+        try:
+            producer.flush()
+        except Exception:
+            pass
+        return {offset: return_offset} if offset else {}
+    finally:
+        close = getattr(producer, "close", None)
+        if callable(close):
+            # noinspection PyBroadException
+            try:
+                close()
+            except Exception:
+                pass
 
 
 # noinspection PyShadowingBuiltins
@@ -136,10 +146,14 @@ def produce_kafka_msg(ctx: ExecutionContext, msg="", topic="", partition="-1",
          out_params=["var"], legacy_impl="KafkaKeyword:readHeadTailMsg")
 def read_head_tail_msg(ctx: ExecutionContext, pattern="最新", num="10", topic="",
                        partition="0", hosts="", filter="", format="UTF-8",
-                       var="", **_kw) -> dict:
+                       var="", timeout="10000", **_kw) -> dict:
     begin_offset = -1 if "新" in str(pattern) else -2
+    try:
+        timeout_ms = int(str(timeout or "10000").strip() or "10000")
+    except (TypeError, ValueError):
+        timeout_ms = 10000
     messages = _consume(ctx, hosts, topic, partition, begin_offset,
-                        num, filter, format)
+                        num, filter, format, timeout_ms=timeout_ms)
     return {var: _result_value(messages)} if var else {}
 
 
@@ -148,7 +162,11 @@ def read_head_tail_msg(ctx: ExecutionContext, pattern="最新", num="10", topic=
          out_params=["var"], legacy_impl="KafkaKeyword:readAnyOffsetMsg")
 def read_any_offset_msg(ctx: ExecutionContext, offset="", num="10", topic="",
                         partition="0", hosts="", filter="", format="UTF-8",
-                        var="", **_kw) -> dict:
+                        var="", timeout="10000", **_kw) -> dict:
+    try:
+        timeout_ms = int(str(timeout or "10000").strip() or "10000")
+    except (TypeError, ValueError):
+        timeout_ms = 10000
     messages = _consume(ctx, hosts, topic, partition, int(offset),
-                        num, filter, format)
+                        num, filter, format, timeout_ms=timeout_ms)
     return {var: _result_value(messages)} if var else {}

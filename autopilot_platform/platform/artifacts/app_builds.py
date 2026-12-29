@@ -14,10 +14,11 @@ from sqlalchemy.orm import Session
 
 from autopilot_platform.core.schemas import AppBuildOut, AppBuildUpdate
 
+from .cleanup import finish_storage_deletion, queue_storage_deletion, retry_storage_deletions
 from ..authz.acl import assert_can_access_resource
 from .app_build_storage import get_app_build_store, infer_platform, sha256_hex
 from ..auth import AuthContext
-from ..core.models import AppBuildRow, utcnow, db_get, new_id
+from ..core.models import AppBuildRow, ProjectRow, utcnow, db_get, new_id
 from ..tenancy.projects import assert_can_access_project, assert_can_write_project
 
 
@@ -102,6 +103,9 @@ def _sha256_file(source: Path) -> str:
     return digest.hexdigest()
 
 
+_MAX_XAPK_MANIFEST_BYTES = 2 * 1024 * 1024
+
+
 def _try_parse_xapk_manifest(source: Path) -> tuple[str, str, str, int]:
     """XAPK 根目录 manifest.json：package_name / version_name / version_code。"""
     import json
@@ -113,8 +117,11 @@ def _try_parse_xapk_manifest(source: Path) -> tuple[str, str, str, int]:
             member = names.get("manifest.json")
             if not member:
                 return "", "", "", 0
+            info = zf.getinfo(member)
+            if info.file_size > _MAX_XAPK_MANIFEST_BYTES:
+                return "", "", "", 0
             data = json.loads(zf.read(member).decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, zipfile.BadZipFile, ValueError):
+    except (OSError, KeyError, UnicodeDecodeError, json.JSONDecodeError, zipfile.BadZipFile, ValueError):
         return "", "", "", 0
     if not isinstance(data, dict):
         return "", "", "", 0
@@ -228,12 +235,15 @@ def save_app_build(
         assert_can_write_project(db, auth, pid)
 
     digest = sha256_hex(data)
-    # 同项目空间（含空）内按 sha256 去重：复用既有记录
-    existing = db.scalars(
-        select(AppBuildRow)
-        .where(AppBuildRow.sha256 == digest, AppBuildRow.project_id == pid)
-        .order_by(AppBuildRow.created_at.desc())
-    ).first()
+    uploader = (uploaded_by or "").strip()
+    # 同项目空间内按 sha256 去重；无项目上传额外限定上传人，防止跨用户撞 403
+    dedup_stmt = select(AppBuildRow).where(
+        AppBuildRow.sha256 == digest,
+        AppBuildRow.project_id == pid,
+    )
+    if not pid:
+        dedup_stmt = dedup_stmt.where(AppBuildRow.uploaded_by == uploader)
+    existing = db.scalars(dedup_stmt.order_by(AppBuildRow.created_at.desc())).first()
     if existing is not None:
         if auth is not None:
             assert_can_access_resource(
@@ -268,7 +278,15 @@ def save_app_build(
         project_id=pid,
     )
     db.add(row)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            store.delete(bid, stored)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            pass
+        raise
     db.refresh(row)
     return app_build_to_out(row)
 
@@ -294,11 +312,14 @@ def save_app_build_file(
     if auth is not None:
         assert_can_write_project(db, auth, pid)
     digest = _sha256_file(source)
-    existing = db.scalars(
-        select(AppBuildRow)
-        .where(AppBuildRow.sha256 == digest, AppBuildRow.project_id == pid)
-        .order_by(AppBuildRow.created_at.desc())
-    ).first()
+    uploader = (uploaded_by or "").strip()
+    dedup_stmt = select(AppBuildRow).where(
+        AppBuildRow.sha256 == digest,
+        AppBuildRow.project_id == pid,
+    )
+    if not pid:
+        dedup_stmt = dedup_stmt.where(AppBuildRow.uploaded_by == uploader)
+    existing = db.scalars(dedup_stmt.order_by(AppBuildRow.created_at.desc())).first()
     if existing is not None:
         if auth is not None:
             assert_can_access_resource(
@@ -312,7 +333,8 @@ def save_app_build_file(
         return app_build_to_out(existing, reused=True)
     _assert_project_quota(db, pid, size_bytes)
     bid = new_id()
-    stored = get_app_build_store().put_file_path(bid, fname, source)
+    store = get_app_build_store()
+    stored = store.put_file_path(bid, fname, source)
     pkg, act, parsed_ver, parsed_code = _try_parse_meta_file(fname, source)
     row = AppBuildRow(
         id=bid,
@@ -330,7 +352,15 @@ def save_app_build_file(
         project_id=pid,
     )
     db.add(row)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            store.delete(bid, stored)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            pass
+        raise
     db.refresh(row)
     return app_build_to_out(row)
 
@@ -351,6 +381,8 @@ def list_app_builds(
     pid = (project_id or "").strip()
     plat = (platform or "").strip().lower()
     stmt = select(AppBuildRow).order_by(AppBuildRow.created_at.desc())
+    if auth and auth.org_id:
+        stmt = stmt.where(AppBuildRow.project_id.in_(select(ProjectRow.id).where(ProjectRow.org_id == auth.org_id)))
     if pid:
         if auth is not None:
             assert_can_access_project(db, auth, pid)
@@ -441,7 +473,7 @@ def update_app_build(
     return app_build_to_out(row)
 
 
-def delete_app_build(db: Session, build_id: str, auth: AuthContext | None = None) -> None:
+def delete_app_build(db: Session, build_id: str, auth: AuthContext | None = None) -> bool:
     row = db_get(db, AppBuildRow, build_id)
     if row is None:
         raise LookupError(msg.APP_BUILD_NOT_FOUND)
@@ -457,10 +489,9 @@ def delete_app_build(db: Session, build_id: str, auth: AuthContext | None = None
         )
     if _app_build_has_active_references(db, build_id):
         raise ValueError("应用资源仍被活动任务或已启用计划引用，不能删除")
-    stored_path = str(row.stored_path or "")
-    db.delete(row)
+    item = queue_storage_deletion(db, row)
     db.commit()
-    get_app_build_store().delete(str(row.id), stored_path)
+    return finish_storage_deletion(db, item)
 
 
 def purge_app_builds(
@@ -471,6 +502,7 @@ def purge_app_builds(
     """删除早于 N 天的应用资源；返回 (deleted, days_used)。"""
     from ..core.settings import app_build_retention_days
 
+    retry_storage_deletions(db, "app_build")
     days = app_build_retention_days() if older_than_days is None else max(0, int(older_than_days))
     if days <= 0:
         return 0, days
@@ -479,11 +511,6 @@ def purge_app_builds(
         db.scalars(select(AppBuildRow).where(AppBuildRow.created_at < cutoff)).all()
     )
     rows = [row for row in rows if not _app_build_has_active_references(db, str(row.id))]
-    stored = [(str(row.id), str(row.stored_path or "")) for row in rows]
-    for row in rows:
-        db.delete(row)
+    items = [queue_storage_deletion(db, row) for row in rows]
     db.commit()
-    store = get_app_build_store()
-    for build_id, stored_path in stored:
-        store.delete(build_id, stored_path)
-    return len(rows), days
+    return sum(finish_storage_deletion(db, item) for item in items), days

@@ -128,6 +128,8 @@ class Desc:
 class TestCase:
     """.tc 用例。"""
 
+    __test__ = False  # Product model imported by test modules.
+
     name: str = ""
     data_id: str = ""           # db_id 短 UUID
     tag: str = ""               # 步骤类型标签汇总（WEB/HTTP/MOBILE...）
@@ -152,6 +154,8 @@ class TestCase:
 
     # 来源信息（导入时记录），方便回溯
     source_path: str = ""
+    import_content_sha256: str = ""
+    expected_results: list[str] = field(default_factory=list)
 
     @property
     def shells(self) -> list[Shell]:

@@ -92,8 +92,8 @@ def test_streaming_disabled_uses_buffered(monkeypatch):
         lambda db, sid: SimpleNamespace(id=sid, project_id="p1"),
     )
     monkeypatch.setattr(chat, "_build_messages", lambda *a, **k: [{"role": "user", "content": "hi"}])
-    monkeypatch.setattr(chat, "_resolve_model_name", lambda body: "m")
-    monkeypatch.setattr(chat, "_resolve_call_kwargs", lambda body: {})
+    monkeypatch.setattr(chat, "_resolve_model_name", lambda body, **_k: "m")
+    monkeypatch.setattr(chat, "_resolve_call_kwargs", lambda body, **_k: {})
     monkeypatch.setattr(chat, "_persist_turn", lambda *a, **k: None)
     monkeypatch.setattr(chat, "simple_suggestions", lambda *a, **k: [])
 

@@ -72,7 +72,8 @@ def test_device_board_ux_alignment():
     assert 'meta-label">UDID' in cards
     assert 'v-if="!showPlatformSections"' in cards
     # Runner 在详情里，不当成卡片主标识
-    assert "复制 Runner ID" in cards
+    assert "复制执行节点编号" in cards
+    assert "admin.copyText(d.runner_id," in cards
     assert "runnerSummary" in table
 
     assert 'aria-expanded=' in cards

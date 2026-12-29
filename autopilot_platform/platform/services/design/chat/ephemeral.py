@@ -19,20 +19,29 @@ _CHAT_TEMPLATES: dict[str, dict[str, str]] = {'test_strategy': {'name': '测试�
 
 def _normalize_client_history(history: list[dict[str, str]] | None) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
-    for item in history or []:
+    for item in (history or [])[-20:]:
         if not isinstance(item, dict):
             continue
         role = str(item.get('role') or '').strip().lower()
         content = str(item.get('content') or '').strip()
         if role not in {'user', 'assistant'} or not content:
             continue
-        out.append({'role': role, 'content': content[:12000]})
-    return out[-20:]
+        clipped = content[:12000]
+        if not out and role == 'assistant':
+            continue
+        if out and out[-1]['role'] == role:
+            out[-1]['content'] = '\n\n'.join((out[-1]['content'], clipped))[:12000]
+        else:
+            out.append({'role': role, 'content': clipped})
+    return out
 
 def _build_ephemeral_messages(user_text: str, history: list[dict[str, str]] | None) -> list[dict[str, str]]:
     msgs: list[dict[str, str]] = [{'role': 'system', 'content': _build_system_prompt(user_text, general=True)}]
     msgs.extend(_normalize_client_history(history))
-    msgs.append({'role': 'user', 'content': user_text})
+    if len(msgs) > 1 and msgs[-1]['role'] == 'user':
+        msgs[-1]['content'] = '\n\n'.join((msgs[-1]['content'], user_text))
+    else:
+        msgs.append({'role': 'user', 'content': user_text})
     return msgs
 
 def ephemeral_send(body: Any, auth: AuthContext) -> dict[str, Any]:
@@ -44,8 +53,8 @@ def ephemeral_send(body: Any, auth: AuthContext) -> dict[str, Any]:
     if not text:
         raise ValueError('message 不能为空')
     messages = _build_ephemeral_messages(text, body.history)
-    call_kwargs = _resolve_call_kwargs(body)
-    model = _resolve_model_name(body)
+    call_kwargs = _resolve_call_kwargs(body, auth=auth)
+    model = _resolve_model_name(body, auth=auth)
     project_id, org_id = _fill_scope('', getattr(auth, 'org_id', '') or '')
     scope_token = ai_usage.set_ai_billing_scope(project_id=project_id, org_id=org_id)
     try:
@@ -68,7 +77,6 @@ def iter_ephemeral_sse(body: Any, auth: AuthContext) -> Iterator[str]:
 
 def _iter_ephemeral_sse_inner(body: Any, auth: AuthContext) -> Iterator[str]:
     """无项目闲聊 SSE：不落库。"""
-    _ = auth
     from autopilot_platform.platform.ai import ai_client  # 延迟：HTTP LLM 客户端
     if not isinstance(body, EphemeralChatIn):
         body = EphemeralChatIn.model_validate(body)
@@ -76,9 +84,9 @@ def _iter_ephemeral_sse_inner(body: Any, auth: AuthContext) -> Iterator[str]:
     if not text:
         yield _sse({'type': 'error', **normalize_chat_error(ValueError('message 不能为空'))})
         return
-    model = _resolve_model_name(body)
-    call_kwargs = _resolve_call_kwargs(body)
     try:
+        model = _resolve_model_name(body, auth=auth)
+        call_kwargs = _resolve_call_kwargs(body, auth=auth)
         messages = _build_ephemeral_messages(text, body.history)
     except Exception as exc:
         err = normalize_chat_error(exc)

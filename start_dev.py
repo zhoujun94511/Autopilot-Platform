@@ -484,6 +484,8 @@ def _dump_recent_output(name: str) -> None:
 
 
 def _posix_kill_tree(proc: subprocess.Popen[Any]) -> None:
+    if IS_WINDOWS:
+        return
     try:
         pgid = os.getpgid(proc.pid)
     except (ProcessLookupError, OSError):

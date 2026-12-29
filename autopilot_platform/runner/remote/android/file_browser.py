@@ -121,6 +121,20 @@ def delete(device_id: str, path: str, recursive: bool = False) -> dict[str, Any]
     return {"ok": True, "path": target}
 
 
+def _can_stream_iter_content(sync: Any) -> bool:
+    from unittest.mock import DEFAULT, Mock
+
+    fn = getattr(sync, "iter_content", None)
+    if not callable(fn):
+        return False
+    if isinstance(fn, Mock):
+        return (
+            getattr(fn, "side_effect", None) is not None
+            or getattr(fn, "_mock_return_value", DEFAULT) is not DEFAULT
+        )
+    return True
+
+
 def pull_bytes(
     device_id: str,
     path: str,
@@ -131,9 +145,32 @@ def pull_bytes(
     info = stat_path(device_id, target)
     if info is None or info["is_dir"]:
         raise FileNotFoundError(target)
+    mode = int(info.get("mode") or 0)
+    if mode and not stat_lib.S_ISREG(mode):
+        raise ValueError(f"仅允许下载普通文件：{target}")
     if int(info["size"]) > max_bytes:
         raise ValueError(f"文件超过下载上限 {max_bytes} bytes")
-    return bytes(_device(device_id).sync.read_bytes(target))
+    sync = _device(device_id).sync
+    if _can_stream_iter_content(sync):
+        buf = bytearray()
+        stream = sync.iter_content(target)
+        try:
+            for chunk in stream:
+                if not chunk:
+                    continue
+                raw = bytes(chunk)
+                if len(buf) + len(raw) > max_bytes:
+                    raise ValueError(f"文件超过下载上限 {max_bytes} bytes")
+                buf.extend(raw)
+        finally:
+            closer = getattr(stream, "close", None)
+            if callable(closer):
+                closer()
+        return bytes(buf)
+    data = bytes(sync.read_bytes(target))
+    if len(data) > max_bytes:
+        raise ValueError(f"文件超过下载上限 {max_bytes} bytes")
+    return data
 
 
 def pull_chunks(

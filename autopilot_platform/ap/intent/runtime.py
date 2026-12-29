@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
-from ..keywords.registry import REGISTRY, KeywordError
+from ..keywords.registry import REGISTRY, KeywordError, LocatorLookupError
 from .bindings import (
+    binding_matches_intent,
+    intent_signature,
     confirm_step_binding,
     note_step_run,
     load_binding,
@@ -19,7 +24,33 @@ from .heal_attr import classify_intent_failure
 from .resolve import detect_platform, effective_channel, normalize_channel, resolve_candidates
 from .risk import assert_intent_keyword_allowed
 
+log = logging.getLogger(__name__)
 MAX_HEAL_TRIES = 3
+
+
+# A locator failure proves that these single-target actions never reached their dispatch.
+_LOOKUP_FIRST_ACTIONS = {
+    "web_element_click", "web_element_text_input", "mobile_element_click",
+    "mobile_element_text_input", "mobile_element_swipe",
+}
+
+
+class _RetryCandidate(KeywordError):
+    """A read-only check or a candidate which failed before the action was issued."""
+
+
+def _is_verification(keyword_id: str) -> bool:
+    return keyword_id.startswith(("web_verify_", "mobile_verify_", "http_assert_", "assert_"))
+
+
+@contextmanager
+def _record_binding(case_id: str, step_id: str):
+    """Bookkeeping failures must never dispatch a successful business action again."""
+    try:
+        yield
+    except (OSError, ValueError, TypeError) as exc:
+        log.warning("Binding %s/%s could not be saved: %s", case_id, step_id, exc)
+
 
 
 def _is_assert_action(action: str) -> bool:
@@ -81,10 +112,9 @@ class IntentRuntime:
 
     def _invoke(self, keyword_id: str, params: dict[str, Any]) -> None:
 
-        assert_intent_keyword_allowed(keyword_id, source="intent")
         kwdef = REGISTRY.get(keyword_id)
         if kwdef is None:
-            raise KeywordError(f"意图解析到未知关键字: {keyword_id}")
+            raise _RetryCandidate(f"意图解析到未知关键字: {keyword_id}")
         import inspect as _inspect
 
         resolved: dict[str, Any] = {}
@@ -102,14 +132,36 @@ class IntentRuntime:
             resolved = {k: v for k, v in resolved.items() if k in accepted}
         kwdef.func(self.ctx, **resolved)
 
-    def _invoke_follow_ups(self, follow_ups: list[dict[str, Any]] | None) -> None:
-        for step in follow_ups or []:
-            if not isinstance(step, dict):
-                continue
-            kid = str(step.get("keyword_id") or "").strip()
-            if not kid:
-                continue
-            self._invoke(kid, dict(step.get("params") or {}))
+    def _dispatch_candidate(
+        self, keyword_id: str, params: dict[str, Any], strategy: str,
+        *, iid: str, plat: str, t0: float, count: int = 1,
+    ) -> None:
+        assert_intent_keyword_allowed(keyword_id, source="intent")
+        try:
+            self._invoke(keyword_id, params)
+        except _RetryCandidate:
+            raise
+        except Exception as exc:  # noqa: BLE001  drivers use different exception hierarchies
+            if (_is_verification(keyword_id) or keyword_id in {"http_get", "http_head", "http_options", "web_common_sleep"}
+                    or (keyword_id in _LOOKUP_FIRST_ACTIONS and isinstance(exc, LocatorLookupError))):
+                raise _RetryCandidate(str(exc)) from exc
+            # A timeout or disconnect may arrive after the target applied the action.
+            message = f"{keyword_id} 执行结果未确认，已停止自动重试。请先检查操作后的业务状态（{type(exc).__name__}）。"
+            out = IntentOutcome(intent_id=iid, keyword_id=keyword_id, binding_hit="failed",
+                                fail_reason="dispatch_outcome_unknown", fail_reason_label="执行结果未确认",
+                                message=message)
+            self._fill_trace(out, plat=plat, t0=t0, candidate_count=count, resolve_strategy=strategy,
+                             success=False)
+            self._publish_meta(out)
+            raise KeywordError(message) from exc
+
+    @staticmethod
+    def _ui_action_matches(action: str, platform: str, keyword_id: str) -> bool:
+        if _is_assert_action(action):
+            return _is_verification(keyword_id)
+        if action == "open" and platform in ("android", "ios"):
+            return keyword_id != "web_common_sleep"
+        return True
 
     @staticmethod
     def _cache_matches(cached: dict[str, Any] | None, *, channel: str, ui_plat: str) -> bool:
@@ -184,8 +236,8 @@ class IntentRuntime:
         out.latency_ms = max(0, int((time.monotonic() - t0) * 1000))
         out.vision_tokens = self._vision_tokens()
         if out.binding_hit == "failed":
-            out.verification_status = "skipped"
-        elif success and _is_assert_action(action):
+            out.verification_status = out.verification_status or "skipped"
+        elif success and _is_verification(out.keyword_id):
             out.verification_status = "passed"
         elif success:
             # 非断言动作：缺独立验证点时软标记（不改变 PASS）
@@ -206,17 +258,20 @@ class IntentRuntime:
         revision_id: str,
         project_dir: str,
         cached: dict[str, Any] | None,
+        signature: str,
         intent_blob: str,
         t0: float,
     ) -> IntentOutcome:
         """HTTP 通道：Binding cache → 启发式候选 → follow_ups → upsert。"""
         plat = "http"
+        dispatch = partial(self._dispatch_candidate, iid=iid, plat=plat, t0=t0)
 
         def _fail_http(
             msg: str,
             *,
             had_candidates: bool,
             fail_errors: list[str] | None = None,
+            verification: str = "",
         ) -> None:
             attr = classify_intent_failure(
                 fail_errors,
@@ -232,6 +287,7 @@ class IntentRuntime:
                 fail_reason=attr["code"],
                 fail_reason_label=attr["label"],
             )
+            fail_out.verification_status = verification
             self._fill_trace(
                 fail_out,
                 plat=plat,
@@ -244,78 +300,62 @@ class IntentRuntime:
             self._publish_meta(fail_out)
             raise KeywordError(fail_out.message)
 
-        # 1) cache
-        if self._cache_matches(cached, channel="http", ui_plat=""):
+        def finish_request(candidate: dict[str, Any], hit: str, strategy: str, count: int) -> IntentOutcome:
+            primary_kid = str(candidate["keyword_id"])
+            verified = _is_verification(primary_kid)
+            for step in candidate.get("follow_ups") or []:
+                if not isinstance(step, dict) or not step.get("keyword_id"):
+                    continue
+                check = str(step["keyword_id"])
+                try:
+                    dispatch(check, dict(step.get("params") or {}), strategy, count=count)
+                except _RetryCandidate as exc:
+                    # The HTTP action already ran. A failing check is terminal for this request.
+                    _fail_http(str(exc), had_candidates=True, fail_errors=[str(exc)],
+                               verification="failed" if _is_verification(check) else "skipped")
+                verified = verified or _is_verification(check)
+            if _is_assert_action(action) and not verified:
+                _fail_http("HTTP 断言缺少实际校验步骤", had_candidates=True, verification="missing")
+            out = IntentOutcome(intent_id=iid, binding_hit=hit, keyword_id=primary_kid,
+                                rolled_back=hit == "rolled_back")
+            self._fill_trace(out, plat=plat, t0=t0, candidate_count=count,
+                             resolve_strategy=strategy, action=action)
+            if verified:
+                out.verification_status = "passed"
+            self._publish_meta(out)
+            return out
+
+        if cached and self._cache_matches(cached, channel="http", ui_plat=""):
             try:
-                self._invoke(str(cached["keyword_id"]), dict(cached.get("params") or {}))
-                self._invoke_follow_ups(
-                    cached.get("follow_ups")
-                    if isinstance(cached.get("follow_ups"), list)
-                    else None
-                )
-                if lid and cached.get("provisional"):
-                    confirm_step_binding(project_dir, lid, iid)
-                if lid:
-                    note_step_run(project_dir, lid, iid, success=True, healed=False)
-                hit = IntentOutcome(
-                    intent_id=iid,
-                    binding_hit="cache",
-                    keyword_id=str(cached["keyword_id"]),
-                )
-                self._fill_trace(
-                    hit,
-                    plat=plat,
-                    t0=t0,
-                    candidate_count=1,
-                    resolve_strategy="http_cache",
-                    action=action,
-                    success=True,
-                )
-                if _is_assert_action(action) or (
-                    isinstance(cached.get("follow_ups"), list) and cached.get("follow_ups")
-                ):
-                    hit.verification_status = "passed"
-                self._publish_meta(hit)
-                return hit
-            except (KeywordError, RuntimeError, OSError, TypeError, ValueError) as cache_exc:
-                if lid:
+                dispatch(str(cached["keyword_id"]), dict(cached.get("params") or {}), "http_cache")
+            except _RetryCandidate as exc:
+                with _record_binding(lid, iid):
                     note_step_run(project_dir, lid, iid, success=False)
-                if lid and cached.get("provisional") and isinstance(cached.get("previous"), dict):
-                    rolled = rollback_step_binding(
-                        project_dir, lid, iid, reason=str(cache_exc)[:240]
-                    )
-                    if rolled and rolled.get("keyword_id"):
+                previous = cached.get("previous")
+                if cached.get("provisional") and isinstance(previous, dict) and binding_matches_intent(previous, revision_id, signature):
+                    rolled = rollback_step_binding(project_dir, lid, iid, reason=str(exc)[:240])
+                    if rolled:
                         try:
-                            self._invoke(
-                                str(rolled["keyword_id"]),
-                                dict(rolled.get("params") or {}),
-                            )
-                            self._invoke_follow_ups(
-                                rolled.get("follow_ups")
-                                if isinstance(rolled.get("follow_ups"), list)
-                                else None
-                            )
-                            rolled_out = IntentOutcome(
-                                intent_id=iid,
-                                binding_hit="rolled_back",
-                                keyword_id=str(rolled["keyword_id"]),
-                                rolled_back=True,
-                                message="误愈已回滚并采用上一版 Binding",
-                            )
-                            self._fill_trace(
-                                rolled_out,
-                                plat=plat,
-                                t0=t0,
-                                candidate_count=1,
-                                resolve_strategy="rolled_back",
-                                action=action,
-                                success=True,
-                            )
-                            self._publish_meta(rolled_out)
-                            return rolled_out
-                        except (KeywordError, RuntimeError, OSError, TypeError, ValueError):
+                            dispatch(str(rolled["keyword_id"]), dict(rolled.get("params") or {}), "rolled_back")
+                        except _RetryCandidate:
                             pass
-                # cache 失败后直接启发式解析，无需再读 Binding
+                        else:
+                            return finish_request(rolled, "rolled_back", "rolled_back", 1)
+            else:
+                try:
+                    outcome = finish_request(cached, "cache", "http_cache", 1)
+                except KeywordError as exc:
+                    with _record_binding(lid, iid):
+                        note_step_run(project_dir, lid, iid, success=False)
+                    previous = cached.get("previous")
+                    if cached.get("provisional") and isinstance(previous, dict) and binding_matches_intent(previous, revision_id, signature):
+                        rollback_step_binding(project_dir, lid, iid, reason=str(exc)[:240])
+                    raise
+                with _record_binding(lid, iid):
+                    if cached.get("provisional"):
+                        confirm_step_binding(project_dir, lid, iid)
+                    note_step_run(project_dir, lid, iid, success=True, signature=signature)
+                return outcome
 
         act = (action or "custom").strip().lower()
         tgt = target or text
@@ -349,56 +389,23 @@ class IntentRuntime:
             if not kid:
                 continue
             try:
-                self._invoke(kid, params)
-                follow_ups = (
-                    list(cand.get("follow_ups") or [])
-                    if isinstance(cand.get("follow_ups"), list)
-                    else []
-                )
-                self._invoke_follow_ups(follow_ups)
-                if lid:
-                    upsert_step_binding(
-                        project_dir,
-                        lid,
-                        iid,
-                        platform="http",
-                        keyword_id=kid,
-                        params=params,
-                        candidates=candidates,
-                        resolver=str(cand.get("resolver") or "http_heuristic"),
-                        revision_id=revision_id,
-                        provisional=False,
-                        channel="http",
-                        method=str(cand.get("method") or ""),
-                        path=str(cand.get("path") or params.get("url") or ""),
-                        assert_spec=(
-                            dict(cand.get("assert") or {})
-                            if isinstance(cand.get("assert"), dict)
-                            else None
-                        ),
-                        follow_ups=follow_ups or None,
-                    )
-                resolved = IntentOutcome(
-                    intent_id=iid,
-                    binding_hit="resolved",
-                    keyword_id=kid,
-                )
-                self._fill_trace(
-                    resolved,
-                    plat=plat,
-                    t0=t0,
-                    candidate_count=len(candidates),
-                    resolve_strategy="http_heuristic",
-                    action=action,
-                    success=True,
-                )
-                if follow_ups or _is_assert_action(action):
-                    resolved.verification_status = "passed"
-                self._publish_meta(resolved)
-                return resolved
-            except (KeywordError, RuntimeError, OSError, TypeError, ValueError) as exc:
+                dispatch(kid, params, "http_heuristic", count=len(candidates))
+            except _RetryCandidate as exc:
                 attempt_errors.append(f"{kid}: {exc}")
                 continue
+            outcome = finish_request(cand, "resolved", "http_heuristic", len(candidates))
+            if lid:
+                with _record_binding(lid, iid):
+                    upsert_step_binding(
+                        project_dir, lid, iid, platform="http", keyword_id=kid,
+                        params=params, candidates=candidates,
+                        resolver=str(cand.get("resolver") or "http_heuristic"),
+                        revision_id=revision_id, signature=signature, channel="http",
+                        method=str(cand.get("method") or ""),
+                        path=str(cand.get("path") or params.get("url") or ""),
+                        assert_spec=cand.get("assert"), follow_ups=cand.get("follow_ups") or [],
+                    )
+            return outcome
 
         _fail_http(
             "; ".join(attempt_errors[:3]) or f"HTTP 意图执行失败: {text or target}",
@@ -425,8 +432,11 @@ class IntentRuntime:
         plat = detect_platform(self.ctx)
         project_dir = self._project_dir()
         doc = load_binding(project_dir, lid) if lid else {"steps": {}}
-        steps = doc.get("steps") if isinstance(doc.get("steps"), dict) else {}
+        steps = doc["steps"]
         cached = steps.get(iid) if isinstance(steps.get(iid), dict) else None
+        signature = intent_signature(action, target, value, text, normalize_channel(channel))
+        if cached and not binding_matches_intent(cached, revision_id, signature):
+            cached = None
         budget_ms = heal_budget_ms()
         cand_timeout = heal_candidate_timeout_ms()
         t0 = time.monotonic()
@@ -452,42 +462,27 @@ class IntentRuntime:
                 revision_id=revision_id,
                 project_dir=project_dir,
                 cached=cached,
+                signature=signature,
                 intent_blob=intent_blob,
                 t0=t0,
             )
 
+        if cached and not self._ui_action_matches(action, plat, str(cached.get("keyword_id") or "")):
+            cached = None
+        dispatch = partial(self._dispatch_candidate, iid=iid, plat=plat, t0=t0)
         # 1) cache
-        cache_failed = False
-        if self._cache_matches(cached, channel="ui", ui_plat=plat):
-            # noinspection PyBroadException
+        if cached and self._cache_matches(cached, channel="ui", ui_plat=plat):
             try:
-                self._invoke(str(cached["keyword_id"]), dict(cached.get("params") or {}))
-                if lid and cached.get("provisional"):
-                    confirm_step_binding(project_dir, lid, iid)
+                dispatch(str(cached["keyword_id"]), dict(cached.get("params") or {}), "cache")
+            except _RetryCandidate as cache_exc:
                 if lid:
-                    note_step_run(project_dir, lid, iid, success=True, healed=False)
-                out = IntentOutcome(
-                    intent_id=iid,
-                    binding_hit="cache",
-                    keyword_id=str(cached["keyword_id"]),
-                )
-                self._fill_trace(
-                    out,
-                    plat=plat,
-                    t0=t0,
-                    candidate_count=1,
-                    resolve_strategy="cache",
-                    action=action,
-                    success=True,
-                )
-                self._publish_meta(out)
-                return out
-            except Exception as cache_exc:  # noqa: BLE001
-                cache_failed = True
-                if lid:
-                    note_step_run(project_dir, lid, iid, success=False)
+                    with _record_binding(lid, iid):
+                        note_step_run(project_dir, lid, iid, success=False)
                 # 误愈：provisional 缓存失败 → 回滚上一版再试一次
-                if lid and cached.get("provisional") and isinstance(cached.get("previous"), dict):
+                previous = cached.get("previous")
+                if (lid and cached.get("provisional") and isinstance(previous, dict)
+                        and binding_matches_intent(previous, revision_id, signature)
+                        and self._ui_action_matches(action, plat, str(previous.get("keyword_id") or ""))):
                     rolled = rollback_step_binding(
                         project_dir,
                         lid,
@@ -495,11 +490,10 @@ class IntentRuntime:
                         reason=str(cache_exc)[:240],
                     )
                     if rolled and rolled.get("keyword_id"):
-                        # noinspection PyBroadException
                         try:
-                            self._invoke(
+                            dispatch(
                                 str(rolled["keyword_id"]),
-                                dict(rolled.get("params") or {}),
+                                dict(rolled.get("params") or {}), "rolled_back",
                             )
                             out = IntentOutcome(
                                 intent_id=iid,
@@ -519,16 +513,37 @@ class IntentRuntime:
                             )
                             self._publish_meta(out)
                             return out
-                        except Exception:  # noqa: BLE001
+                        except _RetryCandidate:
                             pass
                 # fall through to heal / resolve
                 cached = load_binding(project_dir, lid).get("steps", {}).get(iid) if lid else cached
-                if not isinstance(cached, dict):
+                if not isinstance(cached, dict) or not binding_matches_intent(cached, revision_id, signature):
                     cached = None
+            else:
+                with _record_binding(lid, iid):
+                    if lid and cached.get("provisional"):
+                        confirm_step_binding(project_dir, lid, iid)
+                    if lid:
+                        note_step_run(project_dir, lid, iid, success=True, signature=signature)
+                out = IntentOutcome(
+                    intent_id=iid,
+                    binding_hit="cache",
+                    keyword_id=str(cached["keyword_id"]),
+                )
+                self._fill_trace(
+                    out,
+                    plat=plat,
+                    t0=t0,
+                    candidate_count=1,
+                    resolve_strategy="cache",
+                    action=action,
+                    success=True,
+                )
+                self._publish_meta(out)
+                return out
 
         # 自愈预算从「开始换候选」起算，不把 cache 失败耗时算进去
         heal_t0 = time.monotonic()
-        _ = cache_failed  # 语义标记：进入自愈/解析路径
         act = (action or "custom").strip().lower()
         tgt = target or text
         candidates = resolve_candidates(
@@ -596,6 +611,7 @@ class IntentRuntime:
             raise KeywordError(out.message)
 
         errors: list[str] = []
+        verifier_failed = False
         heal_count = int((cached or {}).get("heal_count") or 0)
         tried: set[str] = set()
         budget_exhausted = False
@@ -605,7 +621,7 @@ class IntentRuntime:
             return int((time.monotonic() - heal_t0) * 1000)
 
         def _attempt(cands: list[dict[str, Any]], *, healing: bool) -> IntentOutcome | None:
-            nonlocal heal_count, budget_exhausted, vision_shot_used
+            nonlocal budget_exhausted, vision_shot_used, verifier_failed
             for cand in cands[: MAX_HEAL_TRIES + 1]:
                 if healing and _elapsed_ms() >= budget_ms:
                     budget_exhausted = True
@@ -613,7 +629,7 @@ class IntentRuntime:
                     break
                 kid = str(cand.get("keyword_id") or "").strip()
                 params = dict(cand.get("params") or {})
-                if not kid:
+                if not kid or not self._ui_action_matches(action, plat, kid):
                     continue
                 try_key = f"{kid}|{cand.get('locator')}"
                 if try_key in tried:
@@ -622,16 +638,20 @@ class IntentRuntime:
                 invoke_params = (
                     self._with_short_timeout(params, cand_timeout) if healing else params
                 )
-                # noinspection PyBroadException
                 try:
-                    self._invoke(kid, invoke_params)
-                    hit_kind = "healed" if (cached or len(tried) > 1) else "resolved"
-                    resolver = str(cand.get("resolver") or "heuristic")
-                    if resolver == "vision":
-                        vision_shot_used = bool(
-                            self.ctx.get_var("__last_vision_used_screenshot__")
-                        )
-                    if lid:
+                    dispatch(kid, invoke_params, str(cand.get("resolver") or "heuristic"), count=len(cands))
+                except _RetryCandidate as exc:
+                    verifier_failed |= _is_verification(kid)
+                    errors.append(f"{kid}: {exc}")
+                    continue
+                hit_kind = "healed" if (cached or len(tried) > 1) else "resolved"
+                resolver = str(cand.get("resolver") or "heuristic")
+                if resolver == "vision":
+                    vision_shot_used = bool(
+                        self.ctx.get_var("__last_vision_used_screenshot__")
+                    )
+                if lid:
+                    with _record_binding(lid, iid):
                         upsert_step_binding(
                             project_dir,
                             lid,
@@ -643,6 +663,7 @@ class IntentRuntime:
                             resolver=resolver,
                             heal_count=heal_count + (1 if hit_kind == "healed" else 0),
                             revision_id=revision_id,
+                            signature=signature,
                             provisional=(hit_kind == "healed"),
                         )
                         note_step_run(
@@ -652,29 +673,26 @@ class IntentRuntime:
                             success=True,
                             healed=(hit_kind == "healed"),
                         )
-                    outcome = IntentOutcome(
-                        intent_id=iid,
-                        binding_hit=hit_kind,
-                        heal_applied=hit_kind == "healed",
-                        keyword_id=kid,
-                    )
-                    self._fill_trace(
-                        outcome,
-                        plat=plat,
-                        t0=t0,
-                        candidate_count=len(cands),
-                        resolve_strategy=_strategy_from_resolver(
-                            resolver, healing=hit_kind == "healed"
-                        ),
-                        used_screenshot=vision_shot_used if resolver == "vision" else False,
-                        action=action,
-                        success=True,
-                    )
-                    self._publish_meta(outcome)
-                    return outcome
-                except Exception as exc:  # noqa: BLE001  关键字失败需试下一候选
-                    errors.append(f"{kid}: {exc}")
-                    continue
+                outcome = IntentOutcome(
+                    intent_id=iid,
+                    binding_hit=hit_kind,
+                    heal_applied=hit_kind == "healed",
+                    keyword_id=kid,
+                )
+                self._fill_trace(
+                    outcome,
+                    plat=plat,
+                    t0=t0,
+                    candidate_count=len(cands),
+                    resolve_strategy=_strategy_from_resolver(
+                        resolver, healing=hit_kind == "healed"
+                    ),
+                    used_screenshot=vision_shot_used if resolver == "vision" else False,
+                    action=action,
+                    success=True,
+                )
+                self._publish_meta(outcome)
+                return outcome
             return None
 
         attempt_hit = _attempt(candidates, healing=bool(cached))
@@ -731,11 +749,13 @@ class IntentRuntime:
                 "detail": f"自愈预算用尽({budget_ms}ms); {attr['detail']}"[:240],
             }
         if lid:
-            note_step_run(project_dir, lid, iid, success=False)
+            with _record_binding(lid, iid):
+                note_step_run(project_dir, lid, iid, success=False)
         out = IntentOutcome(
             intent_id=iid,
             binding_hit="failed",
             heal_applied=False,
+            verification_status="failed" if verifier_failed else "skipped",
             message=attr["detail"],
             fail_reason=attr["code"],
             fail_reason_label=attr["label"],

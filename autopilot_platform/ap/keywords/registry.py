@@ -11,12 +11,37 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 
 class KeywordError(Exception):
     """关键字执行期错误。"""
+
+
+class DependencyUnavailable(KeywordError):
+    """执行环境无法提供该步骤所需的依赖。"""
+
+
+@contextmanager
+def python_dependency(feature: str, module: str, package: str) -> Iterator[None]:
+    """只包裹延迟导入，连接、认证和业务操作保留各自的错误。"""
+    try:
+        yield
+    except ImportError as exc:
+        host = "在执行此步骤的 IDE 或 Runner 的 Python 环境中"
+        if isinstance(exc, ModuleNotFoundError) and exc.name == module:
+            message = f"{feature}缺少 Python 包 {package}。{host}执行 python -m pip install {package}，然后重试。"
+        else:
+            detail = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            message = f"{feature}无法加载 Python 包 {package}。{host}执行 python -m pip check，修复依赖后重试。原因：{detail}"
+        raise DependencyUnavailable(message) from exc
+
+
+class LocatorLookupError(KeywordError):
+    """The locator failed while finding an element, before its action was issued."""
 
 
 class NotImplementedKeyword(KeywordError):

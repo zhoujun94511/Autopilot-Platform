@@ -13,18 +13,32 @@ _SOI = b"\xff\xd8"
 _EOI = b"\xff\xd9"
 
 
-def split_jpegs(buf: bytes) -> tuple[list[bytes], bytes]:
-    """从字节缓冲切出完整 JPEG。返回 (帧列表, 剩余缓冲)。"""
+def _drain_jpegs(buf: bytearray) -> list[bytes]:
+    """从可变 bytearray 缓冲中原地切出完整 JPEG（避免 O(N^2) 切片拷贝）。"""
     frames: list[bytes] = []
+    pos = 0
     while True:
-        s = buf.find(_SOI)
+        s = buf.find(_SOI, pos)
         if s < 0:
-            return frames, buf[-1:] if buf[-1:] == b"\xff" else b""
+            if len(buf) > pos and buf[-1] == 0xFF:
+                del buf[:-1]
+            else:
+                buf.clear()
+            return frames
         e = buf.find(_EOI, s + 2)
         if e < 0:
-            return frames, buf[s:]
-        frames.append(buf[s : e + 2])
-        buf = buf[e + 2 :]
+            if s > 0:
+                del buf[:s]
+            return frames
+        frames.append(bytes(buf[s : e + 2]))
+        pos = e + 2
+
+
+def split_jpegs(buf: bytes | bytearray) -> tuple[list[bytes], bytes]:
+    """从字节缓冲切出完整 JPEG。返回 (帧列表, 剩余缓冲)。"""
+    ba = bytearray(buf)
+    frames = _drain_jpegs(ba)
+    return frames, bytes(ba)
 
 
 def jpeg_size(jpeg: bytes) -> tuple[int, int]:
@@ -124,7 +138,7 @@ class MjpegReader:
             return
 
         timeout = httpx.Timeout(connect=15.0, read=10.0, write=10.0, pool=10.0)
-        buf = b""
+        buf = bytearray()
         last_emit = 0.0
         while not self._stop.is_set():
             try:
@@ -138,10 +152,10 @@ class MjpegReader:
                                 return
                             if not chunk:
                                 continue
-                            buf += chunk
+                            buf.extend(chunk)
                             if len(buf) > 8 * 1024 * 1024:
-                                buf = buf[-2 * 1024 * 1024 :]
-                            frames, buf = split_jpegs(buf)
+                                del buf[: len(buf) - 2 * 1024 * 1024]
+                            frames = _drain_jpegs(buf)
                             if not frames:
                                 continue
                             now = time.monotonic()

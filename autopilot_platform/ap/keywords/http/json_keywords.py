@@ -24,7 +24,7 @@ from jsonpath_ng.ext import parse as jsonpath_parse
 
 from ..registry import keyword, KeywordError
 from ..context import ExecutionContext
-from ...runtime.paths import to_native
+from ...runtime.paths import resolve_keyword_file
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +59,17 @@ def _is_legal_json(s: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def _resolve_json_inout(ctx: ExecutionContext, json_val: Any, kw: dict) -> tuple[str, Any]:
+    out_key = str(kw.get("_inplace_out_var") or "").strip()
+    if isinstance(json_val, str):
+        var_name = json_val.strip()
+        if var_name and not var_name.startswith(("{", "[")):
+            stored = ctx.get_var(var_name)
+            if stored is not None:
+                return var_name, stored
+    return (out_key or str(json_val)), json_val
 
 
 def _xpath_to_jsonpath(xpath: str) -> str:
@@ -163,10 +174,12 @@ def exist_key(_ctx: ExecutionContext, json="", jsonpath="", matched="是", **_kw
 # noinspection PyShadowingBuiltins
 @keyword("json_load_json_file_fastjson", name="加载JSON文件", category="Http",
          out_params=["json"], legacy_impl="JSONKeyword:loadJsonFileFastJson")
-def load_json_file(_ctx: ExecutionContext, path="", json="", **_kw) -> dict:
-    if not os.path.exists(path):
+def load_json_file(ctx: ExecutionContext, path="", json="", **_kw) -> dict:
+    proj = str(ctx.get_var("__project_path__", "") or "")
+    p = resolve_keyword_file(str(path or ""), proj)
+    if not p or not os.path.exists(p):
         raise KeywordError(f"JSON文件不存在: {path}")
-    with open(path, "r", encoding="utf-8") as f:
+    with open(p, "r", encoding="utf-8") as f:
         content = f.read()
     return {json: content}
 
@@ -178,9 +191,10 @@ def load_json_file(_ctx: ExecutionContext, path="", json="", **_kw) -> dict:
 # noinspection PyShadowingBuiltins
 @keyword("json_load_json_file", name="加载JSON文件", category="Http",
          out_params=["json"], legacy_impl="JSONKeyword:loadJSONFile")
-def load_json_file_xpath(_ctx: ExecutionContext, path="", json="", **_kw) -> dict:
-    p = to_native(path)
-    if not os.path.exists(p):
+def load_json_file_xpath(ctx: ExecutionContext, path="", json="", **_kw) -> dict:
+    proj = str(ctx.get_var("__project_path__", "") or "")
+    p = resolve_keyword_file(str(path or ""), proj)
+    if not p or not os.path.exists(p):
         raise KeywordError(f"Json file<{path}> is not exist")
     with open(p, "r", encoding="utf-8") as f:
         content = f.read()
@@ -193,8 +207,9 @@ def load_json_file_xpath(_ctx: ExecutionContext, path="", json="", **_kw) -> dic
 
 @keyword("json_set_json_value", name="修改JSON元素内容", category="Http",
          out_params=["json"], legacy_impl="JSONKeyword:setJsonValue")
-def set_json_value(_ctx: ExecutionContext, json="", xpath="", value="", **_kw) -> dict:
-    obj = _as_obj(json)
+def set_json_value(ctx: ExecutionContext, json="", xpath="", value="", **_kw) -> dict:
+    out_key, raw_json = _resolve_json_inout(ctx, json, _kw)
+    obj = _as_obj(raw_json)
     jpath = _xpath_to_jsonpath(xpath)
     expr = jsonpath_parse(jpath)
     matches = expr.find(obj)
@@ -202,13 +217,14 @@ def set_json_value(_ctx: ExecutionContext, json="", xpath="", value="", **_kw) -
         raise KeywordError(f"Failed to find element with xpath<{xpath}>.")
     # selection 为 true 时按下拉/选中语义处理；这里统一原样写入 value 文本
     expr.update(obj, value)
-    return {json: _to_str(obj)}
+    return {out_key: _to_str(obj)}
 
 
 @keyword("json_set_json_value_byjsonpath", name="修改JSON元素内容(JSONPATH)", category="Http",
          out_params=["json"], legacy_impl="JSONKeyword:setJsonValueByJsonPath")
-def set_json_value_by_jsonpath(_ctx: ExecutionContext, json="", jsonpath="", value="", **_kw) -> dict:
-    src = _to_str(json)
+def set_json_value_by_jsonpath(ctx: ExecutionContext, json="", jsonpath="", value="", **_kw) -> dict:
+    out_key, raw_json = _resolve_json_inout(ctx, json, _kw)
+    src = _to_str(raw_json)
     if not _is_legal_json(src):
         raise KeywordError("被修改的json文件格式不正确，请检查")
     jpath = _normalize_jsonpath(jsonpath)
@@ -217,7 +233,7 @@ def set_json_value_by_jsonpath(_ctx: ExecutionContext, json="", jsonpath="", val
     if not expr.find(obj):
         raise KeywordError(f"修改元素出现异常，未找到路径：{jsonpath}")
     expr.update(obj, _coerce_value(value))
-    return {json: _to_str(obj)}
+    return {out_key: _to_str(obj)}
 
 
 # ---------------------------------------------------------------------------
@@ -226,8 +242,9 @@ def set_json_value_by_jsonpath(_ctx: ExecutionContext, json="", jsonpath="", val
 
 @keyword("json_add_json_value", name="增加JSON元素内容", category="Http",
          out_params=["json"], legacy_impl="JSONKeyword:addJsonElement")
-def add_json_element(_ctx: ExecutionContext, json="", jsonpath="", key="", value="", **_kw) -> dict:
-    src = _to_str(json)
+def add_json_element(ctx: ExecutionContext, json="", jsonpath="", key="", value="", **_kw) -> dict:
+    out_key, raw_json = _resolve_json_inout(ctx, json, _kw)
+    src = _to_str(raw_json)
     if not _is_legal_json(src):
         raise KeywordError("被修改的json文件格式不正确，请检查")
     jpath = _normalize_jsonpath(jsonpath)
@@ -246,7 +263,7 @@ def add_json_element(_ctx: ExecutionContext, json="", jsonpath="", key="", value
             target.append(added)
         else:
             raise KeywordError("选择的JSON路径下并不能插入新节点")
-    return {json: _to_str(obj)}
+    return {out_key: _to_str(obj)}
 
 
 # ---------------------------------------------------------------------------
@@ -255,8 +272,9 @@ def add_json_element(_ctx: ExecutionContext, json="", jsonpath="", key="", value
 
 @keyword("json_delete_json_value", name="删除JSON元素内容", category="Http",
          out_params=["json"], legacy_impl="JSONKeyword:deleteJsonElement")
-def delete_json_element(_ctx: ExecutionContext, json="", jsonpath="", **_kw) -> dict:
-    src = _to_str(json)
+def delete_json_element(ctx: ExecutionContext, json="", jsonpath="", **_kw) -> dict:
+    out_key, raw_json = _resolve_json_inout(ctx, json, _kw)
+    src = _to_str(raw_json)
     if not _is_legal_json(src):
         raise KeywordError("被修改的json文件格式不正确，请检查")
     jpath = _normalize_jsonpath(jsonpath)
@@ -265,7 +283,7 @@ def delete_json_element(_ctx: ExecutionContext, json="", jsonpath="", **_kw) -> 
         jsonpath_parse(jpath).filter(lambda _v: True, obj)
     except Exception as e:
         raise KeywordError(f"删除元素出现异常，异常信息：{e}")
-    return {json: _to_str(obj)}
+    return {out_key: _to_str(obj)}
 
 
 # ---------------------------------------------------------------------------

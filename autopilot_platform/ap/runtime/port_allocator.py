@@ -35,10 +35,35 @@ CHROMEDRIVER_BASE = _env_int("AUTOPILOT_CHROMEDRIVER_PORT_BASE", 9515)
 UIA2_MJPEG_BASE = _env_int("AUTOPILOT_UIA2_MJPEG_PORT_BASE", 7810)
 
 
+def _can_connect(family: int, addr: tuple[str, int], timeout: float = 0.02) -> bool:
+    try:
+        with closing(socket.socket(family, socket.SOCK_STREAM)) as s:
+            s.settimeout(timeout)
+            return s.connect_ex(addr) == 0
+    except OSError:
+        return False
+
+
 def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.settimeout(0.3)
-        return s.connect_ex((host, port)) != 0
+    p = int(port)
+    # Windows 上 bind(127.0.0.1) 即使加 SO_EXCLUSIVEADDRUSE 也可能对 0.0.0.0 / :: 监听误报空闲，
+    # 因此回环/通配地址先用 connect_ex 探测 IPv4/IPv6 已有监听，再试 bind 兜底排除系统保留端口。
+    if host in ("127.0.0.1", "localhost", "0.0.0.0", "::1", "::"):
+        if _can_connect(socket.AF_INET, ("127.0.0.1", p)):
+            return False
+        if socket.has_ipv6 and _can_connect(socket.AF_INET6, ("::1", p)):
+            return False
+        bind_host = "127.0.0.1" if host in ("localhost", "::1", "::") else host
+        try:
+            with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
+                excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if excl is not None:
+                    probe.setsockopt(socket.SOL_SOCKET, excl, 1)
+                probe.bind((bind_host, p))
+                return True
+        except OSError:
+            return False
+    return not _can_connect(socket.AF_INET, (host, p), timeout=0.15)
 
 
 @dataclass(frozen=True)

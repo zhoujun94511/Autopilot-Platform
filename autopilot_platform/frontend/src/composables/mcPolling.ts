@@ -80,22 +80,24 @@ export async function refreshScopes(scopes: Iterable<RefreshScope>) {
   if (!requested.size) return;
   const ready = await ensureFreshSession();
   if (!ready) {
-    if (current()) stopPolling();
+    if (current() && !deps.loggedIn.value && !hasRefreshSession()) stopPolling();
     return;
   }
   if (!current() || !deps.loggedIn.value) return;
   const seq = ++refreshSeq;
   // The health response also identifies a Platform restart.
   requested.delete("health");
-  if (await SessionActions.refreshHealth()) {
-    requested.add("runners");
-    requested.add("devices");
-    requested.add("managed-runner");
-  }
-  if (!current() || !deps.loggedIn.value) return;
+  const health = SessionActions.refreshHealth().then(async (restarted) => {
+    if (!restarted || !current() || !deps.loggedIn.value) return;
+    await Promise.all([
+      requested.has("runners") ? undefined : ExecActions.refreshRunners(),
+      requested.has("devices") ? undefined : ExecActions.refreshDevicesData(),
+      requested.has("managed-runner") ? undefined : ExecActions.refreshManagedRunner(),
+    ]);
+  });
   if (seq === refreshSeq) deps.error.value = "";
   try {
-    const tasks: Promise<unknown>[] = [];
+    const tasks: Promise<unknown>[] = [health];
     for (const scope of requested) {
       switch (scope) {
         case "runners":
@@ -125,8 +127,11 @@ export async function refreshScopes(scopes: Iterable<RefreshScope>) {
           tasks.push(ExecActions.refreshAppBuildsList());
           break;
         case "projects":
-          tasks.push(deps.refreshOrgs());
-          tasks.push(deps.refreshProjects());
+          tasks.push(deps.refreshOrgs().then(() => {
+            if (authVersion === getAuthSessionVersion() && deps.loggedIn.value) {
+              return deps.refreshProjects();
+            }
+          }));
           break;
         case "schedules":
           tasks.push(ExecActions.refreshSchedules());
@@ -199,8 +204,6 @@ function pollOpts() {
   };
 }
 
-let pollInFlight = false;
-
 export function startPolling() {
   const deps = requireDeps();
   stopPolling();
@@ -212,7 +215,8 @@ export function startPolling() {
   const jobsContextMs = tab === "jobs" && opts.hasActiveJobs
     ? pollIntervalForTab(tab, { ...opts, hasActiveJobs: false })
     : null;
-  timer = window.setInterval(() => {
+  let pollInFlight = false;
+  const intervalId = window.setInterval(() => {
     if (!deps.pageVisible.value || overlayBusy) {
       stopPolling();
       return;
@@ -227,14 +231,16 @@ export function startPolling() {
         : refreshForTab(deps.activeTab.value);
     void work.finally(() => {
       pollInFlight = false;
+      if (timer !== intervalId) return;
       const next = pollIntervalForTab(deps.activeTab.value, pollOpts());
       if (next !== ms) startPolling();
     });
   }, ms);
+  timer = intervalId;
 }
 
 export function stopPolling() {
-  if (timer) {
+  if (timer !== undefined) {
     window.clearInterval(timer);
     timer = undefined;
   }

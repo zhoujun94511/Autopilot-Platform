@@ -24,7 +24,7 @@ from ..auth import AuthContext
 from ..core.models import ProjectInviteRow, ProjectMemberRow, ProjectRow, UserRow, db_get, new_id
 from .projects import assert_can_access_project, is_platform_admin
 from ..artifacts import users_artifacts as ua
-from ..authz.rbac import org_admin_elevates_project
+from ..authz.rbac import PROJECT_ROLE_RANK, org_admin_elevates_project
 from ..core.list_page import slice_page
 
 
@@ -124,6 +124,63 @@ def _validate_invite_row(row: ProjectInviteRow | None) -> ProjectInviteRow:
     return row
 
 
+def _invite_creator_is_org_admin(db: Session, created_by: str, org_id: str) -> bool:
+    actor_key = (created_by or "").strip()
+    oid = (org_id or "").strip()
+    if not actor_key or not oid:
+        return False
+    user = db.scalars(
+        select(UserRow).where(
+            or_(UserRow.username == actor_key, UserRow.id == actor_key)
+        )
+    ).first()
+    if user is None or user.disabled:
+        return False
+    if (user.role or "") == "admin":
+        return True
+    from .organizations import org_member_role
+
+    return org_member_role(db, user.id, oid) in ("owner", "admin")
+
+
+def _assert_org_invite_policy_for_creation(
+    db: Session, auth: AuthContext, proj: ProjectRow
+) -> None:
+    poid = (getattr(proj, "org_id", None) or "").strip()
+    if not poid or is_platform_admin(auth):
+        return
+    if org_admin_elevates_project(db, auth, project_id=proj.id, org_id=poid):
+        return
+    from .organizations import org_policy_enabled
+
+    if not org_policy_enabled(db, poid, "members_can_invite"):
+        raise PermissionError(msg.ORG_OWNER_ADMIN_REQUIRED)
+
+
+def _assert_org_invite_policy_for_join(
+    db: Session,
+    invite: ProjectInviteRow,
+    *,
+    joining_user_id: str = "",
+    joining_auth: AuthContext | None = None,
+) -> None:
+    proj = db.get(ProjectRow, invite.project_id)
+    poid = (getattr(proj, "org_id", None) or "").strip() if proj else ""
+    if not poid:
+        return
+    if joining_auth is not None and is_platform_admin(joining_auth):
+        return
+    from .organizations import org_member_role, org_policy_enabled
+
+    if joining_user_id and org_member_role(db, joining_user_id, poid) is not None:
+        return
+    if org_policy_enabled(db, poid, "members_can_invite"):
+        return
+    if _invite_creator_is_org_admin(db, invite.created_by or "", poid):
+        return
+    raise PermissionError(msg.ORG_OWNER_ADMIN_REQUIRED)
+
+
 def create_invite(
     db: Session, project_id: str, body: ProjectInviteCreate, auth: AuthContext
 ) -> ProjectInviteOut:
@@ -132,6 +189,7 @@ def create_invite(
     if proj is None:
         raise LookupError(msg.PROJECT_NOT_FOUND)
     _require_owner_or_admin(db, auth, pid)
+    _assert_org_invite_policy_for_creation(db, auth, proj)
     role = (body.role or "member").strip() or "member"
     if role not in ("member", "viewer"):
         raise ValueError(msg.PROJECT_ROLE_INVITE)
@@ -236,9 +294,11 @@ def _add_or_upgrade_member(
             ProjectMemberRow.user_id == user_id,
         )
     ).first()
-    # 不降级已有 owner
+    # 不降级已有更高角色（owner / member）
     if existing:
-        if existing.role != "owner":
+        cur_rank = PROJECT_ROLE_RANK.get((existing.role or "").strip(), 0)
+        new_rank = PROJECT_ROLE_RANK.get((role or "").strip(), 0)
+        if new_rank > cur_rank:
             existing.role = role
             db.add(existing)
         member_role = existing.role or role
@@ -267,8 +327,41 @@ def accept_invite(db: Session, token: str, auth: AuthContext) -> ProjectMemberOu
         select(ProjectInviteRow).where(ProjectInviteRow.token == (token or "").strip())
     ).first()
     row = _validate_invite_row(row)
+    _assert_org_invite_policy_for_join(
+        db,
+        row,
+        joining_user_id=auth.user_id,
+        joining_auth=auth,
+    )
+    target_role = (row.role or "member").strip() or "member"
+    proj = db.get(ProjectRow, row.project_id)
+    poid = (getattr(proj, "org_id", None) or "").strip() if proj else ""
+    in_org = True
+    if poid:
+        from .organizations import org_member_role
+
+        in_org = org_member_role(db, auth.user_id, poid) is not None
+    existing = db.scalars(
+        select(ProjectMemberRow).where(
+            ProjectMemberRow.project_id == row.project_id,
+            ProjectMemberRow.user_id == auth.user_id,
+        )
+    ).first()
+    if (
+        existing is not None
+        and in_org
+        and PROJECT_ROLE_RANK.get((existing.role or "").strip(), 0)
+        >= PROJECT_ROLE_RANK.get(target_role, 0)
+    ):
+        user = db_get(db, UserRow, auth.user_id)
+        return ProjectMemberOut(
+            user_id=auth.user_id,
+            username=(str(user.username) if user else (auth.username or "")),
+            role=str(existing.role or target_role),
+            project_id=row.project_id,
+        )
     out = _add_or_upgrade_member(
-        db, project_id=row.project_id, user_id=auth.user_id, role=row.role or "member"
+        db, project_id=row.project_id, user_id=auth.user_id, role=target_role
     )
     _consume_invite_use(db, row.id)
     db.commit()
@@ -281,6 +374,7 @@ def register_via_invite(db: Session, token: str, body: InviteRegisterIn) -> Toke
         select(ProjectInviteRow).where(ProjectInviteRow.token == (token or "").strip())
     ).first()
     row = _validate_invite_row(row)
+    _assert_org_invite_policy_for_join(db, row)
     invite_id = row.id
     invite_role = (row.role or "member").strip() or "member"
     duty: UserCreateDuty

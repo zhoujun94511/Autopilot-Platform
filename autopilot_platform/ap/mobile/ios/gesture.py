@@ -33,19 +33,20 @@ def swipe_between_points(
 ) -> None:
     """两点间滑动；WDA / Appium driver.swipe 优先。"""
     dur = int(duration_ms or 400)
-    # noinspection PyBroadException
-    try:
-        if hasattr(driver, "swipe"):
-            driver.swipe(int(x1), int(y1), int(x2), int(y2), dur)
-            return
-    except Exception:
-        pass
-    # noinspection PyBroadException
-    try:
-        from selenium.webdriver.common.action_chains import ActionChains
-        ActionChains(driver).move_by_offset(int(x2) - int(x1), int(y2) - int(y1)).perform()
-    except Exception:
-        pass
+    if callable(getattr(driver, "swipe", None)):
+        driver.swipe(int(x1), int(y1), int(x2), int(y2), dur)
+        return
+    from selenium.webdriver.common.actions import interaction
+    from selenium.webdriver.common.actions.action_builder import ActionBuilder
+    from selenium.webdriver.common.actions.pointer_input import PointerInput
+
+    finger = PointerInput(interaction.POINTER_TOUCH, "touch")
+    actions = ActionBuilder(driver, mouse=finger, duration=dur)
+    actions.pointer_action.move_to_location(int(x1), int(y1))
+    actions.pointer_action.pointer_down()
+    actions.pointer_action.move_to_location(int(x2), int(y2))
+    actions.pointer_action.pointer_up()
+    actions.perform()
 
 
 def swipe_element(
@@ -63,11 +64,13 @@ def swipe_element(
         client = getattr(driver, "wda_client", None) or getattr(driver, "_c", None)
         wda_dir = _DIR_WDA.get(d)
         if client is not None and wda_dir and hasattr(client, "element_swipe"):
-            # noinspection PyBroadException
+            from ...keywords.mobile.wda_client import UnsupportedWdaCommand
+
             try:
                 client.element_swipe(element.id, wda_dir)
                 return
-            except Exception:
+            except UnsupportedWdaCommand:
+                # WDA explicitly rejected the command before performing the gesture.
                 pass
     rect = element.rect
     cx = int(rect["x"] + rect["width"] // 2)

@@ -25,6 +25,7 @@ re-attaches PCs via ``PeerManager.reattach_for_device``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from dataclasses import dataclass, field
@@ -95,6 +96,9 @@ class BitrateController:
         self._device_id = device_id
         self._state = _State(current_bps=int(initial_bps))
         self._task: Optional[asyncio.Task] = None
+        self._apply_task: Optional[asyncio.Task[None]] = None
+        self._apply_inflight = False
+        self._pending_target_bps: Optional[int] = None
         self._stopped = asyncio.Event()
 
     def start(self) -> None:
@@ -105,14 +109,16 @@ class BitrateController:
 
     async def stop(self) -> None:
         self._stopped.set()
-        task = self._task
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-            self._task = None
+        self._pending_target_bps = None
+        for attr in ("_task", "_apply_task"):
+            task = getattr(self, attr, None)
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+                setattr(self, attr, None)
 
     async def _run(self) -> None:
         try:
@@ -182,12 +188,39 @@ class BitrateController:
         self._state.last_change_ts = now
         _log.info("BitrateController: %d → %d bps", cur, target_bps)
 
-        result = self._on_change(target_bps)
-        if asyncio.iscoroutine(result):
-            try:
-                await result
-            except Exception as exc:  # noqa: BLE001
-                _log.warning("bitrate on_change error: %s", exc)
+        if self._apply_inflight:
+            self._pending_target_bps = target_bps
+            return
+        self._apply_inflight = True
+        loop = asyncio.get_running_loop()
+        self._apply_task = loop.create_task(
+            self._apply_in_background(target_bps),
+            name="bitrate-apply",
+        )
+
+    async def _apply_in_background(self, initial_bps: int) -> None:
+        next_bps: Optional[int] = initial_bps
+        try:
+            while next_bps is not None and not self._stopped.is_set():
+                bps = next_bps
+                self._pending_target_bps = None
+                try:
+                    if inspect.iscoroutinefunction(self._on_change):
+                        await self._on_change(bps)
+                    else:
+                        loop = asyncio.get_running_loop()
+                        result = await loop.run_in_executor(None, self._on_change, bps)
+                        if asyncio.iscoroutine(result):
+                            await result
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("bitrate on_change error: %s", exc)
+                next_bps = self._pending_target_bps
+                if next_bps is not None:
+                    self._state.current_bps = next_bps
+                    self._state.last_change_ts = time.time()
+        finally:
+            self._apply_inflight = False
+            self._pending_target_bps = None
 
     async def _collect(self) -> Optional[_Snapshot]:
         try:

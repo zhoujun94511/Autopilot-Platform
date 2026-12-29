@@ -3,7 +3,6 @@
  * useMcStore 与 useContextStore / useProjectsStore 共用。
  */
 import { reactive, ref, watch } from "vue";
-import { loadOrgId } from "../api";
 import type { Organization } from "../api/orgs";
 
 export type ProjectRow = {
@@ -14,27 +13,33 @@ export type ProjectRow = {
   description?: string;
 };
 
-const PROJECT_FILTER_KEY = "mc_filter_project_id";
+const WORKSPACE_STORAGE_KEY = "ap.mc.workspace.v1";
+type Workspace = { orgId: string; projectId: string };
 
-export function loadStoredProjectId(): string {
+function workspaceStorageKey(userId: string): string {
+  return `${WORKSPACE_STORAGE_KEY}:${encodeURIComponent(userId)}`;
+}
+
+export function loadWorkspace(userId: string): Workspace {
   try {
-    return (localStorage.getItem(PROJECT_FILTER_KEY) || "").trim();
+    const saved = JSON.parse(localStorage.getItem(workspaceStorageKey(userId)) || "null") as Partial<Workspace> | null;
+    return { orgId: String(saved?.orgId ?? "").trim(), projectId: String(saved?.projectId ?? "").trim() };
   } catch {
-    return "";
+    return { orgId: "", projectId: "" };
   }
 }
 
-export function persistProjectId(id: string) {
+export function persistWorkspace(userId: string | undefined) {
+  if (!userId) return;
   try {
-    const v = (id || "").trim();
-    if (v) localStorage.setItem(PROJECT_FILTER_KEY, v);
-    else localStorage.removeItem(PROJECT_FILTER_KEY);
+    localStorage.setItem(workspaceStorageKey(userId), JSON.stringify({
+      orgId: filterOrgId.value,
+      projectId: filterProjectId.value,
+    } satisfies Workspace));
   } catch {
     /* ignore */
   }
 }
-
-export const PROJECT_FILTER_STORAGE_KEY = PROJECT_FILTER_KEY;
 
 export const projectForm = reactive({ id: "", name: "" });
 export const projects = ref<ProjectRow[]>([]);
@@ -42,8 +47,8 @@ export const projectMsg = ref("");
 export const memberForm = reactive({ project_id: "", username: "", role: "member" });
 export const memberMsg = ref("");
 
-export const filterProjectId = ref(loadStoredProjectId());
-export const filterOrgId = ref(loadOrgId());
+export const filterProjectId = ref("");
+export const filterOrgId = ref("");
 export const orgs = ref<Organization[]>([]);
 
 export const workspaceScopeVersion = ref(0);

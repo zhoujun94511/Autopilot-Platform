@@ -25,6 +25,28 @@ from autopilot_platform.platform.core.db import reset_engine
 TOKEN = {"X-API-Token": "runner-global-token"}
 
 
+def test_stage_evidence_keeps_legacy_bundle(tmp_path):
+    from autopilot_platform.platform.services.reports import storage
+
+    old = tmp_path / "evidence"
+    old.mkdir()
+    (old / "old.png").write_bytes(b"original-image")
+    bundle = io.BytesIO()
+    with zipfile.ZipFile(bundle, "w") as zf:
+        zf.writestr("reports/evidence/new.png", b"new-image")
+
+    with pytest.raises(ValueError, match="无效的证据压缩包"):
+        storage._stage_evidence(tmp_path, b"incomplete archive")
+    assert storage._legacy_evidence_root(tmp_path) == old
+    assert (old / "old.png").read_bytes() == b"original-image"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["evidence"]
+
+    staged = storage._stage_evidence(tmp_path, bundle.getvalue())
+    assert (staged / "new.png").read_bytes() == b"new-image"
+    assert not (staged / "old.png").exists()
+    assert (old / "old.png").read_bytes() == b"original-image"
+
+
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     db_path = tmp_path / "ev.db"
@@ -73,7 +95,7 @@ def _register_runner(client: TestClient, runner_id: str, platform: str) -> None:
     assert heartbeat.status_code == 200, heartbeat.text
 
 
-def test_upload_and_get_evidence(client: TestClient):
+def test_upload_and_get_evidence(client: TestClient, monkeypatch):
     ah = _ah(client)
     _register_runner(client, "r-ev", "web")
     created = client.post(
@@ -113,12 +135,77 @@ def test_upload_and_get_evidence(client: TestClient):
     assert got.content.startswith(b"\x89PNG")
     assert "image/png" in (got.headers.get("content-type") or "")
 
+    from autopilot_platform.platform.services.reports import storage
+
+    def deny_publish(_directory, _archive):
+        raise PermissionError("file is held open by another Windows process")
+
+    monkeypatch.setattr(storage, "_stage_evidence", deny_publish)
+    busy = client.post(
+        f"/api/v1/jobs/{job['id']}/report?runner_id=r-ev",
+        headers=TOKEN,
+        files={"file": ("evidence.zip", buf.getvalue(), "application/zip")},
+    )
+    assert busy.status_code == 503
+    still_available = client.get(
+        f"/api/v1/jobs/{job['id']}/evidence/c1/s1/screenshot.png",
+        headers=ah,
+    )
+    assert still_available.content == got.content
+
     # 路径穿越拒绝
     bad = client.get(
         f"/api/v1/jobs/{job['id']}/evidence/../result.json",
         headers=ah,
     )
     assert bad.status_code == 404
+
+
+def test_requeue_detaches_old_result_and_evidence(client: TestClient):
+    ah = _ah(client)
+    rid = "r-ev-requeue"
+    _register_runner(client, rid, "web")
+    create = client.post(
+        "/api/v1/jobs", headers=ah,
+        json={"project_id": "p-mc", "name": "retry", "platform": "web", "project_dir": "/tmp/ev"},
+    )
+    assert create.status_code == 200, create.text
+    jid = create.json()["id"]
+    claim_url = f"/api/v1/jobs/claim?runner_id={rid}"
+    job_url = f"/api/v1/jobs/{jid}"
+    first = client.post(claim_url, headers=TOKEN).json()
+
+    def upload(filename, data, claim):
+        return client.post(
+            f"{job_url}/report", headers=TOKEN,
+            params={"runner_id": rid, "claimed_at": claim["claimed_at"]},
+            files={"file": (filename, data)},
+        )
+
+    result = b'{"suite":{"passed":1,"total":1},"cases":[]}'
+    assert upload("result.json", result, first).status_code == 200
+    bad = upload("result.json", b'{"suite":{"passed":"broken"}}', first)
+    assert bad.status_code == 400
+    assert client.get(f"{job_url}/result", headers=ah).content == result
+
+    bundle = io.BytesIO()
+    with zipfile.ZipFile(bundle, "w") as zf:
+        zf.writestr("evidence/old.png", b"old")
+    assert upload("evidence.zip", bundle.getvalue(), first).status_code == 200
+    assert client.get(f"{job_url}/evidence/old.png", headers=ah).status_code == 200
+
+    requeued = client.post(
+        f"{job_url}/complete", headers=TOKEN,
+        params={"runner_id": rid, "claimed_at": first["claimed_at"]},
+        json={"status": "failed", "error": "device_offline: retry"},
+    )
+    assert requeued.json()["status"] == "pending"
+    second = client.post(claim_url, headers=TOKEN).json()
+    assert second["id"] == jid
+    assert first["claimed_at"] != second["claimed_at"]
+    assert upload("report.html", b"<html>retry</html>", second).status_code == 200
+    assert client.get(f"{job_url}/result", headers=ah).status_code == 404
+    assert client.get(f"{job_url}/evidence/old.png", headers=ah).status_code == 404
 
 
 def test_evidence_list_and_mp4_mime(client: TestClient):

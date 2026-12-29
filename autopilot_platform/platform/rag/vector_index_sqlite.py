@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import math
 import os
@@ -15,16 +16,32 @@ import sqlite3
 import struct
 import threading
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from ..core.settings import data_dir
+from .vector_store_base import RerankFn
 
 logger = logging.getLogger(__name__)
-_lock = threading.RLock()
+_lock = threading.RLock()  # 兼容旧测试/外部引用
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_INITIALIZED_PATHS: set[str] = set()
+_FTS_AVAILABLE: dict[str, bool] = {}
+
+
+def _path_lock(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _PATH_LOCKS_GUARD:
+        lk = _PATH_LOCKS.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _PATH_LOCKS[key] = lk
+        return lk
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS project_meta (
   project_id TEXT PRIMARY KEY,
   embedder TEXT NOT NULL DEFAULT '',
+  embedder_model TEXT NOT NULL DEFAULT '',
   embedding_dim INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS index_items (
@@ -188,32 +205,67 @@ def _ensure_fts(conn: sqlite3.Connection) -> bool:
         return False
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path()), timeout=30, check_same_thread=False)
+_CJK_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
+)
+
+
+def _connect(path: Path | None = None) -> sqlite3.Connection:
+    p = path or db_path()
+    key = str(p.resolve())
+    file_missing = not p.exists()
+    needs_init = (key not in _INITIALIZED_PATHS) or file_missing
+    conn = sqlite3.connect(str(p), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.executescript(_SCHEMA)
-    _ensure_fts(conn)
-    conn.commit()
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+    except sqlite3.OperationalError:
+        pass
+    if needs_init:
+        with _path_lock(p):
+            if (key not in _INITIALIZED_PATHS) or file_missing:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError:
+                    pass
+                conn.executescript(_SCHEMA)
+                meta_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(project_meta)").fetchall()
+                }
+                if "embedder_model" not in meta_cols:
+                    try:
+                        conn.execute(
+                            "ALTER TABLE project_meta ADD COLUMN embedder_model TEXT NOT NULL DEFAULT ''"
+                        )
+                    except sqlite3.OperationalError:
+                        pass
+                _FTS_AVAILABLE[key] = _ensure_fts(conn)
+                conn.commit()
+                _INITIALIZED_PATHS.add(key)
     return conn
 
 
 def ensure_db() -> Path:
     """Create vector index directory/file and apply schema if missing."""
-    conn = _connect()
+    p = db_path()
+    conn = _connect(p)
     conn.close()
-    return db_path()
+    return p
 
 
 def load_project(project_id: str) -> dict[str, Any]:
     pid = (project_id or "").strip() or "default"
-    with _lock:
-        conn = _connect()
+    p = db_path()
+    with _path_lock(p):
+        conn = _connect(p)
         try:
             meta = conn.execute(
-                "SELECT embedder, embedding_dim FROM project_meta WHERE project_id=?",
+                "SELECT embedder, embedder_model, embedding_dim FROM project_meta WHERE project_id=?",
                 (pid,),
             ).fetchone()
             embedder = str(meta["embedder"]) if meta else ""
+            embedder_model = str(meta["embedder_model"] or "") if meta else ""
             dim = int(meta["embedding_dim"] or 0) if meta else 0
             rows = conn.execute(
                 "SELECT item_id, content_hash, title, category, content, embedding "
@@ -236,6 +288,7 @@ def load_project(project_id: str) -> dict[str, Any]:
                 "schema_version": 2,
                 "project_id": pid,
                 "embedder": embedder,
+                "embedder_model": embedder_model,
                 "embedding_dim": dim,
                 "items": items,
             }
@@ -243,9 +296,102 @@ def load_project(project_id: str) -> dict[str, Any]:
             conn.close()
 
 
+def upsert_project_items(
+    project_id: str,
+    *,
+    embedder: str,
+    embedder_model: str = "",
+    embedding_dim: int = 0,
+    upserts: dict[str, dict[str, Any]] | None = None,
+    deletes: Sequence[str] = (),
+) -> Path:
+    """增量更新指定 item_id（避免仅少量变更时全表 DELETE + 重插）。"""
+    pid = (project_id or "").strip() or "default"
+    path = db_path()
+    key = str(path.resolve())
+    with _path_lock(path):
+        conn = _connect(path)
+        try:
+            fts_ok = _FTS_AVAILABLE.get(key)
+            if fts_ok is None:
+                fts_ok = _ensure_fts(conn)
+                _FTS_AVAILABLE[key] = fts_ok
+            conn.execute(
+                "INSERT INTO project_meta(project_id, embedder, embedder_model, embedding_dim) "
+                "VALUES(?,?,?,?) "
+                "ON CONFLICT(project_id) DO UPDATE SET "
+                "embedder=excluded.embedder, "
+                "embedder_model=excluded.embedder_model, "
+                "embedding_dim=excluded.embedding_dim",
+                (pid, str(embedder or ""), str(embedder_model or ""), int(embedding_dim or 0)),
+            )
+            del_ids = [str(rid).strip() for rid in deletes if str(rid).strip()]
+            if del_ids:
+                placeholders = ",".join("?" * len(del_ids))
+                conn.execute(
+                    f"DELETE FROM index_items WHERE project_id=? AND item_id IN ({placeholders})",
+                    [pid, *del_ids],
+                )
+                if fts_ok:
+                    try:
+                        conn.execute(
+                            f"DELETE FROM knowledge_fts WHERE project_id=? AND item_id IN ({placeholders})",
+                            [pid, *del_ids],
+                        )
+                    except sqlite3.OperationalError:
+                        pass
+            for rid, info in (upserts or {}).items():
+                if not isinstance(info, dict):
+                    continue
+                srid = str(rid)
+                vec = info.get("vector") or []
+                title = str(info.get("title") or "")
+                category = str(info.get("category") or "")
+                content = str(info.get("content") or "")
+                blob = embedding_to_blob(vec) if vec else None
+                conn.execute(
+                    "INSERT INTO index_items"
+                    "(project_id, item_id, content_hash, title, category, content, embedding) "
+                    "VALUES(?,?,?,?,?,?,?) "
+                    "ON CONFLICT(project_id, item_id) DO UPDATE SET "
+                    "content_hash=excluded.content_hash, "
+                    "title=excluded.title, "
+                    "category=excluded.category, "
+                    "content=excluded.content, "
+                    "embedding=excluded.embedding",
+                    (
+                        pid,
+                        srid,
+                        str(info.get("content_hash") or ""),
+                        title,
+                        category,
+                        content,
+                        blob,
+                    ),
+                )
+                if fts_ok:
+                    fts_body = f"{title}\n{content}\n{category}".strip()
+                    try:
+                        conn.execute(
+                            "DELETE FROM knowledge_fts WHERE project_id=? AND item_id=?",
+                            (pid, srid),
+                        )
+                        conn.execute(
+                            "INSERT INTO knowledge_fts(project_id, item_id, content) VALUES(?,?,?)",
+                            (pid, srid, fts_body),
+                        )
+                    except sqlite3.OperationalError as exc:
+                        logger.debug("fts upsert skip: %s", exc)
+            conn.commit()
+        finally:
+            conn.close()
+    return path
+
+
 def save_project(project_id: str, data: dict[str, Any]) -> Path:
     pid = (project_id or "").strip() or "default"
     embedder = str(data.get("embedder") or "")
+    embedder_model = str(data.get("embedder_model") or "")
     items = dict(data.get("items") or {})
     dim = int(data.get("embedding_dim") or 0)
     if not dim:
@@ -254,15 +400,22 @@ def save_project(project_id: str, data: dict[str, Any]) -> Path:
                 dim = len(info["vector"])
                 break
     path = db_path()
-    with _lock:
-        conn = _connect()
+    key = str(path.resolve())
+    with _path_lock(path):
+        conn = _connect(path)
         try:
-            fts_ok = _ensure_fts(conn)
+            fts_ok = _FTS_AVAILABLE.get(key)
+            if fts_ok is None:
+                fts_ok = _ensure_fts(conn)
+                _FTS_AVAILABLE[key] = fts_ok
             conn.execute(
-                "INSERT INTO project_meta(project_id, embedder, embedding_dim) VALUES(?,?,?) "
+                "INSERT INTO project_meta(project_id, embedder, embedder_model, embedding_dim) "
+                "VALUES(?,?,?,?) "
                 "ON CONFLICT(project_id) DO UPDATE SET "
-                "embedder=excluded.embedder, embedding_dim=excluded.embedding_dim",
-                (pid, embedder, dim),
+                "embedder=excluded.embedder, "
+                "embedder_model=excluded.embedder_model, "
+                "embedding_dim=excluded.embedding_dim",
+                (pid, embedder, embedder_model, dim),
             )
             conn.execute("DELETE FROM index_items WHERE project_id=?", (pid,))
             if fts_ok:
@@ -311,8 +464,9 @@ def save_project(project_id: str, data: dict[str, Any]) -> Path:
 
 def clear_project(project_id: str) -> None:
     pid = (project_id or "").strip() or "default"
-    with _lock:
-        conn = _connect()
+    p = db_path()
+    with _path_lock(p):
+        conn = _connect(p)
         try:
             conn.execute("DELETE FROM index_items WHERE project_id=?", (pid,))
             conn.execute("DELETE FROM project_meta WHERE project_id=?", (pid,))
@@ -330,8 +484,9 @@ def delete_item(project_id: str, item_id: str) -> None:
     rid = (item_id or "").strip()
     if not rid:
         return
-    with _lock:
-        conn = _connect()
+    p = db_path()
+    with _path_lock(p):
+        conn = _connect(p)
         try:
             conn.execute(
                 "DELETE FROM index_items WHERE project_id=? AND item_id=?",
@@ -349,26 +504,108 @@ def delete_item(project_id: str, item_id: str) -> None:
             conn.close()
 
 
+def rrf_score(
+    vec_rank: int | None,
+    fts_rank: int | None,
+    *,
+    k: int = 60,
+) -> float:
+    """Reciprocal Rank Fusion (RRF) 得分，接受 1-based 向量排名与 FTS 排名。"""
+    denom_k = max(1, int(k))
+    total = 0.0
+    if vec_rank is not None and vec_rank >= 1:
+        total += 1.0 / (denom_k + int(vec_rank))
+    if fts_rank is not None and fts_rank >= 1:
+        total += 1.0 / (denom_k + int(fts_rank))
+    return total
+
+
+def resolve_rerank_fn(rerank_fn: RerankFn | None = None) -> RerankFn | None:
+    """解析精排回调：优先显式入参，其次读取环境变量 ``AP_RAG_RERANKER=module:callable``。"""
+    if rerank_fn is not None:
+        return rerank_fn
+    spec = (os.environ.get("AP_RAG_RERANKER") or "").strip()
+    if not spec or ":" not in spec:
+        return None
+    mod_name, attr_name = spec.split(":", 1)
+    try:
+        mod = importlib.import_module(mod_name.strip())
+        fn: Callable[..., Any] | None = getattr(mod, attr_name.strip(), None)
+        return fn if callable(fn) else None
+    except (ImportError, AttributeError, ValueError) as exc:
+        logger.warning("AP_RAG_RERANKER load failed (%s): %s", spec, exc)
+        return None
+
+
+def _fuse_candidates(
+    cos_items: list[tuple[str, float, str, str]],
+    *,
+    fts_ranks: dict[str, int],
+    top_k: int,
+    rrf_k: int = 60,
+) -> list[tuple[str, float, str, str]]:
+    """融合余弦相似度与 FTS5 排名：单源保持余弦分值，双源采用归一化 RRF 融合。"""
+    if not fts_ranks:
+        ordered = sorted(cos_items, key=lambda x: x[1], reverse=True)
+        return [(iid, float(min(1.0, max(0.0, cos))), t, c) for iid, cos, t, c in ordered[: max(1, top_k)]]
+
+    vec_sorted = sorted(
+        [(iid, cos) for iid, cos, _t, _c in cos_items if cos > 0.0],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    vec_ranks = {iid: idx for idx, (iid, _cos) in enumerate(vec_sorted, start=1)}
+    max_rrf = rrf_score(1, 1, k=rrf_k)
+
+    fused: list[tuple[str, float, float, float, str, str]] = []
+    for iid, cos, title, category in cos_items:
+        v_rank = vec_ranks.get(iid)
+        f_rank = fts_ranks.get(iid)
+        cos_clamped = max(0.0, min(1.0, float(cos)))
+        raw_rrf = rrf_score(v_rank, f_rank, k=rrf_k)
+        norm_rrf = (raw_rrf / max_rrf) if max_rrf > 0 else 0.0
+        if v_rank is not None and f_rank is not None:
+            score = min(1.0, max(cos_clamped, norm_rrf))
+        elif v_rank is not None:
+            score = cos_clamped
+        elif f_rank is not None:
+            score = min(1.0, norm_rrf)
+        else:
+            score = 0.0
+        fused.append((iid, float(score), raw_rrf, cos_clamped, title, category))
+
+    fused.sort(key=lambda x: (x[1], x[2], x[3]), reverse=True)
+    return [(iid, score, title, category) for iid, score, _rrf, _cos, title, category in fused[: max(1, top_k)]]
+
+
 def _rank_python(
-    rows: list[sqlite3.Row],
+    rows: Sequence[Any],
     query_vec: list[float],
     *,
     top_k: int,
+    fts_ranks: dict[str, int] | None = None,
+    rrf_k: int = 60,
 ) -> list[tuple[str, float, str, str]]:
-    scored: list[tuple[str, float, str, str]] = []
+    cos_items: list[tuple[str, float, str, str]] = []
+    q_len = len(query_vec)
+    q_norm = math.sqrt(sum(x * x for x in query_vec)) if q_len else 0.0
     for row in rows:
-        vec = blob_to_embedding(row["embedding"])
-        score = _cosine(query_vec, vec)
-        scored.append(
-            (
-                str(row["item_id"]),
-                float(score),
-                str(row["title"] or ""),
-                str(row["category"] or ""),
-            )
-        )
-    scored.sort(key=lambda x: x[1], reverse=True)
-    return scored[: max(1, top_k)]
+        if isinstance(row, tuple):
+            iid, emb, title, category = row
+        else:
+            iid = str(row["item_id"])
+            emb = row["embedding"]
+            title = str(row["title"] or "")
+            category = str(row["category"] or "")
+        vec = blob_to_embedding(emb)
+        if q_norm and len(vec) == q_len:
+            dot = sum(x * y for x, y in zip(query_vec, vec))
+            v_norm = math.sqrt(sum(y * y for y in vec))
+            cos = (dot / (q_norm * v_norm)) if v_norm else 0.0
+        else:
+            cos = 0.0
+        cos_items.append((iid, max(0.0, cos), title, category))
+    return _fuse_candidates(cos_items, fts_ranks=fts_ranks or {}, top_k=top_k, rrf_k=rrf_k)
 
 
 def hybrid_search(
@@ -377,23 +614,37 @@ def hybrid_search(
     query: str,
     query_vector: Sequence[float],
     top_k: int = 5,
+    rerank_fn: RerankFn | None = None,
+    rrf_k: int = 60,
 ) -> tuple[list[dict[str, Any]], str]:
-    """FTS5 召回 → sqlite-vec/Python 精排。返回 (hits, engine_tag)。"""
+    """FTS5 召回 → sqlite-vec(单条 SQL)/Python(锁外精排) + RRF 融合与可选 Rerank。"""
     pid = (project_id or "").strip() or "default"
     q_vec = [float(x) for x in query_vector]
     k = max(1, min(int(top_k), 50))
-    with _lock:
-        conn = _connect()
+    has_cjk = bool(_CJK_RE.search(query or ""))
+    min_restrict_candidates = max(k * 3, 20)
+    p = db_path()
+    key = str(p.resolve())
+
+    ranked: list[tuple[str, float, str, str]] | None = None
+    py_rows: list[tuple[str, bytes, str, str]] = []
+    fts_ranks: dict[str, int] = {}
+    engine = "vector_scan"
+
+    with _path_lock(p):
+        conn = _connect(p)
         try:
             vec_ok = load_sqlite_vec(conn)
-            try:
-                conn.execute("SELECT 1 FROM knowledge_fts LIMIT 1")
-                fts_ok = True
-            except sqlite3.OperationalError:
-                fts_ok = False
+            fts_ok = _FTS_AVAILABLE.get(key)
+            if fts_ok is None:
+                try:
+                    conn.execute("SELECT 1 FROM knowledge_fts LIMIT 1")
+                    fts_ok = True
+                except sqlite3.OperationalError:
+                    fts_ok = False
+                _FTS_AVAILABLE[key] = fts_ok
 
             candidate_ids: list[str] | None = None
-            engine = "vector_scan"
             if hybrid_enabled() and fts_ok and (query or "").strip():
                 cand_k = fts_candidate_k(k, query)
                 fts_q = escape_fts5_query(query)
@@ -402,80 +653,121 @@ def hybrid_search(
                         """
                         SELECT item_id FROM knowledge_fts
                         WHERE knowledge_fts MATCH ? AND project_id = ?
+                        ORDER BY rank
                         LIMIT ?
                         """,
                         (fts_q, pid, cand_k),
                     ).fetchall()
                     if fts_rows:
-                        candidate_ids = [str(r["item_id"]) for r in fts_rows]
-                        engine = "fts5+vector"
+                        fts_ids = [str(r["item_id"]) for r in fts_rows]
+                        for idx, fid in enumerate(fts_ids, start=1):
+                            fts_ranks[fid] = idx
+                        if not has_cjk and len(fts_ids) >= min_restrict_candidates:
+                            candidate_ids = fts_ids
+                        engine = "fts5+vector+rrf"
                     else:
-                        engine = "vector_scan"  # FTS 空 → 全量向量
+                        engine = "vector_scan"
                 except sqlite3.OperationalError as exc:
                     logger.debug("fts match failed: %s", exc)
                     candidate_ids = None
 
-            if candidate_ids is not None:
-                placeholders = ",".join("?" * len(candidate_ids))
-                sql = (
-                    f"SELECT item_id, title, category, embedding FROM index_items "
-                    f"WHERE project_id=? AND item_id IN ({placeholders})"
-                )
-                rows = conn.execute(sql, [pid, *candidate_ids]).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT item_id, title, category, embedding FROM index_items "
-                    "WHERE project_id=?",
-                    (pid,),
-                ).fetchall()
-
-            hits: list[dict[str, Any]] = []
-            if vec_ok and rows:
+            if vec_ok and q_vec:
                 try:
                     q_blob = embedding_to_blob(q_vec)
-                    # 对候选逐条算距离（sqlite-vec 函数）；大批量时仍 O(n) 但 C 侧更快
-                    scored: list[tuple[str, float, str, str]] = []
-                    for row in rows:
-                        emb = row["embedding"]
-                        if not emb:
-                            continue
-                        dist = conn.execute(
-                            "SELECT vec_distance_cosine(?, ?)",
-                            (emb, q_blob),
-                        ).fetchone()[0]
-                        # 假设距离 ∈ [0,2] → 相似度
-                        sim = max(0.0, 1.0 - (float(dist) / 2.0))
-                        scored.append(
-                            (
-                                str(row["item_id"]),
-                                sim,
-                                str(row["title"] or ""),
-                                str(row["category"] or ""),
-                            )
+                    if candidate_ids is not None:
+                        placeholders = ",".join("?" * len(candidate_ids))
+                        sql = (
+                            "SELECT item_id, title, category, "
+                            "vec_distance_cosine(embedding, ?) AS dist "
+                            "FROM index_items "
+                            f"WHERE project_id=? AND embedding IS NOT NULL AND item_id IN ({placeholders})"
                         )
-                    scored.sort(key=lambda x: x[1], reverse=True)
-                    ranked = scored[:k]
-                    engine = (
-                        "fts5+sqlite_vec"
-                        if candidate_ids is not None
-                        else "sqlite_vec"
-                    )
+                        dist_rows = conn.execute(sql, [q_blob, pid, *candidate_ids]).fetchall()
+                    else:
+                        dist_rows = conn.execute(
+                            "SELECT item_id, title, category, "
+                            "vec_distance_cosine(embedding, ?) AS dist "
+                            "FROM index_items "
+                            "WHERE project_id=? AND embedding IS NOT NULL",
+                            (q_blob, pid),
+                        ).fetchall()
+                    if dist_rows:
+                        cos_items: list[tuple[str, float, str, str]] = []
+                        for row in dist_rows:
+                            iid = str(row["item_id"])
+                            dist = row["dist"]
+                            if dist is None:
+                                continue
+                            cos_items.append(
+                                (
+                                    iid,
+                                    max(0.0, 1.0 - float(dist)),
+                                    str(row["title"] or ""),
+                                    str(row["category"] or ""),
+                                )
+                            )
+                        ranked = _fuse_candidates(
+                            cos_items,
+                            fts_ranks=fts_ranks,
+                            top_k=k,
+                            rrf_k=rrf_k,
+                        )
+                        engine = (
+                            "fts5+sqlite_vec+rrf"
+                            if (candidate_ids is not None or fts_ranks)
+                            else "sqlite_vec"
+                        )
+                    else:
+                        ranked = []
                 except sqlite3.OperationalError:
-                    ranked = _rank_python(rows, q_vec, top_k=k)
-            else:
-                ranked = _rank_python(rows, q_vec, top_k=k)
+                    ranked = None
 
-            for iid, score, title, category in ranked:
-                if score <= 0:
-                    continue
-                hits.append(
-                    {
-                        "id": iid,
-                        "score": score,
-                        "title": title,
-                        "category": category,
-                    }
-                )
-            return hits, engine
+            if ranked is None:
+                if candidate_ids is not None:
+                    placeholders = ",".join("?" * len(candidate_ids))
+                    sql = (
+                        f"SELECT item_id, title, category, embedding FROM index_items "
+                        f"WHERE project_id=? AND item_id IN ({placeholders})"
+                    )
+                    rows = conn.execute(sql, [pid, *candidate_ids]).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT item_id, title, category, embedding FROM index_items "
+                        "WHERE project_id=?",
+                        (pid,),
+                    ).fetchall()
+                py_rows = [
+                    (
+                        str(r["item_id"]),
+                        bytes(r["embedding"]) if r["embedding"] else b"",
+                        str(r["title"] or ""),
+                        str(r["category"] or ""),
+                    )
+                    for r in rows
+                ]
         finally:
             conn.close()
+
+    # Python 余弦精排在释放 SQLite 锁与连接之后执行
+    if ranked is None:
+        ranked = _rank_python(py_rows, q_vec, top_k=k, fts_ranks=fts_ranks, rrf_k=rrf_k)
+
+    hits: list[dict[str, Any]] = []
+    for iid, score, title, category in ranked:
+        if score <= 0:
+            continue
+        hits.append(
+            {
+                "id": iid,
+                "score": score,
+                "title": title,
+                "category": category,
+            }
+        )
+
+    active_reranker = resolve_rerank_fn(rerank_fn)
+    if active_reranker is not None and hits:
+        hits = list(active_reranker(query, hits))[:k]
+        engine = f"{engine}+rerank"
+
+    return hits, engine

@@ -45,6 +45,7 @@ class DeviceInfo(BaseModel):
         description="如 android-appium, ios-appium, ios-wda",
     )
     health_note: str = ""
+    health: dict[str, Any] = Field(default_factory=dict)
 
 
 class RunnerRegister(BaseModel):
@@ -444,6 +445,7 @@ class HeartbeatIn(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
     host_backends: list[str] = Field(default_factory=list)
     active_job_ids: list[str] | None = Field(default=None, max_length=1024)
+    active_job_claims: dict[str, str] | None = Field(default=None, max_length=1024)
 
 
 class ArtifactEntryOut(BaseModel):
@@ -611,7 +613,7 @@ class UserCreate(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=8, max_length=128)
     duty: UserCreateDuty
-    project_id: Optional[str] = Field(default=None, max_length=64)
+    project_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class UserUpdate(BaseModel):
