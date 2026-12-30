@@ -1,19 +1,66 @@
 """轻量应用设置持久化（用户级 JSON）。
 
-记住「上次打开的工程 / 最近工程列表」等跨会话状态。读写失败（无权限/只读盘）
-一律静默降级，绝不影响启动。可用环境变量 AUTOPILOT_CONFIG_DIR 重定向（测试用）。
+记住「上次打开的工程 / 最近工程列表」等跨会话状态。
+可用环境变量 AUTOPILOT_CONFIG_DIR 重定向（测试用）。
 """
 
 from __future__ import annotations
 
 import base64
+from functools import wraps
 import json
+import logging
 import os
 import sys
+import tempfile
+import threading
 import time
 from typing import Any
 
+from .file_lock import exclusive_file_lock
+
 _MAX_RECENT = 10
+_SECRET_CACHE_TTL_S = 5.0
+_settings_lock = threading.RLock()
+_file_lock_held = False  # Accessed only while holding _settings_lock.
+_secret_cache: dict[tuple[str, str], tuple[str, float, tuple[int, int] | None]] = {}
+_log = logging.getLogger(__name__)
+
+
+def _settings_file_sig() -> tuple[int, int] | None:
+    try:
+        st = os.stat(_path())
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def invalidate_secret_cache() -> None:
+    """清空进程内凭据/登录态缓存（写回/登出/测试切换时调用）。"""
+    with _settings_lock:
+        _secret_cache.clear()
+
+
+def _serialized_update(update):
+    @wraps(update)
+    def synchronized(*args, **kwargs):
+        global _file_lock_held
+        with _settings_lock:
+            if _file_lock_held:
+                return update(*args, **kwargs)
+            try:
+                path = _path()
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with exclusive_file_lock(path + ".lock", timeout=3.0):
+                    _file_lock_held = True
+                    try:
+                        return update(*args, **kwargs)
+                    finally:
+                        _file_lock_held = False
+            except OSError as exc:
+                _log.warning("用户设置更新失败（%s）", type(exc).__name__)
+                return False
+    return synchronized
 
 
 def _norm(path: str) -> str:
@@ -30,43 +77,80 @@ def _path() -> str:
     return os.path.join(config_dir(), "settings.json")
 
 
-def load() -> dict:
-    # noinspection PyBroadException
+def _load(path: str) -> dict:
     try:
-        with open(_path(), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+    except FileNotFoundError:
         return {}
+    if not isinstance(data, dict):
+        raise ValueError("settings.json 必须为 JSON 对象")
+    return data
 
 
-def save(data: dict) -> None:
-    # noinspection PyBroadException
+def load() -> dict:
+    with _settings_lock:
+        try:
+            return _load(_path())
+        except (OSError, ValueError):
+            return {}
+
+
+@_serialized_update
+def save(data: dict) -> bool:
+    staged = ""
     try:
-        os.makedirs(config_dir(), exist_ok=True)
         path = _path()
-        with open(path, "w", encoding="utf-8") as f:
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok=True)
+        _load(path)  # 保留读取出错的旧设置，等待恢复后再更新。
+        _harden_path_permissions(directory, is_dir=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=".settings-", suffix=".json",
+            dir=directory, delete=False,
+        ) as f:
+            staged = f.name
             json.dump(data, f, ensure_ascii=False, indent=2)
-        _harden_path_permissions(config_dir(), is_dir=True)
-        _harden_path_permissions(path, is_dir=False)
-    except Exception:
-        pass
-
+            f.flush()
+            os.fsync(f.fileno())
+        _harden_path_permissions(staged, is_dir=False)
+        os.replace(staged, path)
+        staged = ""
+        _secret_cache.clear()
+        return True
+    except (OSError, TypeError, ValueError) as exc:
+        _log.warning("用户设置保存失败（%s）", type(exc).__name__)
+        return False
+    finally:
+        if staged:
+            try:
+                os.unlink(staged)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                _log.warning("用户设置临时文件清理失败")
 
 
 def get(key: str, default: Any = None) -> Any:
     return load().get(key, default)
 
 
-def set_value(key: str, value: Any) -> None:
+@_serialized_update
+def set_value(key: str, value: Any) -> bool:
     data = load()
     data[key] = value
-    save(data)
+    return save(data)
 
 
 def recent_projects() -> list:
     """最近工程列表；剔除失效目录，并按规范化路径去重（/ 与 \\ 混用合并）。"""
-    data = load()
+    raw, alive = _clean_recent_projects(load())
+    if alive != raw:
+        _prune_recent_projects()
+    return alive
+
+
+def _clean_recent_projects(data: dict) -> tuple[list[str], list[str]]:
     raw = [p for p in data.get("recent_projects", []) if isinstance(p, str) and p.strip()]
     alive: list[str] = []
     seen: set[str] = set()
@@ -78,18 +162,26 @@ def recent_projects() -> list:
             continue
         seen.add(key)
         alive.append(os.path.normpath(p))
+    return raw, alive
+
+
+@_serialized_update
+def _prune_recent_projects() -> bool:
+    data = load()
+    raw, alive = _clean_recent_projects(data)
     if alive != raw:
         data["recent_projects"] = alive
         if data.get("last_project"):
             data["last_project"] = os.path.normpath(str(data["last_project"]))
-        save(data)
-    return alive
+        return save(data)
+    return True
 
 
-def remember_project(path: str) -> None:
+@_serialized_update
+def remember_project(path: str) -> bool:
     """把 path 记为上次工程，并置顶到最近列表（规范化去重、限长）。"""
     if not path:
-        return
+        return True
     path = os.path.normpath(path)
     key = _norm(path)
     data = load()
@@ -100,7 +192,7 @@ def remember_project(path: str) -> None:
     ]
     recents.insert(0, path)
     data["recent_projects"] = recents[:_MAX_RECENT]
-    save(data)
+    return save(data)
 
 
 def last_project() -> str:
@@ -108,6 +200,11 @@ def last_project() -> str:
     if not isinstance(p, str) or not (p and os.path.isdir(p)):
         return ""                          # 目录已删/不存在 → 不自动恢复，回到无工程态
     return os.path.normpath(p)
+
+
+def forget_last_project() -> bool:
+    """关闭工程：忘掉上次工程，最近列表保留。下次启动回到无工程欢迎页。"""
+    return set_value("last_project", "")
 
 
 # 「常用关键字」热度：带时间衰减的累计分。半衰期内高频用的排前，长期不用自然沉底；
@@ -152,11 +249,12 @@ def keyword_usage_ranked(limit: int = 0, now: float = 0.0) -> list:
     return ranked[:limit] if limit else ranked
 
 
-def bump_keyword_usage(keyword_id: str, now: float = 0.0) -> None:
+@_serialized_update
+def bump_keyword_usage(keyword_id: str, now: float = 0.0) -> bool:
     """关键字被插入用例时热度 +1（在衰减后的历史热度上累加，兼顾频次与时效）。
     超过上限则按当前热度保留 top N。静默降级，绝不影响插入。"""
     if not keyword_id:
-        return
+        return True
     now = now or time.time()
     data = load()
     m = _norm_usage(data.get("keyword_usage", {}))
@@ -166,7 +264,7 @@ def bump_keyword_usage(keyword_id: str, now: float = 0.0) -> None:
         keep = sorted(m, key=lambda k: _decayed(m[k][0], m[k][1], now), reverse=True)[:_USAGE_CAP]
         m = {k: m[k] for k in keep}
     data["keyword_usage"] = {k: {"count": round(cc, 4), "ts": tt} for k, (cc, tt) in m.items()}
-    save(data)
+    return save(data)
 
 
 def mobile_unicode_keyboard() -> bool:
@@ -187,24 +285,19 @@ def set_mobile_unicode_keyboard(enabled: bool) -> None:
     set_value("mobile_unicode_keyboard", bool(enabled))
 
 
-# Console 执行核无 IDE UI；仅保留 settings 键的读写（不依赖主题/QSS）。
-_UI_THEME_DEFAULT = "system"
-_UI_THEMES = ("system", "light", "dark")
-
-
-def _normalize_ui_theme(theme: str | None) -> str:
-    value = (theme or _UI_THEME_DEFAULT).strip().lower()
-    return value if value in _UI_THEMES else _UI_THEME_DEFAULT
+def _normalize_ui_theme_headless(theme: str | None) -> str:
+    val = (theme or "system").strip().lower()
+    return val if val in ("system", "light", "dark") else "system"
 
 
 def ui_theme() -> str:
-    """界面主题偏好：system | light | dark（Agent 侧仅存配置，不渲染）。"""
-    value = str(load().get("ui_theme", _UI_THEME_DEFAULT) or _UI_THEME_DEFAULT).strip().lower()
-    return _normalize_ui_theme(value)
+    """界面主题偏好：system | light | dark（无头 core 模式自动内联降级）。"""
+    value = str(load().get("ui_theme", "system") or "system").strip().lower()
+    return _normalize_ui_theme_headless(value)
 
 
 def set_ui_theme(theme: str) -> None:
-    set_value("ui_theme", _normalize_ui_theme(theme))
+    set_value("ui_theme", _normalize_ui_theme_headless(theme))
 
 
 def ios_backend_mode() -> str:
@@ -240,6 +333,19 @@ def set_web_browser(browser: str) -> None:
         "web_browser",
         value if value in ("chrome", "edge", "firefox", "headless") else "chrome",
     )
+
+
+def http_env_profile() -> str:
+    """HTTP 批跑默认 api_env.yaml profile；空/auto=用例内切换。"""
+    value = str(load().get("http_env_profile", "") or "").strip()
+    return "" if value.lower() == "auto" else value
+
+
+def set_http_env_profile(profile: str) -> None:
+    value = str(profile or "").strip()
+    if value.lower() == "auto":
+        value = ""
+    set_value("http_env_profile", value)
 
 
 # ---- 移动设备 / Appium 时序（用户级 settings.json + 环境变量；单位均为秒）----
@@ -324,20 +430,24 @@ def set_device_gone_grace_s(seconds: float) -> None:
     )
 
 
-def ios_mirror_source() -> str:
-    """iOS 实时镜像画面源：auto（默认，Mac 走 AVFoundation 高帧）| mjpeg（显式 9100）。
+def ios_mirror_intent() -> str:
+    """配置里的 auto 或显式 mjpeg。Windows 上的 auto 保持 auto，供 HEVC 判断。"""
+    from ..mobile.ios_mirror import mirror_source_intent
 
-    环境变量 IOS_MIRROR_SOURCE 优先于设置项。Win/Linux 的 auto 等价 mjpeg。
+    value = str(load().get("ios_mirror_source", "auto") or "auto").strip().lower()
+    return mirror_source_intent(value)
+
+
+def ios_mirror_source() -> str:
+    """按当前主机解析后的画面源。Mac 的 auto 仍是 auto；Win/Linux 的 auto 解析为 mjpeg。
+
+    环境变量 IOS_MIRROR_SOURCE 优先于设置项。iOS 27 HEVC 不读这个结果，读 ios_mirror_intent。
     Mac 上高帧采集失败默认回退 MJPEG；调试时设 ``IOS_MIRROR_STRICT=1`` 关闭回退。
     """
-    from ..mobile.ios_mirror import mirror_source_from_env, normalize_mirror_source, resolve_mirror_source
+    from ..mobile.ios_mirror import resolve_mirror_source
     from ..keywords.mobile.platform import host_os
 
-    env_mode = mirror_source_from_env()
-    if env_mode:
-        return resolve_mirror_source(env_mode, host=host_os())
-    value = str(load().get("ios_mirror_source", "auto") or "auto").strip().lower()
-    return resolve_mirror_source(normalize_mirror_source(value), host=host_os())
+    return resolve_mirror_source(ios_mirror_intent(), host=host_os())
 
 
 def set_ios_mirror_source(mode: str) -> None:
@@ -452,14 +562,33 @@ def project_platform(path: str) -> str:
     return m.get(_norm(path), "") if isinstance(m, dict) else ""
 
 
-def set_project_platform(path: str, plat: str) -> None:
+@_serialized_update
+def set_project_platform(path: str, plat: str) -> bool:
     data = load()
     m = data.get("project_platform", {})
     if not isinstance(m, dict):
         m = {}
     m[_norm(path)] = plat
     data["project_platform"] = m
-    save(data)
+    return save(data)
+
+
+@_serialized_update
+def rename_project_platform(old_path: str, new_path: str) -> bool:
+    """Move a project's default platform key after its directory is renamed."""
+    old_key, new_key = _norm(old_path), _norm(new_path)
+    if not old_key or not new_key or old_key == new_key:
+        return True
+    data = load()
+    mapping = data.get("project_platform", {})
+    if not isinstance(mapping, dict):
+        return True
+    if old_key in mapping:
+        mapping[new_key] = mapping.pop(old_key)
+    else:
+        mapping.pop(new_key, None)
+    data["project_platform"] = mapping
+    return save(data)
 
 
 def _b64_decode(key: str) -> bytes:
@@ -473,13 +602,14 @@ def _b64_decode(key: str) -> bytes:
         return b""
 
 
-def _b64_encode(key: str, data: bytes) -> None:
+@_serialized_update
+def _b64_encode(key: str, data: bytes) -> bool:
     cfg = load()
     if data:
         cfg[key] = base64.b64encode(data).decode("ascii")
     else:
         cfg.pop(key, None)
-    save(cfg)
+    return save(cfg)
 
 
 def window_layout_state() -> bytes:
@@ -502,12 +632,25 @@ def set_right_aux_split_state(data: bytes) -> None:
 
 # ---- 管理台连接（Web 互补；本地池与 TR 池仍隔离）----
 
-def mc_server_url() -> str:
+def mc_server_url_stored() -> str:
+    """用户显式写入 settings.json 的 Platform 地址（空表示用 env/默认）。"""
     return str(load().get("mc_server_url", "") or "").strip().rstrip("/")
 
 
-def set_mc_server_url(url: str) -> None:
-    set_value("mc_server_url", str(url or "").strip().rstrip("/"))
+def mc_server_url() -> str:
+    """有效 Platform 根 URL（无头/Runner 模式按 env -> settings 回退）。"""
+    env = str(os.environ.get("MC_SERVER_URL", "") or os.environ.get("AUTOPILOT_PLATFORM_URL", "") or "").strip().rstrip("/")
+    if env:
+        return env
+    return mc_server_url_stored()
+
+
+def set_mc_server_url(url: str) -> bool:
+    from .platform_deploy import platform_url_locked
+
+    if platform_url_locked():
+        return True
+    return set_value("mc_server_url", str(url or "").strip().rstrip("/"))
 
 
 def mc_web_url() -> str:
@@ -543,8 +686,8 @@ def mc_username() -> str:
     return str(load().get("mc_username", "") or "").strip()
 
 
-def set_mc_username(username: str) -> None:
-    set_value("mc_username", str(username or "").strip())
+def set_mc_username(username: str) -> bool:
+    return set_value("mc_username", str(username or "").strip())
 
 
 def _harden_path_permissions(path: str, *, is_dir: bool) -> None:
@@ -560,18 +703,20 @@ def _harden_path_permissions(path: str, *, is_dir: bool) -> None:
         import getpass
         import subprocess
 
+        from .subproc import run as run_hidden
+
         user = (os.environ.get("USERNAME") or getpass.getuser() or "").strip()
         if not user:
             return
         # 去掉继承，仅当前用户 Full control
-        subprocess.run(
+        run_hidden(
             ["icacls", path, "/inheritance:r"],
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         grant = f"{user}:(OI)(CI)(F)" if is_dir else f"{user}:(F)"
-        subprocess.run(
+        run_hidden(
             ["icacls", path, "/grant:r", grant],
             check=False,
             stdout=subprocess.DEVNULL,
@@ -722,8 +867,15 @@ def _decrypt_mc_password(token: str) -> str:
         return ""
 
 
+def _use_os_keyring() -> bool:
+    """当设置了 AUTOPILOT_CONFIG_DIR（隔离配置目录/测试）时跳过全局 OS 钥匙串，避免污染宿主凭据。"""
+    return not bool((os.environ.get("AUTOPILOT_CONFIG_DIR") or "").strip())
+
+
 def _mc_keyring_get(user: str) -> str | None:
     """从 OS 钥匙串读密码；未安装 keyring 或失败时返回 None。"""
+    if not _use_os_keyring():
+        return None
     try:
         # noinspection PyPackageRequirements
         import keyring
@@ -740,6 +892,8 @@ def _mc_keyring_get(user: str) -> str | None:
 
 def _mc_keyring_store(user: str, password: str) -> bool:
     """写入或清除钥匙串；成功返回 True（调用方即可不再写文件密文）。"""
+    if not _use_os_keyring():
+        return False
     try:
         # noinspection PyPackageRequirements
         import keyring
@@ -764,6 +918,8 @@ _KR_SECRET_SERVICE = "AutoPilot.MC.Secrets"
 
 
 def _secret_keyring_get(kind: str) -> str | None:
+    if not _use_os_keyring():
+        return None
     try:
         # noinspection PyPackageRequirements
         import keyring
@@ -779,6 +935,8 @@ def _secret_keyring_get(kind: str) -> str | None:
 
 
 def _secret_keyring_store(kind: str, value: str) -> bool:
+    if not _use_os_keyring():
+        return False
     try:
         # noinspection PyPackageRequirements
         import keyring
@@ -799,32 +957,58 @@ def _secret_keyring_store(kind: str, value: str) -> bool:
         return False
 
 
+@_serialized_update
+def _migrate_legacy_secret(data: dict, keys: tuple[str, ...], writer, plain: str) -> bool:
+    current = load()
+    if any(current.get(key) != data.get(key) for key in keys):
+        return False
+    return writer(plain)
+
+
 def _read_secret(*, kind: str, enc_key: str, plain_key: str, writer) -> str:
+    cfg_dir = config_dir()
+    cache_key = (cfg_dir, kind)
+    file_sig = _settings_file_sig()
+    now = time.monotonic()
+    with _settings_lock:
+        cached = _secret_cache.get(cache_key)
+        if cached is not None:
+            cached_val, cached_ts, cached_sig = cached
+            if cached_sig == file_sig and (now - cached_ts) < _SECRET_CACHE_TTL_S:
+                return cached_val
+
+    result = ""
     from_kr = _secret_keyring_get(kind)
     if from_kr:
-        return from_kr
-    data = load()
-    enc = str(data.get(enc_key, "") or "").strip()
-    if enc:
-        plain = _decrypt_mc_password(enc)
-        # 旧 Fernet 密文在可升级时迁到钥匙串 / DPAPI
-        if plain and enc.startswith("v1:"):
-            try:
-                writer(plain)
-            except (OSError, RuntimeError, ValueError, TypeError):
-                pass
-        return plain
-    plain = str(data.get(plain_key, "") or "").strip()
-    if plain:
-        try:
-            writer(plain)
-        except (OSError, RuntimeError, ValueError, TypeError):
-            return plain
-        return plain
-    return ""
+        result = from_kr
+    else:
+        data = load()
+        enc = str(data.get(enc_key, "") or "").strip()
+        if enc:
+            plain = _decrypt_mc_password(enc)
+            # 旧 Fernet 密文在可升级时迁到钥匙串 / DPAPI
+            if plain and enc.startswith("v1:"):
+                try:
+                    _migrate_legacy_secret(data, (enc_key, plain_key), writer, plain)
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+            result = plain
+        else:
+            plain = str(data.get(plain_key, "") or "").strip()
+            if plain:
+                try:
+                    _migrate_legacy_secret(data, (enc_key, plain_key), writer, plain)
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+                result = plain
+
+    with _settings_lock:
+        _secret_cache[cache_key] = (result, time.monotonic(), _settings_file_sig())
+    return result
 
 
-def _write_secret(*, kind: str, value: str, enc_key: str, plain_key: str) -> None:
+@_serialized_update
+def _write_secret(*, kind: str, value: str, enc_key: str, plain_key: str) -> bool:
     stored = _secret_keyring_store(kind, value)
     data = load()
     data.pop(plain_key, None)
@@ -834,36 +1018,43 @@ def _write_secret(*, kind: str, value: str, enc_key: str, plain_key: str) -> Non
         data[enc_key] = _encrypt_mc_password(value)
     else:
         data.pop(enc_key, None)
-    save(data)
+    ok = save(data)
+    if ok:
+        _secret_cache[(config_dir(), kind)] = (value, time.monotonic(), _settings_file_sig())
+    else:
+        _secret_cache.pop((config_dir(), kind), None)
+    return ok
 
 
 def mc_password() -> str:
     """读取管理台密码：优先 OS 钥匙串，其次 ``mc_password_enc``，再迁移旧明文。"""
-    user = mc_username() or "default"
+    data = load()
+    user = str(data.get("mc_username", "") or "").strip() or "default"
     from_keyring = _mc_keyring_get(user)
     if from_keyring:
         return from_keyring
-    data = load()
+    keys = ("mc_username", "mc_password_enc", "mc_password")
     enc = str(data.get("mc_password_enc", "") or "").strip()
     if enc:
         plain = _decrypt_mc_password(enc)
         if plain and enc.startswith("v1:"):
             try:
-                set_mc_password(plain)
+                _migrate_legacy_secret(data, keys, set_mc_password, plain)
             except (OSError, RuntimeError, ValueError, TypeError):
                 pass
         return plain
     plain = str(data.get("mc_password", "") or "")
     if plain:
         try:
-            set_mc_password(plain)
+            _migrate_legacy_secret(data, keys, set_mc_password, plain)
         except (OSError, RuntimeError, ValueError, TypeError):
             return plain
         return plain
     return ""
 
 
-def set_mc_password(password: str) -> None:
+@_serialized_update
+def set_mc_password(password: str) -> bool:
     """优先写入 OS 钥匙串；否则 DPAPI/Fernet 密文。始终清除 settings.json 中的明文。"""
     pwd = str(password or "")
     user = mc_username() or "default"
@@ -878,7 +1069,7 @@ def set_mc_password(password: str) -> None:
         data["mc_password_enc"] = _encrypt_mc_password(pwd)
     else:
         data.pop("mc_password_enc", None)
-    save(data)
+    return save(data)
 
 
 def mc_jwt() -> str:
@@ -891,9 +1082,9 @@ def mc_jwt() -> str:
     )
 
 
-def set_mc_jwt(token: str) -> None:
+def set_mc_jwt(token: str) -> bool:
     """优先 OS 钥匙串；否则 DPAPI/Fernet 密文落盘，清除明文键。"""
-    _write_secret(
+    return _write_secret(
         kind="jwt",
         value=str(token or "").strip(),
         enc_key="mc_jwt_enc",
@@ -911,9 +1102,9 @@ def mc_refresh() -> str:
     )
 
 
-def set_mc_refresh(token: str) -> None:
+def set_mc_refresh(token: str) -> bool:
     """优先 OS 钥匙串；否则 DPAPI/Fernet 密文落盘，清除明文键。"""
-    _write_secret(
+    return _write_secret(
         kind="refresh",
         value=str(token or "").strip(),
         enc_key="mc_refresh_enc",
@@ -940,16 +1131,20 @@ def mc_user_role() -> str:
     return str(load().get("mc_user_role", "") or "").strip()
 
 
-def set_mc_user_profile(*, user_id: str = "", username: str = "", role: str = "") -> None:
+@_serialized_update
+def set_mc_user_profile(*, user_id: str = "", username: str = "", role: str = "") -> bool:
     """缓存最近一次登录的用户档案（与 Web JWT 用户对齐）。"""
+    data = load()
     if username:
-        set_mc_username(username)
-    set_value("mc_user_id", str(user_id or "").strip())
-    set_value("mc_user_role", str(role or "").strip())
+        data["mc_username"] = str(username).strip()
+    data["mc_user_id"] = str(user_id or "").strip()
+    data["mc_user_role"] = str(role or "").strip()
+    return save(data)
 
 
 def clear_mc_session() -> None:
     """仅清空会话令牌与缓存身份，保留已保存账号密码供重新登录复用。"""
+    invalidate_secret_cache()
     set_mc_jwt("")
     set_mc_refresh("")
     set_value("mc_user_id", "")
@@ -958,6 +1153,7 @@ def clear_mc_session() -> None:
 
 def clear_mc_credentials() -> None:
     """显式登出/清除凭据：删除当前账号钥匙串、密码、会话令牌与组织/项目上下文。"""
+    invalidate_secret_cache()
     cur_user = mc_username()
     if cur_user:
         _mc_keyring_store(cur_user, "")
@@ -988,6 +1184,95 @@ def mc_project_id() -> str:
 
 def set_mc_project_id(project_id: str) -> None:
     set_value("mc_project_id", str(project_id or "").strip())
+
+
+def mc_bound_project_id(project_dir: str) -> str:
+    """读取某个本地工程记住的 Platform 项目映射。"""
+    key = _norm(os.path.abspath(project_dir or ""))
+    raw = load().get("mc_project_bindings", {})
+    if not key or not isinstance(raw, dict):
+        return ""
+    return str(raw.get(key) or "").strip()
+
+
+@_serialized_update
+def set_mc_bound_project_id(project_dir: str, project_id: str) -> bool:
+    """记住本地工程 → Platform 项目；空 project_id 表示删除映射。"""
+    key = _norm(os.path.abspath(project_dir or ""))
+    if not key:
+        return True
+    data = load()
+    raw = data.get("mc_project_bindings", {})
+    bindings = dict(raw) if isinstance(raw, dict) else {}
+    pid = str(project_id or "").strip()
+    if pid:
+        bindings[key] = pid
+    else:
+        bindings.pop(key, None)
+    data["mc_project_bindings"] = bindings
+    return save(data)
+
+
+@_serialized_update
+def rename_mc_bound_project(old_path: str, new_path: str) -> bool:
+    """Move a local-project → Platform binding after the project root is renamed."""
+    old_key = _norm(os.path.abspath(old_path or ""))
+    new_key = _norm(os.path.abspath(new_path or ""))
+    if not old_key or not new_key or old_key == new_key:
+        return True
+    data = load()
+    raw = data.get("mc_project_bindings", {})
+    if not isinstance(raw, dict):
+        return True
+    bindings = dict(raw)
+    if old_key in bindings:
+        bindings[new_key] = bindings.pop(old_key)
+    else:
+        bindings.pop(new_key, None)
+    data["mc_project_bindings"] = bindings
+    return save(data)
+
+
+@_serialized_update
+def rename_mc_project_caches(old_path: str, new_path: str) -> bool:
+    """工程根目录重命名后，迁移最近制品与应用构建 ID 缓存键。"""
+    old_key = _norm(os.path.abspath(old_path or ""))
+    old_norm = _norm(old_path or "")
+    new_key = _norm(os.path.abspath(new_path or ""))
+    if not old_key or not new_key or old_key == new_key:
+        return True
+    data = load()
+    changed = False
+    for setting_key in ("mc_project_last_artifacts", "mc_project_last_app_builds"):
+        raw = data.get(setting_key)
+        if not isinstance(raw, dict):
+            continue
+        mapping = dict(raw)
+        if old_key in mapping:
+            mapping[new_key] = mapping.pop(old_key)
+            data[setting_key] = mapping
+            changed = True
+        elif old_norm and old_norm in mapping:
+            mapping[new_key] = mapping.pop(old_norm)
+            data[setting_key] = mapping
+            changed = True
+        elif new_key in mapping:
+            mapping.pop(new_key, None)
+            data[setting_key] = mapping
+            changed = True
+    return save(data) if changed else True
+
+
+def mc_save_sync_prompt() -> bool:
+    """保存用例后是否提示「是否同步 Platform」（UX-P2-001）。"""
+    raw = load().get("mc_save_sync_prompt", True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def set_mc_save_sync_prompt(enabled: bool) -> None:
+    set_value("mc_save_sync_prompt", bool(enabled))
 
 
 def mc_org_id() -> str:

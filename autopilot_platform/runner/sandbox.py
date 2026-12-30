@@ -372,12 +372,13 @@ def _install_keyword_guards() -> None:
         return wrapper
 
     def ssh_open(original):
-        def wrapper(ctx, ip, port, user, passwd, *, allow_unknown_host, known_hosts):
+        def wrapper(ctx, ip, port, user, passwd, *, allow_unknown_host, known_hosts, **extra):
             scope = _current()
             if scope is not None and (known_hosts or "").strip():
                 known_hosts = _scoped(scope, str(Path(known_hosts.strip()).expanduser()))
+            # extra：透传 timeout 等后续新增的关键字参数，避免沙箱包装拦截新参数
             return original(ctx, ip, port, user, passwd,
-                            allow_unknown_host=allow_unknown_host, known_hosts=known_hosts)
+                            allow_unknown_host=allow_unknown_host, known_hosts=known_hosts, **extra)
         return wrapper
 
     _rebind(ssh, "_resolve_transfer_path", transfer)

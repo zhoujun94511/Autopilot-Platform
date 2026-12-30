@@ -42,15 +42,17 @@ export function useDesignChatSessions(opts: {
   } = sessionList;
 
   async function loadSessions(reset = true) {
+    const prev = activeSession.value;
     await reloadSessions(reset);
-    if (
-      activeSessionId.value &&
-      !sessions.value.some((s) => s.id === activeSessionId.value)
-    ) {
-      activeSessionId.value = "";
+    // 活动会话可能不在当前页（分页/刚创建）：不清空 activeSessionId，保留已有会话对象
+    const found = sessions.value.find((s) => s.id === activeSessionId.value);
+    if (found) {
+      activeSession.value = found;
+    } else if (activeSessionId.value && prev && prev.id === activeSessionId.value) {
+      activeSession.value = prev;
+    } else {
+      activeSession.value = null;
     }
-    activeSession.value =
-      sessions.value.find((s) => s.id === activeSessionId.value) || null;
   }
 
   return {

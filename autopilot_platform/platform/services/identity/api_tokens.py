@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...core.models import ApiTokenRow, ProjectRow, UserRow, db_get, utcnow
+from ...core.settings import pat_last_used_debounce_sec
 
 PAT_PREFIX = "ap_pat_"
 PAT_PREFIX_LEN = 14
@@ -208,8 +209,15 @@ def verify_pat_token(
     user = db_get(db, UserRow, row.user_id)
     if user is None or bool(user.disabled):
         return None
-    row.last_used_at = current
-    db.commit()
+    debounce_sec = pat_last_used_debounce_sec()
+    should_update_last_used = (
+        row.last_used_at is None
+        or debounce_sec <= 0
+        or (current - as_utc(row.last_used_at)).total_seconds() >= debounce_sec
+    )
+    if should_update_last_used:
+        row.last_used_at = current
+        db.commit()
     return row, user, parse_scopes(row.scopes_json)
 
 

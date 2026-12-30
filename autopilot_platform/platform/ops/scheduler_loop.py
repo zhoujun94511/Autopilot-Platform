@@ -91,6 +91,12 @@ def _run_tick(db) -> None:
     # 单次 tick 失败不拖垮守护线程；PostgreSQL 报错后必须 rollback 避免 InFailedSqlTransaction
     _tick_errs = (*BEST_EFFORT_ERRS, SQLAlchemyError)
 
+    def _renew_lease(phase: str) -> bool:
+        if not try_acquire_scheduler_lease(db):
+            logger.warning("scheduler leader lease lost before %s; aborting tick", phase)
+            return False
+        return True
+
     try:
         if not try_acquire_scheduler_lease(db):
             logger.debug("schedule tick skipped (not DB leader)")
@@ -108,6 +114,8 @@ def _run_tick(db) -> None:
         except _tick_errs as remote_exc:
             _safe_rollback(db)
             logger.warning("remote expire tick failed: %s", remote_exc)
+        if not _renew_lease("reclaim_stale_jobs"):
+            return
         stale = reclaim_stale_jobs(db)
         if stale:
             logger.info("reclaimed stale jobs: %s", stale)
@@ -126,6 +134,8 @@ def _run_tick(db) -> None:
             except _tick_errs as audit_exc:
                 _safe_rollback(db)
                 logger.warning("reclaim audit failed: %s", audit_exc)
+        if not _renew_lease("retention_purges"):
+            return
         try:
             deleted, days = purge_job_reports(db)
             if deleted:
@@ -216,6 +226,8 @@ def _run_tick(db) -> None:
         except _tick_errs as tok_exc:
             _safe_rollback(db)
             logger.warning("token/acl purge failed: %s", tok_exc)
+        if not _renew_lease("alerts_and_webhooks"):
+            return
         try:
             fleet = tick_fleet_alerts(db)
             if fleet.get("runner_offline"):

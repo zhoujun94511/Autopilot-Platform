@@ -11,6 +11,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 
 
+MAX_CONTENT_LENGTH = 50 * 1024 * 1024
+
+
 # do_GET 等为 BaseHTTPRequestHandler 约定大写方法名；srv.stubs/received 为运行期动态挂载
 # noinspection PyPep8Naming,PyUnresolvedReferences
 class _Handler(BaseHTTPRequestHandler):
@@ -21,7 +24,27 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve(self) -> None:
         srv = self.server
         path = self.path.split("?")[0]
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if raw_len:
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"invalid Content-Length")
+                return
+            if length < 0:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"negative Content-Length")
+                return
+            if length > MAX_CONTENT_LENGTH:
+                self.send_response(413)
+                self.end_headers()
+                self.wfile.write(b"payload too large")
+                return
+        else:
+            length = 0
         body = self.rfile.read(length) if length else b""
         lock = getattr(srv, "lock", None)
         if lock is not None:

@@ -13,16 +13,40 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+_LOCAL_BINDING_LOCKS_MAX = 512
 _LOCAL_BINDING_LOCKS_GUARD = threading.Lock()
 _LOCAL_BINDING_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_HELD_LOCKS = threading.local()
+
+
+def _held_lock_keys() -> set[str]:
+    held = getattr(_THREAD_HELD_LOCKS, "keys", None)
+    if held is None:
+        held = set()
+        _THREAD_HELD_LOCKS.keys = held
+    return held
 
 
 def _thread_lock_for(key: str) -> threading.RLock:
     with _LOCAL_BINDING_LOCKS_GUARD:
         lock = _LOCAL_BINDING_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _LOCAL_BINDING_LOCKS[key] = lock
+        if lock is not None:
+            return lock
+        if len(_LOCAL_BINDING_LOCKS) >= _LOCAL_BINDING_LOCKS_MAX:
+            held = _held_lock_keys()
+            evict_key = None
+            for cand_key, cand_lock in list(_LOCAL_BINDING_LOCKS.items()):
+                if cand_key in held:
+                    continue
+                if cand_lock.acquire(blocking=False):
+                    cand_lock.release()
+                    evict_key = cand_key
+                    break
+            if evict_key is None:
+                evict_key = next(iter(_LOCAL_BINDING_LOCKS))
+            _LOCAL_BINDING_LOCKS.pop(evict_key, None)
+        lock = threading.RLock()
+        _LOCAL_BINDING_LOCKS[key] = lock
         return lock
 
 
@@ -30,15 +54,24 @@ def _thread_lock_for(key: str) -> threading.RLock:
 def _binding_lock(path: Path, *, timeout: float = 10.0):
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_suffix(".lock")
-    tlock = _thread_lock_for(str(lock_path.resolve()))
+    lock_key = str(lock_path.resolve())
+    held = _held_lock_keys()
+    if lock_key in held:
+        yield
+        return
+    tlock = _thread_lock_for(lock_key)
     with tlock:
+        held.add(lock_key)
         try:
-            from ..runtime.file_lock import exclusive_file_lock
-        except ImportError:
-            yield
-            return
-        with exclusive_file_lock(str(lock_path), timeout=timeout):
-            yield
+            try:
+                from ..runtime.file_lock import exclusive_file_lock
+            except ImportError:
+                yield
+                return
+            with exclusive_file_lock(str(lock_path), timeout=timeout):
+                yield
+        finally:
+            held.discard(lock_key)
 
 
 def intent_signature(action: str, target: str, value: str, text: str, channel: str) -> str:
@@ -64,7 +97,7 @@ def binding_path(project_dir: str | Path, logical_case_id: str) -> Path:
     return root / "bindings" / f"{safe}.json"
 
 
-def load_binding(project_dir: str | Path, logical_case_id: str) -> dict[str, Any]:
+def _load_binding_unlocked(project_dir: str | Path, logical_case_id: str) -> dict[str, Any]:
     path = binding_path(project_dir, logical_case_id)
     if not path.is_file():
         return {
@@ -88,6 +121,24 @@ def load_binding(project_dir: str | Path, logical_case_id: str) -> dict[str, Any
         if isinstance(entry, dict):
             entry.setdefault("revision_id", str(data.get("revision_id") or ""))
     return data
+
+
+def load_binding(project_dir: str | Path, logical_case_id: str) -> dict[str, Any]:
+    path = binding_path(project_dir, logical_case_id)
+    if not path.is_file() and not path.with_suffix(".lock").exists():
+        return {
+            "schema_version": "1.0",
+            "logical_case_id": (logical_case_id or "").strip(),
+            "revision_id": "",
+            "steps": {},
+        }
+    try:
+        with _binding_lock(path):
+            return _load_binding_unlocked(project_dir, logical_case_id)
+    except OSError:
+        # Read-only mounted artifact/project dirs cannot create .lock files;
+        # fall back to direct unlocked read.
+        return _load_binding_unlocked(project_dir, logical_case_id)
 
 
 def _save_binding_unlocked(project_dir: str | Path, doc: dict[str, Any]) -> Path:
@@ -129,7 +180,16 @@ def _snapshot_step(prev: dict[str, Any]) -> dict[str, Any] | None:
         "heal_count": prev.get("heal_count"),
         "updated_at": prev.get("updated_at"),
     }
-    for key in ("channel", "method", "path", "assert", "follow_ups", "revision_id", "intent_signature"):
+    for key in (
+        "channel",
+        "method",
+        "path",
+        "assert",
+        "follow_ups",
+        "revision_id",
+        "intent_signature",
+        "fingerprint",
+    ):
         if key in prev:
             snap[key] = copy.deepcopy(prev.get(key))
     return snap
@@ -155,6 +215,7 @@ def upsert_step_binding(
     path: str = "",
     assert_spec: dict[str, Any] | None = None,
     follow_ups: list[dict[str, Any]] | None = None,
+    fingerprint: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """写入步 Binding。
 
@@ -210,6 +271,9 @@ def upsert_step_binding(
         fups = follow_ups if follow_ups is not None else prev.get("follow_ups")
         if isinstance(fups, list) and fups:
             entry["follow_ups"] = list(fups)
+        fp = fingerprint if fingerprint is not None else prev.get("fingerprint")
+        if isinstance(fp, dict) and fp:
+            entry["fingerprint"] = copy.deepcopy(fp)
         if provisional:
             entry["provisional"] = True
         if keep_previous:
@@ -352,7 +416,16 @@ def rollback_step_binding(
             "rollback_reason": (reason or "")[:240],
             "previous": _snapshot_step(cur),
         }
-        for key in ("channel", "method", "path", "assert", "follow_ups", "revision_id", "intent_signature"):
+        for key in (
+            "channel",
+            "method",
+            "path",
+            "assert",
+            "follow_ups",
+            "revision_id",
+            "intent_signature",
+            "fingerprint",
+        ):
             if key in prev:
                 restored[key] = copy.deepcopy(prev.get(key))
             elif key in cur and key == "channel":

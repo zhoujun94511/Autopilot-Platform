@@ -103,3 +103,25 @@ it("requests MJPEG after HEVC fallback without reporting a session failure", asy
   expect(wrapper.find('[role="alert"]').exists()).toBe(false);
   expect(closeTransport).not.toHaveBeenCalled();
 });
+
+it("tears down on non-persisted pagehide but does not kill the session on beforeunload", async () => {
+  void openRemoteDialog({ id: "device", platform: "android" } as Device);
+  await flushPromises();
+  expect(closeTransport).not.toHaveBeenCalled();
+
+  window.dispatchEvent(new Event("beforeunload"));
+  await flushPromises();
+  expect(closeTransport).not.toHaveBeenCalled();
+
+  const persistedHide = new Event("pagehide") as PageTransitionEvent;
+  Object.defineProperty(persistedHide, "persisted", { value: true });
+  window.dispatchEvent(persistedHide);
+  await flushPromises();
+  expect(closeTransport).not.toHaveBeenCalled();
+
+  const finalHide = new Event("pagehide") as PageTransitionEvent;
+  Object.defineProperty(finalHide, "persisted", { value: false });
+  window.dispatchEvent(finalHide);
+  await flushPromises();
+  expect(closeTransport).toHaveBeenCalledOnce();
+});

@@ -92,6 +92,33 @@ describe("remote command bus", () => {
     ).rejects.toThrow("Permission denied");
   });
 
+  it("rejects namespaced *.error replies on default sendRemoteCommand", async () => {
+    configureRemoteCommandSender((message) => {
+      queueMicrotask(() => {
+        if (message.request_id === "req-pull-err") {
+          emitRemoteCommandMessage({
+            t: "file.pull.error",
+            request_id: message.request_id,
+            error: "No such file",
+          });
+        } else if (message.request_id === "req-cmd-err") {
+          emitRemoteCommandMessage({
+            type: "command.error",
+            request_id: message.request_id,
+            message: "Runner rejected command",
+          });
+        }
+      });
+      return true;
+    });
+    await expect(
+      sendRemoteCommand({ t: "file.pull", request_id: "req-pull-err" }),
+    ).rejects.toThrow("No such file");
+    await expect(
+      sendRemoteCommand({ t: "app.list", request_id: "req-cmd-err" }),
+    ).rejects.toThrow("Runner rejected command");
+  });
+
   it("resolves typed file.error so callers can read error_code", async () => {
     configureRemoteCommandSender((message) => {
       queueMicrotask(() => {

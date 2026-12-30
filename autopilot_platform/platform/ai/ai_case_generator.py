@@ -41,7 +41,8 @@ JSON 结构：
       "priority": "P0|P1|P2|P3|P4",
       "test_type": "功能|异常|边界|兼容",
       "tags": ["标签"],
-      "automatability": "AUTOMATABLE|PARTIAL|MANUAL_ONLY|NEEDS_DESIGN"
+      "automatability": "AUTOMATABLE|PARTIAL|MANUAL_ONLY|NEEDS_DESIGN",
+      "source_refs": ["引用的需求/知识/测试点ID或标题"]
     }}
   ]
 }}
@@ -142,6 +143,14 @@ def _parse_cases_payload(payload: dict[str, Any], *, module: str) -> list[Logica
             preconditions = _as_str_list(pre)
         else:
             preconditions = _as_str_list(pre)
+        gen_meta: dict[str, Any] = {
+            "generator": "llm_v1",
+            "provider": ai_config.ai_provider(),
+            "model": ai_config.ai_model(),
+        }
+        source_refs = _as_str_list(item.get("source_refs"))
+        if source_refs:
+            gen_meta["source_refs"] = source_refs
         out.append(
             LogicalCaseCreate(
                 project_id="",
@@ -158,11 +167,7 @@ def _parse_cases_payload(payload: dict[str, Any], *, module: str) -> list[Logica
                 module=str(item.get("module") or module or ""),
                 review_status="AI_DRAFT",
                 automatability=_normalize_auto(item.get("automatability")),  # type: ignore[arg-type]
-                generation_metadata={
-                    "generator": "llm_v1",
-                    "provider": ai_config.ai_provider(),
-                    "model": ai_config.ai_model(),
-                },
+                generation_metadata=gen_meta,
             )
         )
     if not out:

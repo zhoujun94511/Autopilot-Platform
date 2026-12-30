@@ -62,12 +62,36 @@ function cloneSteps(raw: IntentStep[] | undefined): IntentStep[] {
   return list.length ? list : [{ id: newStepId(), action: "custom", target: "", value: "", platform_hint: "any", text: "" }];
 }
 
+let hydratedItemId: string | null = null;
+let initialSnapshot = "";
+
+function formSnapshot(): string {
+  return JSON.stringify({
+    title: title.value,
+    priority: priority.value,
+    steps: steps.value,
+  });
+}
+
+function isFormDirty(): boolean {
+  return hydratedItemId !== null && formSnapshot() !== initialSnapshot;
+}
+
 watch(
   () => props.item,
   (it) => {
+    if (!it) {
+      hydratedItemId = null;
+      initialSnapshot = "";
+      formError.value = "";
+      invalidField.value = "";
+      return;
+    }
+    if (hydratedItemId === it.logical_case_id && isFormDirty()) {
+      return;
+    }
     formError.value = "";
     invalidField.value = "";
-    if (!it) return;
     title.value = it.title || "";
     priority.value = it.priority || "P2";
     steps.value = cloneSteps(it.intent_steps?.length ? it.intent_steps : it.logical_steps?.map((text, index) => ({
@@ -75,6 +99,8 @@ watch(
       action: "custom",
       text,
     })));
+    hydratedItemId = it.logical_case_id;
+    initialSnapshot = formSnapshot();
   },
   { immediate: true },
 );

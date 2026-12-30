@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Optional
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 # noinspection PyUnresolvedReferences
 import httpx
@@ -31,7 +31,7 @@ def proxy_to_url(proxy_cfg: Any) -> Optional[str]:
         user = str(proxy_cfg.get("user") or "").strip()
         password = str(proxy_cfg.get("password") or "").strip()
         if user and user.upper() != "NONE" and password and password.upper() != "NONE":
-            return f"http://{user}:{password}@{host}:{port}"
+            return f"http://{quote(user, safe='')}:{quote(password, safe='')}@{host}:{port}"
         return f"http://{host}:{port}"
     return None
 
@@ -45,6 +45,8 @@ class HttpSessionState:
     default_headers: dict[str, str] = field(default_factory=dict)
     # API-Key 走 query 时累积；请求时合并
     query_defaults: dict[str, str] = field(default_factory=dict)
+    # 创建 client 时使用的 kwargs（verify/proxy/headers/base_url…），供临时 Client 复刻会话设置
+    client_kwargs: dict[str, Any] = field(default_factory=dict)
 
     def resolve_url(self, url: str) -> str:
         raw = (url or "").strip()
@@ -123,9 +125,12 @@ def http_session_begin(
     if base:
         kwargs["base_url"] = base.rstrip("/")
     client = httpx.Client(**kwargs)
-    state = HttpSessionState(client=client, base_url=base, default_headers=dict(headers))
+    state = HttpSessionState(client=client, base_url=base, default_headers=dict(headers),
+                             client_kwargs=dict(kwargs))
     setattr(ctx, "http_session", state)
-    ctx.log(f"HTTP 会话已开启 base_url={base or '(none)'}")
+    from .client import _redact_url  # 延迟：拆 client↔session 环
+
+    ctx.log(f"HTTP 会话已开启 base_url={_redact_url(base) if base else '(none)'}")
     return {}
 
 

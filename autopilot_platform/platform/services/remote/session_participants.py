@@ -7,7 +7,7 @@ import threading
 import weakref
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from autopilot_platform.core.schemas import (
@@ -23,6 +23,7 @@ from ...core.models import (
     DeviceRemoteParticipantRow,
     DeviceRemoteSessionRow,
     DeviceRow,
+    RunnerRow,
     db_get,
     new_id,
     utcnow,
@@ -32,6 +33,7 @@ from ...core.security import (
     create_turn_credentials,
 )
 from ...core.settings import is_production, turn_enabled, turn_urls
+from ...tenancy.organizations import org_member_role
 from ...tenancy.projects import is_platform_admin
 from .hub import get_remote_socket_hub
 from .policy import can_user_manage_device, can_user_use_device
@@ -361,6 +363,21 @@ def _session_out(
     )
 
 
+def _assert_user_may_use_session_device(
+    db: Session, auth: AuthContext, row: DeviceRemoteSessionRow
+) -> None:
+    """Live re-check: removed org members / revoked users lose session access."""
+    device = db_get(db, DeviceRow, row.device_id)
+    if device is None:
+        return
+    if not can_user_use_device(db, auth, device):
+        raise PermissionError("无权操作该远控会话")
+    runner = db_get(db, RunnerRow, device.runner_id)
+    org_id = (getattr(runner, "org_id", None) or "").strip() if runner else ""
+    if org_id and org_member_role(db, auth.user_id, org_id) is None:
+        raise PermissionError("无权操作该远控会话")
+
+
 def _assert_session_access(
     db: Session, auth: AuthContext, row: DeviceRemoteSessionRow
 ) -> None:
@@ -373,8 +390,10 @@ def _assert_session_access(
             return
         raise PermissionError("无权操作该远控会话")
     if auth.kind == "user" and auth.user_id == row.user_id:
+        _assert_user_may_use_session_device(db, auth, row)
         return
     if auth.kind == "user" and _participant_for_user(db, row.id, auth.user_id):
+        _assert_user_may_use_session_device(db, auth, row)
         return
     raise PermissionError("无权操作该远控会话")
 
@@ -461,62 +480,63 @@ def join_remote_session(
 ) -> DeviceRemoteSessionOut:
     if auth.kind != "user" or not auth.user_id:
         raise PermissionError("仅登录用户可加入远控")
-    row = db_get(db, DeviceRemoteSessionRow, session_id)
-    if row is None:
-        raise LookupError("远控会话不存在")
-    if row.status not in _ACTIVE:
-        raise PermissionError("远控会话已结束")
-    device = db_get(db, DeviceRow, row.device_id)
-    if device is None or not can_user_use_device(db, auth, device):
-        raise PermissionError("无权旁观该设备")
-    if auth.user_id != row.user_id and not (
-        is_platform_admin(auth) or can_user_manage_device(db, auth, device)
-    ):
-        raise PermissionError("仅管理员可旁观他人远控")
-    if auth.user_id == row.user_id and not _has_other_active_controller(
-        db, row.id, auth.user_id
-    ):
-        # 仅当无其他控制者时，会话主人 join 保持 controller；已交权后按 viewer 入席避免双控制者。
-        _ensure_controller_participant(db, row)
-        db.commit()
-        get_remote_socket_hub().invalidate_session(row.id, closed=False)
-        return _session_out(db, row, auth=auth, include_token=True)
-    existing = _participant_for_user(db, row.id, auth.user_id)
-    if existing is None:
-        viewer_count = len(
-            list(
-                db.scalars(
-                    select(DeviceRemoteParticipantRow).where(
-                        DeviceRemoteParticipantRow.session_id == row.id,
-                        DeviceRemoteParticipantRow.role == "viewer",
-                        DeviceRemoteParticipantRow.status.in_(
-                            tuple(_PARTICIPANT_ACTIVE)
-                        ),
+    with _signaling_lock(session_id):
+        row = _load_session_for_signaling_update(db, session_id)
+        if row is None:
+            raise LookupError("远控会话不存在")
+        if row.status not in _ACTIVE:
+            raise PermissionError("远控会话已结束")
+        device = db_get(db, DeviceRow, row.device_id)
+        if device is None or not can_user_use_device(db, auth, device):
+            raise PermissionError("无权旁观该设备")
+        if auth.user_id != row.user_id and not (
+            is_platform_admin(auth) or can_user_manage_device(db, auth, device)
+        ):
+            raise PermissionError("仅管理员可旁观他人远控")
+        if auth.user_id == row.user_id and not _has_other_active_controller(
+            db, row.id, auth.user_id
+        ):
+            # 仅当无其他控制者时，会话主人 join 保持 controller；已交权后按 viewer 入席避免双控制者。
+            _ensure_controller_participant(db, row)
+            db.commit()
+        else:
+            existing = _participant_for_user(db, row.id, auth.user_id)
+            if existing is None:
+                viewer_count = int(
+                    db.scalar(
+                        select(func.count())
+                        .select_from(DeviceRemoteParticipantRow)
+                        .where(
+                            DeviceRemoteParticipantRow.session_id == row.id,
+                            DeviceRemoteParticipantRow.role == "viewer",
+                            DeviceRemoteParticipantRow.status.in_(
+                                tuple(_PARTICIPANT_ACTIVE)
+                            ),
+                        )
                     )
-                ).all()
-            )
-        )
-        if viewer_count >= int(row.max_viewers or 0):
-            raise PermissionError("远控旁观人数已达上限")
-        now = utcnow()
-        existing = DeviceRemoteParticipantRow(
-            id=new_id(),
-            session_id=row.id,
-            user_id=auth.user_id,
-            username=auth.username or "",
-            role="viewer",
-            connection_id=(body.connection_id or new_id())[:128],
-            status="connected",
-            joined_at=now,
-            last_seen_at=now,
-        )
-        db.add(existing)
-    else:
-        existing.status = "connected"
-        existing.last_seen_at = utcnow()
-        if body.connection_id:
-            existing.connection_id = body.connection_id[:128]
-    db.commit()
+                    or 0
+                )
+                if viewer_count >= int(row.max_viewers or 0):
+                    raise PermissionError("远控旁观人数已达上限")
+                now = utcnow()
+                existing = DeviceRemoteParticipantRow(
+                    id=new_id(),
+                    session_id=row.id,
+                    user_id=auth.user_id,
+                    username=auth.username or "",
+                    role="viewer",
+                    connection_id=(body.connection_id or new_id())[:128],
+                    status="connected",
+                    joined_at=now,
+                    last_seen_at=now,
+                )
+                db.add(existing)
+            else:
+                existing.status = "connected"
+                existing.last_seen_at = utcnow()
+                if body.connection_id:
+                    existing.connection_id = body.connection_id[:128]
+            db.commit()
     get_remote_socket_hub().invalidate_session(row.id, closed=False)
     return _session_out(db, row, auth=auth, include_token=True)
 
@@ -557,7 +577,12 @@ def list_remote_participants(
             )
         ).all()
     )
-    return [_participant_out(item) for item in participants]
+    out = [_participant_out(item) for item in participants]
+    for item in out:
+        # connection_id 仅作自身信息标签，不向其他参与者暴露。
+        if auth.kind != "user" or item.user_id != auth.user_id:
+            item.connection_id = ""
+    return out
 
 
 def leave_remote_participant(

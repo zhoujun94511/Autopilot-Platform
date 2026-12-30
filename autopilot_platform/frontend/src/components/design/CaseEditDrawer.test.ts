@@ -45,4 +45,40 @@ describe("编辑意图用例", () => {
       else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
     }
   });
+
+  it("保留同一用例的未保存编辑，但在切换用例或重新打开时重新填充", async () => {
+    const baseItem: LogicalCase = {
+      logical_case_id: "lc-1", case_key: "CASE-1", project_id: "shop", title: "原始标题",
+      review_status: "APPROVED", automation_status: "PENDING_VERIFY", automatability: "UNKNOWN",
+      priority: "P2", logical_steps: ["步骤一"], expected_results: [],
+      intent_steps: [{ id: "s1", action: "custom", text: "步骤一" }],
+    };
+    const wrapper = mount(CaseEditDrawer, {
+      props: { item: baseItem }, global: { stubs: { teleport: true } },
+    });
+    try {
+      const titleInput = wrapper.get("input[data-autofocus]");
+      await titleInput.setValue("未保存的本地标题");
+
+      // Background refresh with same logical_case_id must not clobber dirty edits.
+      await wrapper.setProps({
+        item: { ...baseItem, title: "服务端刷新标题" },
+      });
+      expect((titleInput.element as HTMLInputElement).value).toBe("未保存的本地标题");
+
+      // Switching to a different logical_case_id re-hydrates the form.
+      await wrapper.setProps({
+        item: { ...baseItem, logical_case_id: "lc-2", case_key: "CASE-2", title: "另一条用例" },
+      });
+      expect((wrapper.get("input[data-autofocus]").element as HTMLInputElement).value).toBe("另一条用例");
+
+      // Closing (null) and reopening re-hydrates cleanly.
+      await wrapper.get("input[data-autofocus]").setValue("临时修改");
+      await wrapper.setProps({ item: null });
+      await wrapper.setProps({ item: { ...baseItem, logical_case_id: "lc-2", title: "重新打开后的标题" } });
+      expect((wrapper.get("input[data-autofocus]").element as HTMLInputElement).value).toBe("重新打开后的标题");
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

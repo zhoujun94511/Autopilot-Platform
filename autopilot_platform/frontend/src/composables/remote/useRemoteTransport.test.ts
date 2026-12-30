@@ -191,4 +191,67 @@ describe("connectRemoteTransport", () => {
     );
     expect(url.startsWith("ws://127.0.0.1:5173/")).toBe(true);
   });
+
+  it("ignores stale socket close events after a newer socket is active (FE-M8)", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    const states: string[] = [];
+    const transport = connectRemoteTransport(session(), {
+      onMessage: () => undefined,
+      onState: (s) => states.push(s),
+    });
+
+    const first = FakeWebSocket.instances[0];
+    // Simulate ready timeout closing first socket and scheduling reconnect
+    vi.advanceTimersByTime(8000);
+    expect(states).toContain("fallback");
+
+    // Reconnect creates second socket and becomes ready
+    vi.advanceTimersByTime(500);
+    expect(FakeWebSocket.instances.length).toBe(2);
+    const second = FakeWebSocket.instances[1];
+    second.openNow();
+    second.emitMessage({ channel: "event", name: "transport.ready", payload: {} });
+    expect(transport.mode).toBe("ws");
+
+    const statesBeforeStaleClose = states.length;
+    // Late close event from the old first socket must NOT affect the active second socket
+    first.close();
+    expect(transport.mode).toBe("ws");
+    expect(states.length).toBe(statesBeforeStaleClose);
+    expect(
+      transport.send({ channel: "signaling", type: "event", name: "ping", payload: {} }),
+    ).toBe(true);
+  });
+
+  it("refreshes access token via getAccessToken on reconnect (FE-M8)", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    let tokenSeq = 0;
+    const getAccessToken = vi.fn(async () => `refreshed-tok-${++tokenSeq}`);
+
+    connectRemoteTransport(session({ access_token: "stale-tok" }), {
+      onMessage: () => undefined,
+      getAccessToken,
+    });
+
+    const first = FakeWebSocket.instances[0];
+    first.openNow();
+    await Promise.resolve();
+    expect(JSON.parse(first.sent[0])).toMatchObject({
+      type: "auth",
+      access_token: "refreshed-tok-1",
+    });
+
+    first.close();
+    vi.advanceTimersByTime(500);
+    const second = FakeWebSocket.instances[1];
+    second.openNow();
+    await Promise.resolve();
+    expect(JSON.parse(second.sent[0])).toMatchObject({
+      type: "auth",
+      access_token: "refreshed-tok-2",
+    });
+    expect(getAccessToken).toHaveBeenCalledTimes(2);
+  });
 });

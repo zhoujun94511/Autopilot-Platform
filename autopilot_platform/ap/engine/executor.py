@@ -79,6 +79,19 @@ def _resolve_default_step_timeout_ms() -> int:
         return DEFAULT_STEP_TIMEOUT_MS
 
 
+DEFAULT_MAX_CYCLE_TIMES = 100_000
+
+
+def _max_cycle_times() -> int:
+    raw = (os.getenv("AP_MAX_CYCLE_TIMES") or "").strip()
+    if not raw:
+        return DEFAULT_MAX_CYCLE_TIMES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_CYCLE_TIMES
+
+
 @dataclass
 class StepResult:
     keyword_id: str
@@ -116,6 +129,17 @@ class StepResult:
     attribution: str = ""              # product_bug | env_issue | inner_agent_bug | tooling_gap | uncertain
     expected_result: str = ""
     attribution_label: str = ""
+
+
+def _json_rows(data: Any, path: str) -> list[dict]:
+    """校验 JSONArray 数据池：顶层必须是 list，且每行是 dict。"""
+    if not isinstance(data, list):
+        raise ValueError(f"JSON 数据源必须是对象数组，实际为 {type(data).__name__}: {path}")
+    for i, r in enumerate(data):
+        if not isinstance(r, dict):
+            raise ValueError(
+                f"JSON 数据源第 {i + 1} 行必须是对象，实际为 {type(r).__name__}: {path}")
+    return [dict(r) for r in data]
 
 
 @dataclass
@@ -430,7 +454,7 @@ class Executor:
             if src_type == "JSONArray":
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                return [dict(r) for r in data]
+                return _json_rows(data, path)
             return _read_table(path)
         # 定次循环
         n_raw = (self.ctx.resolve(start.param("cycle_times") or "")
@@ -439,6 +463,11 @@ class Executor:
             n = int(float(str(n_raw)))
         except (TypeError, ValueError):
             n = 1
+        cap = _max_cycle_times()
+        if n > cap:
+            raise ValueError(
+                f"循环次数 {n} 超过上限 {cap}（可通过环境变量 AP_MAX_CYCLE_TIMES 调整）"
+            )
         return [None] * max(n, 0)
 
     def _run_node(self, node, result: RunResult) -> None:
@@ -463,28 +492,21 @@ class Executor:
         source, _private = _parse_datatable(spec)
         if not source or source.upper() == "NONE":
             return None
-        from ..runtime.paths import assert_contained_path
+        from ..runtime.paths import resolve_keyword_file
 
         raw_path = str(self.ctx.resolve(source) or source)
         proj_dir = str(self.ctx.get_var("__project_path__", "") or "")
-        path = raw_path
-        if not os.path.isabs(path):
-            base = (proj_dir
-                    or (self._case_dir_stack[-1] if self._case_dir_stack else os.getcwd()))
-            cand = os.path.normpath(os.path.join(str(base), path))
-            assert_contained_path(cand, raw_path=raw_path, project_dir=proj_dir or str(base))
-            if os.path.exists(cand):
-                path = cand
-            else:
-                path = cand
-        else:
-            assert_contained_path(path, raw_path=raw_path, project_dir=proj_dir)
+        base = (
+            proj_dir
+            or (self._case_dir_stack[-1] if self._case_dir_stack else os.getcwd())
+        )
+        path = resolve_keyword_file(raw_path, proj_dir or str(base))
         if not os.path.exists(path):
             raise FileNotFoundError(f"数据源文件未找到: {path}")
         if path.lower().endswith((".json",)):
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return [dict(r) for r in data]
+            return _json_rows(data, path)
         return _read_table(path)
 
     def _run_stepset(self, node: StepSet, result: RunResult) -> None:
@@ -593,11 +615,16 @@ class Executor:
         base = self._case_dir_stack[-1] if self._case_dir_stack else os.getcwd()
         proj_dir = str(self.ctx.get_var("__project_path__", "") or "")
         raw_rel = str(self.ctx.resolve(node.relative_path) or node.relative_path)
-        path = os.path.normpath(os.path.join(base, raw_rel))
         try:
-            from ..runtime.paths import assert_contained_path
+            from ..runtime.paths import resolve_keyword_file
 
-            assert_contained_path(path, raw_path=raw_rel, project_dir=proj_dir or str(base))
+            if os.path.isabs(raw_rel):
+                path = resolve_keyword_file(raw_rel, proj_dir or str(base))
+            elif proj_dir:
+                cand = os.path.normpath(os.path.join(base, raw_rel))
+                path = resolve_keyword_file(os.path.relpath(cand, proj_dir), proj_dir)
+            else:
+                path = resolve_keyword_file(raw_rel, str(base))
         except ValueError as exc:
             result.results.append(
                 StepResult(node.relative_path, node.comment, "FAIL",
@@ -1014,6 +1041,8 @@ class Executor:
         """FAIL 后另采 after 并按需落盘 before；禁止用 after 回填 before。"""
         pre_b64, pre_path = self._pre_action_shot
         pre_png = self._pre_action_png
+        if not pre_b64 and pre_png:
+            pre_b64 = base64.b64encode(pre_png).decode("ascii")
         post_b64, post_path, dom_path = self._capture_evidence(
             result,
             step=step,
@@ -1022,7 +1051,7 @@ class Executor:
             capture_dom=True,
             write_disk=True,
         )
-        if pre_b64 and not pre_path:
+        if (pre_png or pre_b64) and not pre_path:
             pre_path = self._write_pre_action_png(
                 pre_png or base64.b64decode(pre_b64),
                 result=result,
@@ -1131,8 +1160,16 @@ class Executor:
         if not sid and step is not None:
             sid = str(getattr(step, "keyword_id", "") or "step")
         safe_sid = "".join(c if c.isalnum() or c in "-_." else "_" for c in sid)[:64] or "step"
-        stamp = time.strftime("%Y%m%dT%H%M%S")
-        return proj_path / "reports" / "evidence" / safe_case / f"{safe_sid}_{stamp}"
+        now = time.time()
+        stamp = f"{time.strftime('%Y%m%dT%H%M%S', time.localtime(now))}_{int((now % 1) * 1000):03d}"
+        base_dir = proj_path / "reports" / "evidence" / safe_case
+        candidate = base_dir / f"{safe_sid}_{stamp}"
+        if candidate.exists():
+            seq = 1
+            while (base_dir / f"{safe_sid}_{stamp}_{seq}").exists():
+                seq += 1
+            candidate = base_dir / f"{safe_sid}_{stamp}_{seq}"
+        return candidate
 
     def _capture_screenshot(self) -> str:
         """尽力抓当前设备/浏览器截图 → base64 PNG（供报告内嵌）；无 driver/失败返回空串。"""
@@ -1182,11 +1219,13 @@ class Executor:
         if not png:
             return "", "", ""
 
-        b64 = base64.b64encode(png).decode("ascii")
         if not write_disk:
             if filename == "screenshot_before.png":
                 self._pre_action_png = png
-            return b64, "", ""
+                return "", "", ""
+            return base64.b64encode(png).decode("ascii"), "", ""
+
+        b64 = base64.b64encode(png).decode("ascii")
 
         project = str(ctx.get_var("__project_path__") or "").strip()
         if not project:

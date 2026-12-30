@@ -185,6 +185,10 @@ def notify_job_event(
             )
             return
         except (*_BEST_EFFORT_ERRS, SQLAlchemyError) as exc:
+            try:
+                db.rollback()
+            except (*_BEST_EFFORT_ERRS, SQLAlchemyError):
+                pass
             logger.warning("webhook outbox enqueue failed: %s", exc)
 
     enqueued_via_outbox = False
@@ -197,18 +201,25 @@ def notify_job_event(
         factory = session_factory()
         if factory is not None:
             with factory() as sess:
-                resolved_org = _resolve_project_org_id(sess, project_id, org_id)
-                enqueue_webhook_deliveries(
-                    sess,
-                    event=event,
-                    payload=payload,
-                    job_id=job_id,
-                    project_id=project_id,
-                    org_id=resolved_org,
-                    extra_url=url,
-                    extra_secret=webhook_secret(),
-                )
-                enqueued_via_outbox = True
+                try:
+                    resolved_org = _resolve_project_org_id(sess, project_id, org_id)
+                    enqueue_webhook_deliveries(
+                        sess,
+                        event=event,
+                        payload=payload,
+                        job_id=job_id,
+                        project_id=project_id,
+                        org_id=resolved_org,
+                        extra_url=url,
+                        extra_secret=webhook_secret(),
+                    )
+                    enqueued_via_outbox = True
+                except (*_BEST_EFFORT_ERRS, SQLAlchemyError):
+                    try:
+                        sess.rollback()
+                    except (*_BEST_EFFORT_ERRS, SQLAlchemyError):
+                        pass
+                    raise
     except (*_BEST_EFFORT_ERRS, SQLAlchemyError) as exc:
         logger.debug("webhook outbox background enqueue skipped: %s", exc)
 

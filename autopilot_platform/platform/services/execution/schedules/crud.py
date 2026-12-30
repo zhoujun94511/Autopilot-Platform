@@ -5,6 +5,7 @@ from __future__ import annotations
 from ....core import api_messages as msg
 
 from datetime import timedelta
+import logging
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -13,18 +14,23 @@ from sqlalchemy.orm import Session
 from autopilot_platform.core.schemas import JobCreate, ScheduleCreate, ScheduleOut, ScheduleUpdate
 from autopilot_platform.core.job_platforms import apply_deviceless_run_target, is_deviceless_platform
 
-from ....auth import AuthContext, is_platform_admin
+from ....auth import AuthContext, is_platform_admin, runner_scope_allows_project
 from autopilot_platform.core.constants import JobStatus
 from autopilot_platform.core.schemas import normalize_web_engine
 from autopilot_platform.core.webhook_security import validate_webhook_url
-from ....core.list_page import slice_page
 from ....core.models import AppBuildRow, ArtifactRow, DeviceRow, JobRow, ProjectRow, ScheduleRow, UserRow, utcnow, db_get, new_id
 from ....core.settings import assert_raw_project_dir_allowed
 from ....tenancy.projects import assert_can_access_project, assert_can_write_project
-from ....authz.acl import assert_can_access_resource, filter_resources_by_acl
+from ....authz.acl import (
+    assert_can_access_resource,
+    resource_visibility_clause,
+    runner_scope_project_clause,
+)
 from ..jobs.creation import create_job
 from ...shared.mappers import app_build_fields
 from ...shared.pagination import paginate
+
+logger = logging.getLogger(__name__)
 
 _FIRE_ERRS = (
     OSError,
@@ -245,21 +251,44 @@ def list_schedules(
         )
     size = max(1, min(200, int(page_size)))
     pg = max(1, int(page))
+    scoped_principal = auth.kind != "user" and not is_platform_admin(auth)
+    runner_org = org_id or (getattr(auth, "token_org_id", "") or "").strip()
+    runner_projects = tuple(getattr(auth, "project_ids", ()) or ())
+    tok_proj = (getattr(auth, "token_project_id", "") or "").strip()
+    if tok_proj:
+        runner_projects = (*runner_projects, tok_proj)
+    if scoped_principal and not runner_org and not runner_projects:
+        # Runner/API token without org/project scope must not enumerate tenants.
+        return [], 0
     if pid:
         assert_can_access_project(db, auth, pid)
+        if scoped_principal and not runner_scope_allows_project(
+            db, org_id=runner_org, project_ids=runner_projects, job_project_id=pid
+        ):
+            return [], 0
         q = q.where(ScheduleRow.project_id == pid)
         rows, total = paginate(db, q, page=pg, page_size=size)
         return [schedule_to_out(r) for r in rows], total
-    rows = list(db.scalars(q).all())
-    rows = filter_resources_by_acl(
-        db,
-        auth,
-        rows,
-        resource_type="schedule",
-        owner_attr="created_by",
-    )
-    filtered = [schedule_to_out(r) for r in rows]
-    return slice_page(filtered, page=pg, page_size=size)
+    if scoped_principal:
+        scope_clause = runner_scope_project_clause(
+            ScheduleRow.project_id,
+            org_id=runner_org,
+            project_ids=runner_projects,
+        )
+        if scope_clause is not None:
+            q = q.where(scope_clause)
+    else:
+        vis = resource_visibility_clause(
+            db,
+            auth,
+            resource_type="schedule",
+            id_col=ScheduleRow.id,
+            project_id_col=ScheduleRow.project_id,
+        )
+        if vis is not None:
+            q = q.where(vis)
+    rows, total = paginate(db, q, page=pg, page_size=size)
+    return [schedule_to_out(r) for r in rows], total
 
 
 def get_schedule(db: Session, schedule_id: str, auth: AuthContext) -> ScheduleOut:
@@ -618,6 +647,23 @@ def tick_due_schedules(db: Session, *, now=None) -> list[str]:
                 continue
             jid = _fire_once(db, row)
             job_ids.append(jid)
+        except PermissionError as exc:
+            db.rollback()
+            logger.warning(
+                "Disabling schedule %s because creator lost permission: %s",
+                schedule_id,
+                exc,
+            )
+            db.execute(
+                update(ScheduleRow)
+                .where(
+                    ScheduleRow.id == schedule_id,
+                    ScheduleRow.enabled.is_(True),
+                    ScheduleRow.next_run_at <= now,
+                )
+                .values(enabled=False, next_run_at=None, updated_at=utcnow())
+            )
+            db.commit()
         except _FIRE_ERRS:
             db.rollback()
             db.execute(

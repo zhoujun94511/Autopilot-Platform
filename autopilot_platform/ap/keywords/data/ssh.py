@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -35,6 +36,33 @@ def ssh_allow_unknown_host_env() -> bool:
     return _truthy(os.environ.get("AUTOPILOT_SSH_ALLOW_UNKNOWN_HOST", "0"))
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+    return v if v > 0 else default
+
+
+def _to_timeout(raw: Any, env: str, default: float) -> float:
+    if raw not in (None, ""):
+        try:
+            v = float(raw)
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    return _env_float(env, default)
+
+
+def _close_quiet(obj: Any) -> None:
+    # noinspection PyBroadException
+    try:
+        obj.close()
+    except Exception:
+        pass
+
+
 def default_ssh_factory(
     ip: str,
     port: int,
@@ -43,6 +71,7 @@ def default_ssh_factory(
     *,
     allow_unknown_host: bool = False,
     known_hosts: str = "",
+    timeout: float = 15.0,
 ):
     with python_dependency("SSH 连接", "paramiko", "paramiko"):
         import paramiko
@@ -70,7 +99,10 @@ def default_ssh_factory(
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
     try:
-        client.connect(ip, port=port, username=user, password=passwd or None)
+        client.connect(
+            ip, port=port, username=user, password=passwd or None,
+            timeout=timeout, banner_timeout=timeout, auth_timeout=timeout,
+        )
     except paramiko.BadHostKeyException as exc:
         raise KeywordError(
             f"SSH 主机密钥与 known_hosts 不符（可能遭篡改）：{ip}:{port}。"
@@ -107,6 +139,7 @@ def _open_client(
     *,
     allow_unknown_host: bool,
     known_hosts: str,
+    timeout: float = 15.0,
 ) -> Any:
     factory = _factory(ctx)
     try:
@@ -117,6 +150,7 @@ def _open_client(
             passwd,
             allow_unknown_host=allow_unknown_host,
             known_hosts=known_hosts,
+            timeout=timeout,
         )
     except TypeError:
         # 测试注入的 4 参 factory（lambda ip,port,user,pwd）
@@ -135,10 +169,12 @@ def connect_ssh(
     passwd="",
     allow_unknown_host="0",
     known_hosts="",
+    timeout="",
     **_kw,
 ) -> None:
     allow = _truthy(allow_unknown_host)
-    _manager(ctx)[alias or ""] = _open_client(
+    mgr = _manager(ctx)
+    new_client = _open_client(
         ctx,
         IP,
         int(port or "22"),
@@ -146,7 +182,12 @@ def connect_ssh(
         passwd,
         allow_unknown_host=allow,
         known_hosts=str(known_hosts or "").strip(),
+        timeout=_to_timeout(timeout, "AP_SSH_CONNECT_TIMEOUT", 15.0),
     )
+    old = mgr.pop(alias or "", None)
+    if old is not None:
+        _close_quiet(old)  # 重开同别名：先关旧连接
+    mgr[alias or ""] = new_client
 
 
 def _client(ctx: ExecutionContext, alias: str):
@@ -156,22 +197,70 @@ def _client(ctx: ExecutionContext, alias: str):
     return c
 
 
-def _run(client, cmd: str) -> str:
-    stdin, stdout, stderr = client.exec_command(cmd)
-    out = stdout.read()
-    return out.decode("utf-8", "replace") if isinstance(out, (bytes, bytearray)) else str(out)
+def _text(raw: Any) -> str:
+    return raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+
+def _run(client, cmd: str, *, timeout: float = 60.0, ctx: Any = None,
+         ignore_exit_code: bool = False) -> str:
+    """执行命令，返回 stdout；非零退出码（除非 ignore）抛 KeywordError 并附 stderr。
+
+    等待期间轮询引擎取消检查点；超时 / 取消会关闭通道。
+    """
+    _stdin, stdout, stderr = client.exec_command(cmd, timeout=timeout)
+    chan = getattr(stdout, "channel", None)
+    out_parts: list = []
+    err_parts: list = []
+    if chan is not None and hasattr(chan, "exit_status_ready") and hasattr(chan, "recv_ready"):
+        from ...engine.interrupt import flow_checkpoint
+
+        deadline = time.monotonic() + timeout
+        while True:
+            drained = False
+            while chan.recv_ready():
+                out_parts.append(chan.recv(65536))
+                drained = True
+            while chan.recv_stderr_ready():
+                err_parts.append(chan.recv_stderr(65536))
+                drained = True
+            if chan.exit_status_ready() and not drained:
+                break
+            if ctx is not None and flow_checkpoint(ctx):
+                _close_quiet(chan)
+                raise KeywordError(f"SSH 命令已取消：{cmd}")
+            if time.monotonic() > deadline:
+                _close_quiet(chan)
+                raise KeywordError(f"SSH 命令执行超时（{timeout:g}s）：{cmd}")
+            if not drained:
+                time.sleep(0.05)
+        code = chan.recv_exit_status()
+        out = b"".join(out_parts)
+        err = b"".join(err_parts)
+    else:
+        out = stdout.read()
+        err = stderr.read() if stderr is not None else b""
+        code = chan.recv_exit_status() if chan is not None else 0
+    if code != 0 and not ignore_exit_code:
+        raise KeywordError(f"SSH 命令退出码 {code}：{cmd}\nstderr: {_text(err).strip()}")
+    return _text(out)
 
 
 @keyword("linux_ssh_runCmd_WithResult", name="执行命令(取结果)", category="Public",
          out_params=["result"], legacy_impl="SshKeyword:runCmdWithResult")
-def run_cmd_with_result(ctx: ExecutionContext, alias="", cmd="", result="", **_kw) -> dict:
-    return {result: _run(_client(ctx, alias), cmd)}
+def run_cmd_with_result(ctx: ExecutionContext, alias="", cmd="", result="",
+                        timeout="", ignore_exit_code="0", **_kw) -> dict:
+    return {result: _run(_client(ctx, alias), cmd,
+                         timeout=_to_timeout(timeout, "AP_SSH_CMD_TIMEOUT", 60.0), ctx=ctx,
+                         ignore_exit_code=_truthy(ignore_exit_code))}
 
 
 @keyword("linux_ssh_runCmd_WithoutResult", name="执行命令(不取结果)", category="Public",
          legacy_impl="SshKeyword:runCmdWithoutResult")
-def run_cmd_without_result(ctx: ExecutionContext, alias="", cmd="", **_kw) -> None:
-    _run(_client(ctx, alias), cmd)
+def run_cmd_without_result(ctx: ExecutionContext, alias="", cmd="",
+                           timeout="", ignore_exit_code="0", **_kw) -> None:
+    _run(_client(ctx, alias), cmd,
+         timeout=_to_timeout(timeout, "AP_SSH_CMD_TIMEOUT", 60.0), ctx=ctx,
+         ignore_exit_code=_truthy(ignore_exit_code))
 
 
 @keyword("linux_ssh_close", name="关闭SSH", category="Public",

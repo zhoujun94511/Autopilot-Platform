@@ -110,7 +110,7 @@ def retrieve_knowledge_context(
     fp = _project_fingerprint(db, pid)
     total_cnt, confirmed_cnt = fp[0], fp[1]
     if total_cnt == 0 or (confirmed_only and confirmed_cnt == 0):
-        return RagResult(engine="vector_v2").to_dict()
+        return RagResult(engine="vector_v2", embedder=embedder_name).to_dict()
 
     all_rows: list[KnowledgeItemRow] | None = None
     rows: list[KnowledgeItemRow] | None = None
@@ -130,7 +130,7 @@ def retrieve_knowledge_context(
                 else all_rows
             )
             if not rows:
-                return RagResult(engine="vector_v2").to_dict()
+                return RagResult(engine="vector_v2", embedder=embedder_name).to_dict()
             rows_by_id = {str(r.id): r for r in rows}
             ensure_index_vectors(pid, all_rows, embedder)
             mark_index_fresh(pid, fingerprint=fp, embedder=embedder, db_key=db_key)
@@ -195,7 +195,12 @@ def retrieve_knowledge_context(
         hits = [h for h in hits if float(h.score) >= thr]
 
     context = build_context_text(hits, rows_by_id)
-    return RagResult(context_text=context, hits=hits, engine=engine).to_dict()
+    return RagResult(
+        context_text=context,
+        hits=hits,
+        engine=engine,
+        embedder=embedder_name,
+    ).to_dict()
 
 
 def retrieve_for_generation(

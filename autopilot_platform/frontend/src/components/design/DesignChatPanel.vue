@@ -113,14 +113,57 @@ const {
   activeSession,
 });
 
+/** 流式发送的取消 / 过期保护 */
+let sendGen = 0;
+let sendAbort: AbortController | null = null;
+let streamSessionId = "";
+let loadReq = 0;
+
+function isAbortError(e: unknown) {
+  return Boolean(e && typeof e === "object" && (e as any).name === "AbortError");
+}
+
+function abortStream() {
+  sendGen++;
+  loadReq++;
+  const ac = sendAbort;
+  sendAbort = null;
+  streamSessionId = "";
+  if (ac) ac.abort();
+  sending.value = false;
+  streamingText.value = "";
+  streamMode.value = "";
+}
+
+function beginSend() {
+  sendGen++;
+  const ac = new AbortController();
+  sendAbort = ac;
+  return { gen: sendGen, ac };
+}
+
+function onStopStream() {
+  if (!sending.value) return;
+  abortStream();
+  const id = activeSessionId.value;
+  if (id) void loadMessages(id, { clearStreaming: true });
+}
+
 watch(activeSessionId, async (id) => {
+  if (id !== streamSessionId) abortStream();
   activeSession.value = sessions.value.find((s) => s.id === id) || null;
   if (!id) {
+    loadReq++;
     messages.value = [];
     void loadStarterSuggestions();
     return;
   }
+  if (sending.value && id === streamSessionId) return;
   await loadMessages(id);
+});
+
+watch(open, (v) => {
+  if (!v) abortStream();
 });
 
 watch(open, (v) => {
@@ -135,6 +178,7 @@ watch(open, (v) => {
 watch(
   () => filterProjectId.value,
   () => {
+    abortStream();
     if (!open.value) return;
     activeSessionId.value = "";
     messages.value = [];
@@ -191,6 +235,7 @@ async function toggleOpen(source: "topbar" | "fab" = "topbar") {
 }
 
 function closeDock() {
+  abortStream();
   open.value = false;
   minimized.value = false;
   void nextTick(() =>
@@ -258,6 +303,7 @@ async function ensureSession(): Promise<string | null> {
   try {
     const s = await createChatSession({ project_id: projectId, title: "新对话" });
     await loadSessions();
+    streamSessionId = s.id;
     activeSessionId.value = s.id;
     return s.id;
   } catch (e: unknown) {
@@ -266,18 +312,34 @@ async function ensureSession(): Promise<string | null> {
   }
 }
 
-async function loadMessages(sessionId: string) {
+async function loadMessages(
+  sessionId: string,
+  opts: { clearStreaming?: boolean } = {},
+) {
+  const reqId = ++loadReq;
+  const clearStreaming = opts.clearStreaming ?? !sending.value;
   try {
-    messages.value = await listChatMessages(sessionId);
-    streamingText.value = "";
+    const list = await listChatMessages(sessionId);
+    if (reqId !== loadReq || sessionId !== activeSessionId.value) return;
+    messages.value = list;
+    if (clearStreaming) streamingText.value = "";
     await scrollToBottom();
   } catch (e: any) {
+    if (reqId !== loadReq || sessionId !== activeSessionId.value) return;
     setError(e);
   }
 }
 
+function scheduleScrollToBottom() {
+  messagesPanel.value?.scrollToBottom(false);
+}
+
 async function scrollToBottom() {
   await nextTick();
+  if (messagesPanel.value?.scrollToBottom) {
+    messagesPanel.value.scrollToBottom(true);
+    return;
+  }
   const el = messagesPanel.value?.rootEl ?? null;
   if (el) el.scrollTop = el.scrollHeight;
 }
@@ -542,14 +604,18 @@ async function onSend(retryText?: string) {
   streamingText.value = "";
   streamMode.value = "";
   lastFailedText.value = text;
+  const { gen, ac } = beginSend();
   pendingAction.value = null;
   composerHint.value = "";
 
   const sessionId = await ensureSession();
+  if (gen !== sendGen) return;
   if (!sessionId) {
     sending.value = false;
+    sendAbort = null;
     return;
   }
+  streamSessionId = sessionId;
 
   const userMsg: ChatMessage = {
     id: `tmp-${Date.now()}`,
@@ -574,6 +640,7 @@ async function onSend(retryText?: string) {
       let gotSuggestions: string[] = [];
       let gotAction = false;
       await streamChatMessage(body, async (ev) => {
+        if (gen !== sendGen) return;
         streamStarted = true;
         if (ev.type === "action" || ev.status === "needs_confirmation") {
           gotAction = applyPendingAction(ev);
@@ -588,13 +655,14 @@ async function onSend(retryText?: string) {
           } else if (ev.content) {
             streamingText.value += ev.content;
           }
-          await scrollToBottom();
+          scheduleScrollToBottom();
         } else if (ev.type === "end") {
           if (typeof ev.full_response === "string") {
             streamingText.value = ev.full_response;
           } else if (ev.content && !streamingText.value) {
             streamingText.value = ev.content;
           }
+          messagesPanel.value?.flushStreamingText?.();
           await scrollToBottom();
           if (Array.isArray(ev.suggestions)) {
             gotSuggestions = ev.suggestions;
@@ -605,13 +673,14 @@ async function onSend(retryText?: string) {
           (err as any).retryable = ev.retryable;
           throw err;
         }
-      });
+      }, ac.signal);
+      if (gen !== sendGen) return;
       if (gotAction) {
         lastFailedText.value = "";
         return;
       }
       if (gotSuggestions.length) suggestions.value = gotSuggestions;
-      await loadMessages(activeSessionId.value);
+      await loadMessages(activeSessionId.value, { clearStreaming: true });
       await loadSessions();
       lastFailedText.value = "";
     } catch (streamError) {
@@ -620,7 +689,9 @@ async function onSend(retryText?: string) {
         streamError instanceof ApiHttpError &&
         [404, 405, 501].includes(streamError.status);
       if (!endpointUnsupported) throw streamError;
+      if (gen !== sendGen || ac.signal.aborted) return;
       const out = await sendChatMessage(body);
+      if (gen !== sendGen) return;
       if (applyPendingAction(out)) {
         lastFailedText.value = "";
         return;
@@ -628,7 +699,8 @@ async function onSend(retryText?: string) {
       if (out.user_message) {
         messages.value = messages.value.filter((m) => m.id !== userMsg.id);
       }
-      await loadMessages(activeSessionId.value);
+      await loadMessages(activeSessionId.value, { clearStreaming: true });
+      if (gen !== sendGen) return;
       await loadSessions();
       if (Array.isArray(out.suggestions) && out.suggestions.length) {
         suggestions.value = out.suggestions;
@@ -639,12 +711,18 @@ async function onSend(retryText?: string) {
       lastFailedText.value = "";
     }
   } catch (e: any) {
-    setError(e);
-    await loadMessages(activeSessionId.value);
+    if (gen === sendGen && !isAbortError(e)) {
+      setError(e);
+      await loadMessages(activeSessionId.value, { clearStreaming: true });
+    }
   } finally {
-    streamingText.value = "";
-    streamMode.value = "";
-    sending.value = false;
+    if (gen === sendGen) {
+      streamingText.value = "";
+      streamMode.value = "";
+      sending.value = false;
+      sendAbort = null;
+      streamSessionId = "";
+    }
     await scrollToBottom();
   }
 }
@@ -664,6 +742,7 @@ async function onSendEphemeral(text: string, isRetry: boolean) {
   streamingText.value = "";
   streamMode.value = "";
   lastFailedText.value = text;
+  const { gen, ac } = beginSend();
   composerHint.value = "";
 
   const history = buildEphemeralHistory(text);
@@ -690,6 +769,7 @@ async function onSendEphemeral(text: string, isRetry: boolean) {
     let finalText = "";
     try {
       await streamEphemeralChat(body, async (ev) => {
+        if (gen !== sendGen) return;
         streamStarted = true;
         if (ev.stream_mode === "token" || ev.stream_mode === "buffered") {
           streamMode.value = ev.stream_mode;
@@ -700,7 +780,7 @@ async function onSendEphemeral(text: string, isRetry: boolean) {
           } else if (ev.content) {
             streamingText.value += ev.content;
           }
-          await scrollToBottom();
+          scheduleScrollToBottom();
         } else if (ev.type === "end") {
           finalText = ev.full_response || streamingText.value || ev.content || "";
           if (typeof ev.full_response === "string") {
@@ -708,6 +788,7 @@ async function onSendEphemeral(text: string, isRetry: boolean) {
           } else if (ev.content && !streamingText.value) {
             streamingText.value = ev.content;
           }
+          messagesPanel.value?.flushStreamingText?.();
           await scrollToBottom();
           if (Array.isArray(ev.suggestions)) gotSuggestions = ev.suggestions;
         }
@@ -716,18 +797,22 @@ async function onSendEphemeral(text: string, isRetry: boolean) {
           (err as any).retryable = ev.retryable;
           throw err;
         }
-      });
+      }, ac.signal);
+      if (gen !== sendGen) return;
     } catch (streamError) {
       const endpointUnsupported =
         !streamStarted &&
         streamError instanceof ApiHttpError &&
         [404, 405, 501].includes(streamError.status);
       if (!endpointUnsupported) throw streamError;
+      if (gen !== sendGen || ac.signal.aborted) return;
       const out = await sendEphemeralChat(body);
+      if (gen !== sendGen) return;
       finalText = out.response || "";
       if (Array.isArray(out.suggestions)) gotSuggestions = out.suggestions;
       if (!finalText) throw new Error("未收到助手回复");
     }
+    if (gen !== sendGen) return;
     if (!finalText && streamingText.value) finalText = streamingText.value;
     if (!finalText) throw new Error("未收到助手回复");
     messages.value = [
@@ -743,11 +828,15 @@ async function onSendEphemeral(text: string, isRetry: boolean) {
     if (gotSuggestions.length) suggestions.value = gotSuggestions;
     lastFailedText.value = "";
   } catch (e: any) {
-    setError(e);
+    if (gen === sendGen && !isAbortError(e)) setError(e);
   } finally {
-    streamingText.value = "";
-    streamMode.value = "";
-    sending.value = false;
+    if (gen === sendGen) {
+      streamingText.value = "";
+      streamMode.value = "";
+      sending.value = false;
+      sendAbort = null;
+      streamSessionId = "";
+    }
     await scrollToBottom();
   }
 }
@@ -764,6 +853,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  abortStream();
   document.removeEventListener("keydown", onKeydown);
   window.removeEventListener("resize", onResize);
 });
@@ -1021,6 +1111,13 @@ onUnmounted(() => {
             :can-pick-starter="canDraft"
             @starter="applySuggestion"
           />
+
+          <div
+            v-if="sending"
+            style="display: flex; justify-content: flex-end; padding: 0 12px 6px"
+          >
+            <button type="button" class="small" @click="onStopStream">停止</button>
+          </div>
 
           <DesignChatComposer
             v-model="inputText"

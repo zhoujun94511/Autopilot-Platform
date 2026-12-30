@@ -198,11 +198,13 @@ it("discards a report preview after changing workspace", async () => {
   const pending = deferred<Response>();
   const request = vi.spyOn(Api, "sessionFetch").mockImplementation(() => pending.promise);
   const loading = Actions.onViewReport("job-1");
+  State.logJobId.value = "job-1";
   filterOrgId.value = "new-workspace";
   pending.resolve(new Response("report"));
   await loading;
   expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);
   expect(State.reportView.value).toBeNull();
+  expect(State.logJobId.value).toBeNull();
 });
 
 it("discards stale Runner provisioning feedback after a session ends", async () => {
@@ -269,4 +271,36 @@ it.each([
   expect(entries.value).toEqual([]);
   expect(form.entry_paths).toEqual([]);
   expect(loading.value).toBe(false);
+});
+
+it("preserves last-good runners, devices, and managed runner data on transient poll errors (FE-M7)", async () => {
+  enterSession("operator");
+  const goodRunner = { runner_id: "r-1", online: true } as Api.Runner;
+  const goodDevice = { id: "d-1", udid: "U-1", platform: "android", runner_id: "r-1", state: "online" } as Api.Device;
+  const goodBoard = {
+    summary: { online: 1, busy: 0, free: 1, by_platform: {}, by_runner: {} },
+  };
+  const goodManaged = { enabled: true, running: true, runner_id: "managed-local" } as Api.ManagedRunnerStatus;
+
+  State.runners.value = [goodRunner];
+  State.devices.value = [goodDevice];
+  State.dispatchDevices.value = [goodDevice];
+  State.deviceBoard.value = goodBoard;
+  State.managedRunner.value = goodManaged;
+
+  vi.spyOn(Api, "api").mockRejectedValue(new Error("network timeout"));
+
+  await Actions.refreshRunners();
+  expect(State.runners.value).toEqual([goodRunner]);
+  expect(State.runnersRefreshError.value).toContain("network timeout");
+
+  await Actions.refreshDevicesData();
+  expect(State.devices.value).toEqual([goodDevice]);
+  expect(State.dispatchDevices.value).toEqual([goodDevice]);
+  expect(State.deviceBoard.value).toEqual(goodBoard);
+  expect(State.devicesRefreshError.value).toContain("network timeout");
+
+  await Actions.refreshManagedRunner();
+  expect(State.managedRunner.value).toEqual(goodManaged);
+  expect(State.managedRunnerRefreshError.value).toContain("network timeout");
 });

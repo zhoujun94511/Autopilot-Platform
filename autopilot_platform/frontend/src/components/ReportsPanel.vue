@@ -2,7 +2,15 @@
 defineOptions({ name: "ReportsPanel" });
 
 import { computed, onBeforeUnmount, onDeactivated, ref, watch } from "vue";
-import { api, apiErrorMessage, sessionFetch, type Report } from "../api";
+import {
+  api,
+  apiErrorMessage,
+  getAuthSessionVersion,
+  sessionFetch,
+  triageJobFailure,
+  type FailureTriageResult,
+  type Report,
+} from "../api";
 import { listReportsPage, OPS_LIST_PAGE_SIZE } from "../api/opsLists";
 import { storeToRefs } from "pinia";
 import { useProjectsStore } from "../stores/projectsStore";
@@ -33,6 +41,68 @@ const {
 
 const activeTool = ref<"quality" | "compare" | null>(null);
 const comparePending = ref(false);
+const triageLoading = ref<Record<string, boolean>>({});
+const triageResults = ref<Record<string, FailureTriageResult>>({});
+const triageErrors = ref<Record<string, string>>({});
+const triageControllers = new Map<string, AbortController>();
+
+function abortAllTriage() {
+  for (const ctrl of triageControllers.values()) {
+    ctrl.abort();
+  }
+  triageControllers.clear();
+  triageLoading.value = {};
+}
+
+async function runTriage(jobId: string) {
+  if (!jobId || triageLoading.value[jobId]) return;
+  const scopeVer = workspaceScopeVersion.value;
+  const authVer = getAuthSessionVersion();
+  const controller = new AbortController();
+  triageControllers.set(jobId, controller);
+  triageLoading.value = { ...triageLoading.value, [jobId]: true };
+  const nextErr = { ...triageErrors.value };
+  delete nextErr[jobId];
+  triageErrors.value = nextErr;
+  try {
+    const res = await triageJobFailure(jobId, true, controller.signal);
+    if (
+      controller.signal.aborted ||
+      workspaceScopeVersion.value !== scopeVer ||
+      getAuthSessionVersion() !== authVer
+    ) {
+      return;
+    }
+    triageResults.value = { ...triageResults.value, [jobId]: res };
+  } catch (e: unknown) {
+    if (
+      controller.signal.aborted ||
+      workspaceScopeVersion.value !== scopeVer ||
+      getAuthSessionVersion() !== authVer
+    ) {
+      return;
+    }
+    triageErrors.value = { ...triageErrors.value, [jobId]: apiErrorMessage(e) };
+  } finally {
+    if (triageControllers.get(jobId) === controller) {
+      triageControllers.delete(jobId);
+    }
+    if (jobId in triageLoading.value) {
+      const nextLoad = { ...triageLoading.value };
+      delete nextLoad[jobId];
+      triageLoading.value = nextLoad;
+    }
+  }
+}
+
+function dismissTriage(jobId: string) {
+  const nextRes = { ...triageResults.value };
+  delete nextRes[jobId];
+  triageResults.value = nextRes;
+  const nextErr = { ...triageErrors.value };
+  delete nextErr[jobId];
+  triageErrors.value = nextErr;
+}
 
 const hasFilters = computed(() => Boolean(
   reportFilter.value.app_build_id || reportFilter.value.artifact_id || reportFilter.value.platform,
@@ -98,7 +168,12 @@ async function runComparison(event: Event) {
   }
 }
 
-watch(workspaceScopeVersion, () => { activeTool.value = null; }, { flush: "sync" });
+watch(workspaceScopeVersion, () => {
+  activeTool.value = null;
+  abortAllTriage();
+  triageResults.value = {};
+  triageErrors.value = {};
+}, { flush: "sync" });
 onDeactivated(() => { activeTool.value = null; });
 
 type EvidenceAtt = {
@@ -240,9 +315,15 @@ async function loadEvidence(jobId: string) {
     }
     evidenceSteps.value = steps;
 
-    const listed = await api<{ files?: { path?: string; kind?: string }[] }>(
-      `/api/v1/jobs/${jobId}/evidence`, { signal },
-    );
+    let listed: { files?: { path?: string; kind?: string }[] } | null = null;
+    let listedErr: unknown = null;
+    try {
+      listed = await api<{ files?: { path?: string; kind?: string }[] }>(
+        `/api/v1/jobs/${jobId}/evidence`, { signal },
+      );
+    } catch (e: unknown) {
+      listedErr = e;
+    }
     if (signal.aborted) return;
     const known = new Set(
       atts.map((a) => String(a.path || "").replace(/\\/g, "/").replace(/^.*?(?:reports\/)?evidence\//, "")),
@@ -267,7 +348,7 @@ async function loadEvidence(jobId: string) {
     evidenceFiles.value = files;
 
     if (!evidenceAtts.value.length && !steps.length && !files.length) {
-      evidenceError.value = "该任务暂无步骤证据。";
+      evidenceError.value = listedErr ? apiErrorMessage(listedErr) : "该任务暂无步骤证据。";
     }
   } catch (e: unknown) {
     if (!signal.aborted) evidenceError.value = apiErrorMessage(e);
@@ -290,7 +371,10 @@ function closeEvidence() {
 
 watch(workspaceScopeVersion, closeEvidence, { flush: "sync" });
 onDeactivated(closeEvidence);
-onBeforeUnmount(closeEvidence);
+onBeforeUnmount(() => {
+  closeEvidence();
+  abortAllTriage();
+});
 
 const VERDICT_LABEL: Record<string, string> = {
   improved: "改善",
@@ -315,14 +399,17 @@ function caseRows(list: Record<string, any>[] | undefined, limit = 20) {
 }
 
 function formatDuration(ms: number) {
-  if (isNaN(ms) || ms === null) return "-";
-  const seconds = Math.floor((ms / 1000) % 60);
-  const minutes = Math.floor((ms / (1000 * 60)) % 60);
-  const hours = Math.floor((ms / (1000 * 60 * 60)) % 24);
+  if (ms === null || ms === undefined || Number.isNaN(ms)) return "-";
+  const sign = ms < 0 ? "-" : "";
+  const abs = Math.abs(ms);
+  const totalSeconds = Math.floor(abs / 1000);
+  const seconds = totalSeconds % 60;
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const hours = Math.floor(totalSeconds / 3600);
   const hDisplay = hours > 0 ? `${hours}h ` : "";
   const mDisplay = minutes > 0 ? `${minutes}m ` : "";
   const sDisplay = seconds > 0 ? `${seconds}s` : "0s";
-  return `${hDisplay}${mDisplay}${sDisplay}`;
+  return `${sign}${hDisplay}${mDisplay}${sDisplay}`;
 }
 
 function reportLabel(r: {
@@ -463,34 +550,104 @@ function appLabel(r: {
               </div>
             </td>
           </tr>
-          <tr v-for="(report, index) in items" :key="report.job_id || index">
-            <td>
-              <button
-                v-if="report.job_id"
-                type="button"
-                class="linkish task-link"
-                :title="report.job_id"
-                @click="exec.onViewReport(report.job_id)"
-              >{{ report.job_name || report.job_id.slice(0, 8) }}</button>
-              <span v-else>{{ report.job_name || "—" }}</span>
-              <span v-if="report.summary" class="report-summary" :title="report.summary">{{ report.summary }}</span>
-            </td>
-            <td>{{ appLabel(report) }}</td>
-            <td :title="report.artifact_id || ''">
-              {{ report.artifact_name || (report.artifact_id ? report.artifact_id.slice(0, 8) + "…" : "—") }}
-            </td>
-            <td class="mono number-cell">{{ report.passed }}</td>
-            <td class="mono number-cell" :class="{ 'text-error': report.failed > 0 }">{{ report.failed }}</td>
-            <td class="mono number-cell">{{ report.total }}</td>
-            <td class="mono nowrap">{{ formatDuration(report.duration_ms) }}</td>
-            <td>
-              <div v-if="report.job_id" class="row-actions">
-                <button type="button" class="linkish small" @click="loadEvidence(report.job_id)">证据</button>
-                <button type="button" class="linkish small" @click="openCompare(report.job_id)">对比</button>
-              </div>
-              <span v-else>—</span>
-            </td>
-          </tr>
+          <template v-for="(report, index) in items" :key="report.job_id || index">
+            <tr>
+              <td>
+                <button
+                  v-if="report.job_id"
+                  type="button"
+                  class="linkish task-link"
+                  :title="report.job_id"
+                  @click="exec.onViewReport(report.job_id)"
+                >{{ report.job_name || report.job_id.slice(0, 8) }}</button>
+                <span v-else>{{ report.job_name || "—" }}</span>
+                <span v-if="report.summary" class="report-summary" :title="report.summary">{{ report.summary }}</span>
+              </td>
+              <td>{{ appLabel(report) }}</td>
+              <td :title="report.artifact_id || ''">
+                {{ report.artifact_name || (report.artifact_id ? report.artifact_id.slice(0, 8) + "…" : "—") }}
+              </td>
+              <td class="mono number-cell">{{ report.passed }}</td>
+              <td class="mono number-cell" :class="{ 'text-error': report.failed > 0 }">{{ report.failed }}</td>
+              <td class="mono number-cell">{{ report.total }}</td>
+              <td class="mono nowrap">{{ formatDuration(report.duration_ms) }}</td>
+              <td>
+                <div v-if="report.job_id" class="row-actions">
+                  <button
+                    v-if="report.failed > 0"
+                    type="button"
+                    class="linkish small"
+                    :disabled="Boolean(triageLoading[report.job_id])"
+                    @click="runTriage(report.job_id)"
+                  >{{ triageLoading[report.job_id] ? "归因中…" : "AI 归因" }}</button>
+                  <button type="button" class="linkish small" @click="loadEvidence(report.job_id)">证据</button>
+                  <button type="button" class="linkish small" @click="openCompare(report.job_id)">对比</button>
+                </div>
+                <span v-else>—</span>
+              </td>
+            </tr>
+            <tr
+              v-if="report.job_id && (triageResults[report.job_id] || triageErrors[report.job_id])"
+              class="triage-row"
+            >
+              <td colspan="8">
+                <div v-if="triageErrors[report.job_id]" class="triage-card triage-card-err" role="alert">
+                  <span>AI 归因失败：{{ triageErrors[report.job_id] }}</span>
+                  <button type="button" class="linkish small" @click="dismissTriage(report.job_id)">关闭</button>
+                </div>
+                <div v-else-if="triageResults[report.job_id]" class="triage-card">
+                  <div class="triage-head">
+                    <span class="triage-badge">{{ triageResults[report.job_id].category_label }}</span>
+                    <span class="triage-meta">
+                      置信度 {{ Math.round(triageResults[report.job_id].confidence * 100) }}%
+                      · {{ triageResults[report.job_id].used_llm ? "AI 增强" : "规则归因" }}
+                    </span>
+                    <button
+                      type="button"
+                      class="linkish small triage-close"
+                      @click="dismissTriage(report.job_id)"
+                    >收起</button>
+                  </div>
+                  <div class="triage-body">
+                    <div><strong>摘要：</strong>{{ triageResults[report.job_id].summary }}</div>
+                    <div><strong>根因：</strong>{{ triageResults[report.job_id].root_cause }}</div>
+                    <div><strong>建议：</strong>{{ triageResults[report.job_id].suggested_fix }}</div>
+                    <div
+                      v-if="triageResults[report.job_id].affected_steps?.length"
+                      class="triage-section"
+                    >
+                      <strong>受影响步骤：</strong>
+                      <ul class="triage-steps">
+                        <li
+                          v-for="(step, idx) in triageResults[report.job_id].affected_steps.slice(0, 3)"
+                          :key="idx"
+                        >
+                          <span class="mono">{{ step.case_name || "—" }}</span>
+                          <template v-if="step.step_name"> / {{ step.step_name }}</template>
+                          <code v-if="step.keyword_id" class="triage-kw">{{ step.keyword_id }}</code>
+                          <span v-if="step.error" class="triage-step-err">{{ step.error }}</span>
+                        </li>
+                      </ul>
+                    </div>
+                    <div
+                      v-if="triageResults[report.job_id].evidence?.length"
+                      class="triage-section"
+                    >
+                      <strong>关键证据：</strong>
+                      <div class="triage-evidence">
+                        <span
+                          v-for="(ev, idx) in triageResults[report.job_id].evidence"
+                          :key="idx"
+                          class="triage-ev-tag"
+                          :title="ev"
+                        >{{ ev }}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          </template>
         </tbody>
       </table>
     </div>
@@ -809,6 +966,103 @@ function appLabel(r: {
 
 .nowrap {
   white-space: nowrap;
+}
+
+.triage-row td {
+  padding-top: 0;
+  border-top: none;
+}
+
+.triage-card {
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  font-size: 0.82rem;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.triage-card-err {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--danger-soft-fg);
+}
+
+.triage-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.triage-badge {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  font-weight: 600;
+  font-size: 0.76rem;
+}
+
+.triage-meta {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.triage-close {
+  margin-left: auto;
+}
+
+.triage-body {
+  display: grid;
+  gap: 0.2rem;
+  line-height: 1.45;
+}
+
+.triage-section {
+  margin-top: 0.2rem;
+}
+
+.triage-steps {
+  margin: 0.2rem 0 0;
+  padding-left: 1.1rem;
+  display: grid;
+  gap: 0.15rem;
+}
+
+.triage-kw {
+  margin-left: 0.35rem;
+  padding: 0.05rem 0.3rem;
+  border-radius: 3px;
+  border: 1px solid var(--line-soft);
+  font-size: 0.74rem;
+}
+
+.triage-step-err {
+  margin-left: 0.35rem;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.triage-evidence {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.2rem;
+}
+
+.triage-ev-tag {
+  display: inline-block;
+  max-width: 28rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  border: 1px solid var(--line-soft);
+  font-size: 0.74rem;
+  color: var(--muted);
 }
 
 .evidence-img {

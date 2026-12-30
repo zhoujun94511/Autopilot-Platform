@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -15,6 +16,9 @@ from ..core import api_messages as msg
 from ..core.models import RefreshTokenRow, UserRow, db_get, new_id
 from ..core.security import create_access_token
 from ..core.settings import access_token_minutes, refresh_token_days
+
+
+logger = logging.getLogger(__name__)
 
 
 def _utcnow() -> datetime:
@@ -64,12 +68,54 @@ def issue_session(db: Session, user: UserRow) -> TokenOut:
     )
 
 
+def _revoke_family(db: Session, row: RefreshTokenRow) -> int:
+    """Revoke the replaced_by chain after ``row`` and every other active token of the user.
+
+    There is no family id column, so all still-active refresh tokens of the user are
+    revoked (superset of the chain). Best effort audit; never masks the auth error.
+    """
+    user_id = str(row.user_id)
+    seen: set[str] = {str(row.id)}
+    next_id = row.replaced_by
+    while next_id and str(next_id) not in seen:
+        seen.add(str(next_id))
+        nxt = db.get(RefreshTokenRow, next_id)
+        if nxt is None:
+            break
+        if not nxt.revoked:
+            nxt.revoked = True
+            db.add(nxt)
+        next_id = nxt.replaced_by
+    db.flush()
+    count = revoke_all_refresh_tokens(db, user_id)
+    db.commit()
+    logger.warning("refresh token reuse detected user_id=%s; family revoked (%d active)", user_id, count)
+    try:
+        from ..ops.audit import write_audit
+
+        write_audit(
+            db,
+            action="auth.refresh_reuse_detected",
+            actor=user_id,
+            actor_kind="user",
+            resource_type="refresh_token",
+            resource_id=str(row.id),
+            detail=f"rotated refresh token replayed; revoked {count} active tokens",
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("failed to write refresh reuse audit")
+    return count
+
+
 def _get_valid_row(db: Session, raw: str) -> RefreshTokenRow:
     th = hash_refresh_token(raw)
     row = db.scalars(select(RefreshTokenRow).where(RefreshTokenRow.token_hash == th)).first()
     if row is None:
         raise PermissionError(msg.AUTH_REFRESH_INVALID)
     if row.revoked:
+        if row.replaced_by:
+            # A rotated token was replayed: treat as theft and kill the whole family.
+            _revoke_family(db, row)
         raise PermissionError(msg.AUTH_REFRESH_REVOKED)
     exp = row.expires_at
     if exp is not None:

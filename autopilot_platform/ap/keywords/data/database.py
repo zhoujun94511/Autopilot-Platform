@@ -24,10 +24,19 @@ class _SqliteConn:
         self.conn.row_factory = sqlite3.Row
 
     def query(self, sql: str) -> list[dict]:
-        cur = self.conn.execute(sql)
-        rows = [dict(r) for r in cur.fetchall()]
-        cur.close()
+        try:
+            cur = self.conn.execute(sql)
+            rows = [dict(r) for r in cur.fetchall()]
+            cur.close()
+        except Exception:
+            self.conn.rollback()
+            raise
+        # 结束隐式事务，让后续轮询看到外部连接的新提交
+        self.conn.rollback()
         return rows
+
+    def execute_script(self, sql: str) -> None:
+        self.conn.executescript(sql)
 
     def execute(self, sql: str) -> None:
         self.conn.execute(sql)
@@ -53,13 +62,31 @@ class _SqlAlchemyConn:
         self._text = text
 
     def query(self, sql: str) -> list[dict]:
-        result = self.conn.execute(self._text(sql))
-        # noinspection PyProtectedMember
-        return [dict(r._mapping) for r in result]
+        try:
+            result = self.conn.execute(self._text(sql))
+            # noinspection PyProtectedMember
+            rows = [dict(r._mapping) for r in result]
+        except Exception:
+            self.conn.rollback()
+            raise
+        self.conn.rollback()  # 结束读事务，避免长期持锁/快照陈旧
+        return rows
+
+    def execute_script(self, sql: str) -> None:
+        try:
+            self.conn.execute(self._text(sql))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def execute(self, sql: str) -> None:
-        self.conn.execute(self._text(sql))
-        self.conn.commit()
+        try:
+            self.conn.execute(self._text(sql))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def close(self) -> None:
         try:
@@ -90,7 +117,15 @@ def database_open(ctx: ExecutionContext, alias="", type="sqlite", url="",
         conn: Any = _SqliteConn(db_url)
     else:
         conn = _SqlAlchemyConn(url, username, password)
-    _manager(ctx)[alias or ""] = conn
+    mgr = _manager(ctx)
+    old = mgr.pop(alias or "", None)
+    if old is not None:
+        # noinspection PyBroadException
+        try:
+            old.close()  # 重开同别名：先关旧连接（尽力而为）
+        except Exception:
+            pass
+    mgr[alias or ""] = conn
 
 
 def _conn(ctx: ExecutionContext, alias: str):
@@ -204,7 +239,9 @@ def database_non_query_from_file(ctx: ExecutionContext, alias="", path="", **_kw
     full = resolve_keyword_file(str(path or ""), proj)
     with open(full, "r", encoding="utf-8") as f:
         sql = f.read()
-    _conn(ctx, alias).execute(sql)
+    conn = _conn(ctx, alias)
+    script = getattr(conn, "execute_script", None)
+    (script or conn.execute)(sql)
 
 
 @keyword("database_executeNoneQueSQL_HIVE", name="执行非查询SQL(Hive)", category="Public",

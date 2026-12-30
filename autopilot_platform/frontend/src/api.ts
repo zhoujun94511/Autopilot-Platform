@@ -1,4 +1,17 @@
 import { apiPath } from "./api/bootstrap";
+import {
+  AES_HEADER_ACCEPT,
+  AES_HEADER_ENCRYPTED,
+  AES_HEADER_KEY_ID,
+  AES_VERSION,
+  clearAesSession,
+  decryptJsonEnvelope,
+  encryptJsonBody,
+  ensureAesSession,
+  hasActiveAesSession,
+  isAesSkipPath,
+  shouldEncryptPath,
+} from "./utils/aesTransport";
 
 const JWT_KEY = "mc_jwt";
 const REFRESH_KEY = "mc_refresh";
@@ -83,14 +96,41 @@ export function apiErrorMessage(err: unknown): string {
 /** @deprecated 使用 apiErrorMessage */
 export const loginErrorMessage = apiErrorMessage;
 
-async function readApiError(res: Response): Promise<ApiHttpError> {
+function isAesAutoEnabled(): boolean {
+  return !import.meta.env?.VITEST && import.meta.env?.MODE !== "test";
+}
+
+function isEncryptedHeader(headers: Headers): boolean {
+  const val = (headers.get(AES_HEADER_ENCRYPTED) || "").trim().toLowerCase();
+  return val === "1" || val === "true" || val === AES_VERSION;
+}
+
+async function readResponseText(res: Response, fallbackKeyId?: string): Promise<string> {
+  const text = await res.text();
+  if (!text) return "";
+  if (isEncryptedHeader(res.headers)) {
+    const respKeyId = (res.headers.get(AES_HEADER_KEY_ID) || fallbackKeyId || "").trim();
+    if (respKeyId) {
+      return decryptJsonEnvelope(text, respKeyId);
+    }
+  }
+  return text;
+}
+
+async function readApiError(res: Response, fallbackKeyId?: string): Promise<ApiHttpError> {
   let message = "请求失败，请重试。";
   let code = "";
   let errorType = "";
   let traceId = "";
   let details: unknown;
   try {
-    const j = await res.json();
+    let j: Record<string, unknown> | null = null;
+    if (isEncryptedHeader(res.headers)) {
+      const decrypted = await readResponseText(res, fallbackKeyId);
+      if (decrypted) j = JSON.parse(decrypted) as Record<string, unknown>;
+    } else {
+      j = (await res.json()) as Record<string, unknown>;
+    }
     if (j && typeof j === "object") {
       if (typeof j.message === "string" && j.message.trim()) {
         message = j.message;
@@ -353,26 +393,62 @@ export async function tryRefreshSession(): Promise<boolean> {
   let p!: Promise<boolean>;
   p = (async () => {
     try {
-      const res = await fetch(resolveApiPath("/auth/refresh"), {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: rt || "" }),
-        signal: controller.signal,
-      });
-      // 登录已换新票：丢弃这次结果，勿清新会话、勿用旧 refresh 覆盖
-      if (epoch !== refreshEpoch) {
-        const cur = loadJwt();
-        return Boolean(cur) && !accessTokenNeedsRefresh(cur);
+      const refreshUrl = resolveApiPath("/auth/refresh");
+      const rawBody = JSON.stringify({ refresh_token: rt || "" });
+      let res: Response | null = null;
+      let usedAesKeyId = "";
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const headers = new Headers({ "Content-Type": "application/json" });
+        let body = rawBody;
+        usedAesKeyId = "";
+        if (isAesAutoEnabled() || hasActiveAesSession()) {
+          const session = await ensureAesSession("", attempt > 0 ? { force: true } : undefined);
+          if (epoch !== refreshEpoch || controller.signal.aborted) {
+            const cur = loadJwt();
+            return Boolean(cur) && !accessTokenNeedsRefresh(cur);
+          }
+          if (session && shouldEncryptPath(refreshUrl, session.policy)) {
+            body = await encryptJsonBody(rawBody, session);
+            headers.set(AES_HEADER_ENCRYPTED, "1");
+            headers.set(AES_HEADER_ACCEPT, "1");
+            headers.set(AES_HEADER_KEY_ID, session.keyId);
+            usedAesKeyId = session.keyId;
+          }
+        }
+        res = await fetch(refreshUrl, {
+          method: "POST",
+          credentials: "include",
+          headers,
+          body,
+          signal: controller.signal,
+        });
+        // 登录已换新票：丢弃这次结果，勿清新会话、勿用旧 refresh 覆盖
+        if (epoch !== refreshEpoch) {
+          const cur = loadJwt();
+          return Boolean(cur) && !accessTokenNeedsRefresh(cur);
+        }
+        if (res.status === 400 && attempt === 0) {
+          const err = await readApiError(res, usedAesKeyId);
+          if (
+            (err.code === "AES_INVALID_KEY" || err.code === "AES_ENCRYPTION_REQUIRED") &&
+            epoch === refreshEpoch &&
+            !controller.signal.aborted
+          ) {
+            continue;
+          }
+          return false;
+        }
+        break;
       }
-      if (!res.ok) {
-        if ((res.status === 401 || res.status === 403) &&
+      if (!res || !res.ok) {
+        if (res && (res.status === 401 || res.status === 403) &&
             epoch === refreshEpoch && (rt ? loadRefresh() === rt : true)) {
           clearSession();
         }
         return false;
       }
-      const out = (await res.json()) as TokenPair;
+      const text = await readResponseText(res, usedAesKeyId);
+      const out = (text ? JSON.parse(text) : null) as TokenPair | null;
       if (!out?.access_token) {
         if (epoch === refreshEpoch && (rt ? loadRefresh() === rt : true)) {
           clearSession();
@@ -480,6 +556,7 @@ export async function api<T>(
     allowRunnerToken?: boolean;
     useOrgContext?: boolean;
     _retried?: boolean;
+    _aesRetried?: boolean;
   } = {},
 ): Promise<T> {
   const authVersion = getAuthSessionVersion();
@@ -515,7 +592,40 @@ export async function api<T>(
   if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const res = await fetch(resolveApiPath(path), { ...options, headers });
+  const resolvedUrl = resolveApiPath(path);
+  const method = (options.method || "GET").toUpperCase();
+  const isMutating = method === "POST" || method === "PUT" || method === "PATCH";
+  const isJsonBody = typeof options.body === "string";
+  const isBodylessMutating = isMutating && options.body === undefined;
+  const isReadOrDelete = method === "GET" || method === "DELETE";
+  const skipAes = isAesSkipPath(resolvedUrl);
+
+  let requestBody = options.body;
+  let usedAesKeyId = "";
+  if (!skipAes && (isAesAutoEnabled() || hasActiveAesSession())) {
+    const session = await ensureAesSession("");
+    if (session && shouldEncryptPath(resolvedUrl, session.policy)) {
+      if (isMutating && isJsonBody) {
+        requestBody = await encryptJsonBody(options.body as string, session);
+        headers.set("Content-Type", "application/json");
+        headers.set(AES_HEADER_ENCRYPTED, "1");
+        headers.set(AES_HEADER_ACCEPT, "1");
+        headers.set(AES_HEADER_KEY_ID, session.keyId);
+        usedAesKeyId = session.keyId;
+      } else if (isBodylessMutating) {
+        headers.set(AES_HEADER_ENCRYPTED, "1");
+        headers.set(AES_HEADER_ACCEPT, "1");
+        headers.set(AES_HEADER_KEY_ID, session.keyId);
+        usedAesKeyId = session.keyId;
+      } else if (isReadOrDelete) {
+        headers.set(AES_HEADER_ACCEPT, "1");
+        headers.set(AES_HEADER_KEY_ID, session.keyId);
+        usedAesKeyId = session.keyId;
+      }
+    }
+  }
+
+  const res = await fetch(resolvedUrl, { ...options, body: requestBody, headers });
   if (
     res.status === 401 &&
     !options._retried &&
@@ -532,10 +642,24 @@ export async function api<T>(
     }
   }
   if (!res.ok) {
-    throw await readApiError(res);
+    const err = await readApiError(res, usedAesKeyId);
+    if (
+      res.status === 400 &&
+      !options._aesRetried &&
+      !skipAes &&
+      sameContext() &&
+      !options.signal?.aborted &&
+      (err.code === "AES_INVALID_KEY" || err.code === "AES_ENCRYPTION_REQUIRED")
+    ) {
+      await ensureAesSession("", { force: true });
+      if (sameContext() && !options.signal?.aborted) {
+        return api<T>(path, { ...options, _aesRetried: true });
+      }
+    }
+    throw err;
   }
   if (res.status === 204) return null as T;
-  const text = await res.text();
+  const text = await readResponseText(res, usedAesKeyId);
   if (!text || text === "null") return null as T;
   return JSON.parse(text) as T;
 }
@@ -550,45 +674,59 @@ export async function login(username: string, password: string): Promise<TokenPa
   return out;
 }
 
-/** 登录接口不带鉴权头。 */
-export async function postIdeHandoffConsume(code: string): Promise<TokenPair> {
-  if (logoutInFlight) await logoutInFlight;
+async function postAuthJson<T>(path: string, payload: unknown, aesRetried = false): Promise<T> {
+  const resolvedUrl = resolveApiPath(path);
+  const headers = new Headers({ "Content-Type": "application/json" });
+  let body = JSON.stringify(payload);
+  let usedAesKeyId = "";
+  if (isAesAutoEnabled() || hasActiveAesSession()) {
+    const session = await ensureAesSession("");
+    if (session && shouldEncryptPath(resolvedUrl, session.policy)) {
+      body = await encryptJsonBody(body, session);
+      headers.set(AES_HEADER_ENCRYPTED, "1");
+      headers.set(AES_HEADER_ACCEPT, "1");
+      headers.set(AES_HEADER_KEY_ID, session.keyId);
+      usedAesKeyId = session.keyId;
+    }
+  }
   let res: Response;
   try {
-    res = await fetch(resolveApiPath("/auth/ide-handoff/consume"), {
+    res = await fetch(resolvedUrl, {
       method: "POST",
       credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code }),
+      headers,
+      body,
     });
   } catch (e) {
     throw e instanceof TypeError ? e : new TypeError(String(e));
   }
   if (!res.ok) {
-    throw await readApiError(res);
+    const err = await readApiError(res, usedAesKeyId);
+    if (
+      res.status === 400 &&
+      !aesRetried &&
+      (err.code === "AES_INVALID_KEY" || err.code === "AES_ENCRYPTION_REQUIRED")
+    ) {
+      await ensureAesSession("", { force: true });
+      return postAuthJson<T>(path, payload, true);
+    }
+    throw err;
   }
-  const out = (await res.json()) as TokenPair;
+  const text = await readResponseText(res, usedAesKeyId);
+  return JSON.parse(text) as T;
+}
+
+/** 登录接口不带鉴权头。 */
+export async function postIdeHandoffConsume(code: string): Promise<TokenPair> {
+  if (logoutInFlight) await logoutInFlight;
+  const out = await postAuthJson<TokenPair>("/auth/ide-handoff/consume", { code });
   noteRefreshCookieActive();
   return out;
 }
 
 export async function postLogin(username: string, password: string): Promise<TokenPair> {
   if (logoutInFlight) await logoutInFlight;
-  let res: Response;
-  try {
-    res = await fetch(resolveApiPath("/auth/login"), {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password }),
-    });
-  } catch (e) {
-    throw e instanceof TypeError ? e : new TypeError(String(e));
-  }
-  if (!res.ok) {
-    throw await readApiError(res);
-  }
-  const out = (await res.json()) as TokenPair;
+  const out = await postAuthJson<TokenPair>("/auth/login", { username, password });
   // 服务端已 Set-Cookie；Console 不再持久化 refresh（AUD-2026-02-C）
   noteRefreshCookieActive();
   return out;
@@ -760,6 +898,37 @@ export type Report = {
   platform?: string;
 };
 
+export type FailureTriageStep = {
+  case_name: string;
+  step_name: string;
+  keyword_id: string;
+  error: string;
+};
+
+export type FailureTriageResult = {
+  job_id: string;
+  category: string;
+  category_label: string;
+  confidence: number;
+  summary: string;
+  root_cause: string;
+  suggested_fix: string;
+  affected_steps: FailureTriageStep[];
+  used_llm: boolean;
+  evidence: string[];
+};
+
+export async function triageJobFailure(
+  jobId: string,
+  useLlm = true,
+  signal?: AbortSignal,
+): Promise<FailureTriageResult> {
+  return api<FailureTriageResult>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/triage?use_llm=${useLlm}`,
+    { method: "POST", signal },
+  );
+}
+
 export type Artifact = {
   id: string;
   name: string;
@@ -802,3 +971,36 @@ export type AuditLog = {
   detail: string;
   created_at?: string | null;
 };
+
+export interface AesWhitelistConfig {
+  enabled: boolean;
+  algorithm: string;
+  version: string;
+  enforce_required: boolean;
+  whitelist_paths: string[];
+  encrypted_paths: string[];
+  immutable_whitelist_paths?: string[];
+  mandatory_encrypted_paths?: string[];
+}
+
+export interface AesWhitelistUpdatePayload {
+  enabled?: boolean;
+  enforce_required?: boolean;
+  whitelist_paths?: string[];
+  encrypted_paths?: string[];
+}
+
+export async function getAesWhitelist(): Promise<AesWhitelistConfig> {
+  return api<AesWhitelistConfig>("/api/v1/security/aes-whitelist");
+}
+
+export async function updateAesWhitelist(
+  payload: AesWhitelistUpdatePayload,
+): Promise<AesWhitelistConfig> {
+  const updated = await api<AesWhitelistConfig>("/api/v1/security/aes-whitelist", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+  clearAesSession();
+  return updated;
+}

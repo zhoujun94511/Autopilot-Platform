@@ -374,8 +374,7 @@ def list_app_builds(
     platform: str = "",
     auth: AuthContext | None = None,
 ) -> tuple[list[AppBuildOut], int]:
-    from ..authz.acl import can_access_resource
-    from ..core.list_page import slice_page
+    from ..authz.acl import resource_visibility_clause
     from ..services.shared.pagination import paginate
 
     pid = (project_id or "").strip()
@@ -391,23 +390,18 @@ def list_app_builds(
         stmt = stmt.where(AppBuildRow.platform == plat)
     size = max(1, min(200, int(page_size)))
     pg = max(1, int(page))
-    if auth is None or pid:
-        rows, total = paginate(db, stmt, page=pg, page_size=size)
-        return [app_build_to_out(r) for r in rows], total
-    rows = list(db.scalars(stmt).all())
-    filtered = [
-        app_build_to_out(r)
-        for r in rows
-        if can_access_resource(
+    if not pid and auth is not None:
+        vis = resource_visibility_clause(
             db,
             auth,
             resource_type="app_build",
-            resource_id=str(r.id),
-            project_id=str(r.project_id or ""),
-            owner_username=str(r.uploaded_by or ""),
+            id_col=AppBuildRow.id,
+            project_id_col=AppBuildRow.project_id,
         )
-    ]
-    return slice_page(filtered, page=pg, page_size=size)
+        if vis is not None:
+            stmt = stmt.where(vis)
+    rows, total = paginate(db, stmt, page=pg, page_size=size)
+    return [app_build_to_out(r) for r in rows], total
 
 
 def get_app_build(db: Session, build_id: str) -> AppBuildRow | None:
@@ -418,25 +412,48 @@ def _app_build_has_active_references(db: Session, build_id: str) -> bool:
     from autopilot_platform.core.constants import JobStatus
     from ..core.models import DeviceRow, JobRow, ScheduleRow
 
-    jobs = list(db.scalars(select(JobRow).where(JobRow.app_build_id == build_id)).all())
-    active = {
+    active = (
         JobStatus.PENDING.value,
         JobStatus.CLAIMED.value,
         JobStatus.RUNNING.value,
-    }
-    if any(job.status in active for job in jobs):
-        return True
-    cancelled_ids = [job.id for job in jobs if job.status == JobStatus.CANCELLED.value]
-    if cancelled_ids and db.scalars(
-        select(DeviceRow).where(DeviceRow.busy_job_id.in_(cancelled_ids))
-    ).first() is not None:
-        return True
-    return db.scalars(
-        select(ScheduleRow).where(
-            ScheduleRow.app_build_id == build_id,
-            ScheduleRow.enabled.is_(True),
+    )
+    has_active_job = db.scalar(
+        select(
+            select(JobRow.id)
+            .where(
+                JobRow.app_build_id == build_id,
+                JobRow.status.in_(active),
+            )
+            .exists()
         )
-    ).first() is not None
+    )
+    if has_active_job:
+        return True
+    has_busy_cancelled = db.scalar(
+        select(
+            select(DeviceRow.id)
+            .join(JobRow, DeviceRow.busy_job_id == JobRow.id)
+            .where(
+                JobRow.app_build_id == build_id,
+                JobRow.status == JobStatus.CANCELLED.value,
+            )
+            .exists()
+        )
+    )
+    if has_busy_cancelled:
+        return True
+    return bool(
+        db.scalar(
+            select(
+                select(ScheduleRow.id)
+                .where(
+                    ScheduleRow.app_build_id == build_id,
+                    ScheduleRow.enabled.is_(True),
+                )
+                .exists()
+            )
+        )
+    )
 
 
 def update_app_build(

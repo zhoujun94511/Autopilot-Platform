@@ -3,9 +3,14 @@ import { remoteDialogState } from "../useRemoteSession";
 
 export type RemoteCommandMessage = Record<string, unknown> & {
   t?: string;
+  type?: string;
   request_id?: string;
   name?: string;
 };
+
+function commandMessageType(message: RemoteCommandMessage): string {
+  return String(message.t || message.type || "");
+}
 
 /** 与后端 sessions._VIEWER_READONLY_COMMANDS 对齐。 */
 export const VIEWER_READONLY_COMMANDS = new Set([
@@ -111,11 +116,12 @@ export async function sendRemoteCommand(
   return sendRemoteCommandUntil(
     command,
     (message) => {
-      const type = String(message.t || "");
+      const type = commandMessageType(message);
       return !(
         type.endsWith(".progress") ||
         type.endsWith(".ready") ||
-        type.endsWith(".chunk")
+        type.endsWith(".chunk") ||
+        type.endsWith(".error")
       );
     },
     timeoutMs,
@@ -151,15 +157,17 @@ export async function sendRemoteCommandUntil(
     }, timeoutMs);
     const stop = subscribeRemoteCommands((message) => {
       if (String(message.request_id || "") !== requestId) return;
-      const type = String(message.t || "");
+      const type = commandMessageType(message);
       const isGenericError = type === "error";
       const isTypedError = type.endsWith(".error");
       // 通用 error 必须立刻结束等待：file.end 失败时 runner 回 t=error，
       // 若只认 file.done/file.error 会卡在 99% 直到超时。
+      // 带命名空间的 *.error（如 file.error / file.pull.error / command.error）
+      // 默认 reject，除非调用方在自定义 isTerminal 中显式接收它。
       if (!isGenericError && !isTypedError && !isTerminal(message)) return;
       cleanup();
       if (isGenericError || (isTypedError && !isTerminal(message))) {
-        reject(new Error(String(message.error || "远控命令失败")));
+        reject(new Error(String(message.error || message.message || "远控命令失败")));
         return;
       }
       resolve(message);

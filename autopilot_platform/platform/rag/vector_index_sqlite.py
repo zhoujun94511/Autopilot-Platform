@@ -26,6 +26,9 @@ _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.RLock] = {}
 _INITIALIZED_PATHS: set[str] = set()
 _FTS_AVAILABLE: dict[str, bool] = {}
+_SQLITE_VEC_LOCK = threading.Lock()
+_SQLITE_VEC_UNSET = object()
+_sqlite_vec_module: Any = _SQLITE_VEC_UNSET
 
 
 def _path_lock(path: Path) -> threading.RLock:
@@ -147,31 +150,51 @@ def escape_fts5_query(query: str) -> str:
     return q
 
 
+def _get_sqlite_vec_module() -> Any | None:
+    """Cache sqlite_vec package availability once per process."""
+    global _sqlite_vec_module
+    if _sqlite_vec_module is not _SQLITE_VEC_UNSET:
+        return _sqlite_vec_module
+    with _SQLITE_VEC_LOCK:
+        if _sqlite_vec_module is not _SQLITE_VEC_UNSET:
+            return _sqlite_vec_module
+        try:
+            import sqlite_vec
+        except ImportError:
+            _sqlite_vec_module = None
+        else:
+            _sqlite_vec_module = sqlite_vec
+        return _sqlite_vec_module
+
+
 def load_sqlite_vec(conn: sqlite3.Connection) -> bool:
     """尝试加载 sqlite-vec；成功返回 True（可调用 vec_distance_cosine）。"""
-    try:
-        conn.enable_load_extension(True)
-    except (AttributeError, sqlite3.Error):
-        return False
-
     path = (
         os.environ.get("AP_SQLITE_VEC_PATH")
         or os.environ.get("SQLITE_VEC_EXTENSION_PATH")
         or ""
     ).strip()
-    if path and os.path.isfile(path):
+    has_ext_path = bool(path and os.path.isfile(path))
+    vec_mod = _get_sqlite_vec_module()
+    if not has_ext_path and vec_mod is None:
+        return False
+
+    try:
+        conn.enable_load_extension(True)
+    except (AttributeError, sqlite3.Error):
+        return False
+
+    if has_ext_path:
         try:
             conn.load_extension(path)
         except (OSError, sqlite3.Error, AttributeError) as exc:
             logger.debug("load sqlite-vec path failed: %s", exc)
 
-    try:
-        import sqlite_vec
-
-        if hasattr(sqlite_vec, "load"):
-            sqlite_vec.load(conn)
-    except (ImportError, AttributeError, OSError, sqlite3.Error):
-        pass
+    if vec_mod is not None and hasattr(vec_mod, "load"):
+        try:
+            vec_mod.load(conn)
+        except (AttributeError, OSError, sqlite3.Error):
+            pass
 
     try:
         conn.execute("SELECT vec_version()").fetchone()
@@ -521,11 +544,24 @@ def rrf_score(
 
 
 def resolve_rerank_fn(rerank_fn: RerankFn | None = None) -> RerankFn | None:
-    """解析精排回调：优先显式入参，其次读取环境变量 ``AP_RAG_RERANKER=module:callable``。"""
+    """解析精排回调：优先显式入参，其次读取环境变量 ``AP_RAG_RERANKER``。
+
+    支持：
+    - ``none`` / ``off`` / ``0`` -> 禁用精排（返回 None）
+    - ``builtin`` 或留空 -> 使用内置零依赖词法交叉精排 ``builtin_lexical_rerank``
+    - ``module:callable`` -> 加载外部自定义精排函数
+    """
     if rerank_fn is not None:
         return rerank_fn
     spec = (os.environ.get("AP_RAG_RERANKER") or "").strip()
-    if not spec or ":" not in spec:
+    low = spec.lower()
+    if low in ("none", "off", "0", "false", "disabled"):
+        return None
+    if not spec or low == "builtin":
+        from .reranker import builtin_lexical_rerank
+
+        return builtin_lexical_rerank
+    if ":" not in spec:
         return None
     mod_name, attr_name = spec.split(":", 1)
     try:
@@ -621,13 +657,16 @@ def hybrid_search(
     pid = (project_id or "").strip() or "default"
     q_vec = [float(x) for x in query_vector]
     k = max(1, min(int(top_k), 50))
+    active_reranker = resolve_rerank_fn(rerank_fn)
+    pool_k = max(k * 3, 15) if active_reranker is not None else k
     has_cjk = bool(_CJK_RE.search(query or ""))
-    min_restrict_candidates = max(k * 3, 20)
+    min_restrict_candidates = max(pool_k * 3, 20)
     p = db_path()
     key = str(p.resolve())
 
     ranked: list[tuple[str, float, str, str]] | None = None
     py_rows: list[tuple[str, bytes, str, str]] = []
+    content_by_id: dict[str, str] = {}
     fts_ranks: dict[str, int] = {}
     engine = "vector_scan"
 
@@ -646,7 +685,7 @@ def hybrid_search(
 
             candidate_ids: list[str] | None = None
             if hybrid_enabled() and fts_ok and (query or "").strip():
-                cand_k = fts_candidate_k(k, query)
+                cand_k = fts_candidate_k(pool_k, query)
                 fts_q = escape_fts5_query(query)
                 try:
                     fts_rows = conn.execute(
@@ -677,7 +716,7 @@ def hybrid_search(
                     if candidate_ids is not None:
                         placeholders = ",".join("?" * len(candidate_ids))
                         sql = (
-                            "SELECT item_id, title, category, "
+                            "SELECT item_id, title, category, content, "
                             "vec_distance_cosine(embedding, ?) AS dist "
                             "FROM index_items "
                             f"WHERE project_id=? AND embedding IS NOT NULL AND item_id IN ({placeholders})"
@@ -685,7 +724,7 @@ def hybrid_search(
                         dist_rows = conn.execute(sql, [q_blob, pid, *candidate_ids]).fetchall()
                     else:
                         dist_rows = conn.execute(
-                            "SELECT item_id, title, category, "
+                            "SELECT item_id, title, category, content, "
                             "vec_distance_cosine(embedding, ?) AS dist "
                             "FROM index_items "
                             "WHERE project_id=? AND embedding IS NOT NULL",
@@ -698,6 +737,7 @@ def hybrid_search(
                             dist = row["dist"]
                             if dist is None:
                                 continue
+                            content_by_id[iid] = str(row["content"] or "")
                             cos_items.append(
                                 (
                                     iid,
@@ -709,7 +749,7 @@ def hybrid_search(
                         ranked = _fuse_candidates(
                             cos_items,
                             fts_ranks=fts_ranks,
-                            top_k=k,
+                            top_k=pool_k,
                             rrf_k=rrf_k,
                         )
                         engine = (
@@ -726,31 +766,34 @@ def hybrid_search(
                 if candidate_ids is not None:
                     placeholders = ",".join("?" * len(candidate_ids))
                     sql = (
-                        f"SELECT item_id, title, category, embedding FROM index_items "
+                        f"SELECT item_id, title, category, content, embedding FROM index_items "
                         f"WHERE project_id=? AND item_id IN ({placeholders})"
                     )
                     rows = conn.execute(sql, [pid, *candidate_ids]).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT item_id, title, category, embedding FROM index_items "
+                        "SELECT item_id, title, category, content, embedding FROM index_items "
                         "WHERE project_id=?",
                         (pid,),
                     ).fetchall()
-                py_rows = [
-                    (
-                        str(r["item_id"]),
-                        bytes(r["embedding"]) if r["embedding"] else b"",
-                        str(r["title"] or ""),
-                        str(r["category"] or ""),
+                py_rows = []
+                for r in rows:
+                    iid = str(r["item_id"])
+                    content_by_id[iid] = str(r["content"] or "")
+                    py_rows.append(
+                        (
+                            iid,
+                            bytes(r["embedding"]) if r["embedding"] else b"",
+                            str(r["title"] or ""),
+                            str(r["category"] or ""),
+                        )
                     )
-                    for r in rows
-                ]
         finally:
             conn.close()
 
     # Python 余弦精排在释放 SQLite 锁与连接之后执行
     if ranked is None:
-        ranked = _rank_python(py_rows, q_vec, top_k=k, fts_ranks=fts_ranks, rrf_k=rrf_k)
+        ranked = _rank_python(py_rows, q_vec, top_k=pool_k, fts_ranks=fts_ranks, rrf_k=rrf_k)
 
     hits: list[dict[str, Any]] = []
     for iid, score, title, category in ranked:
@@ -762,12 +805,14 @@ def hybrid_search(
                 "score": score,
                 "title": title,
                 "category": category,
+                "content": content_by_id.get(iid, ""),
             }
         )
 
-    active_reranker = resolve_rerank_fn(rerank_fn)
     if active_reranker is not None and hits:
         hits = list(active_reranker(query, hits))[:k]
         engine = f"{engine}+rerank"
+    else:
+        hits = hits[:k]
 
     return hits, engine

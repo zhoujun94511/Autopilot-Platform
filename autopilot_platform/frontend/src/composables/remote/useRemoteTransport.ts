@@ -5,6 +5,8 @@ import type { RemoteSessionInfo } from "../useRemoteSession";
 export type RemoteTransportHandlers = {
   onMessage: (message: Record<string, unknown>) => void | Promise<void>;
   onState?: (state: "connecting" | "open" | "fallback" | "closed") => void;
+  /** 可选：建连/重连时获取最新 access_token（同步或异步），避免复用已过期 token。 */
+  getAccessToken?: () => Promise<string | null> | string | null;
 };
 
 export type RemoteTransport = {
@@ -71,28 +73,65 @@ export function connectRemoteTransport(
       } catch {
         /* ignore */
       }
+      if (!closedByClient) {
+        scheduleReconnect();
+      }
     }
     mode = "http";
     fellBack = true;
     handlers.onState?.("fallback");
   }
 
+  function sendAuthFrame(sock: WebSocket, token: string | null | undefined) {
+    if (socket !== sock || closedByClient || sock.readyState !== WebSocket.OPEN) return;
+    const resolved = String(token || "").trim();
+    if (!resolved) {
+      markFallback("error");
+      try {
+        sock.close(4001, "missing access token");
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    sock.send(
+      JSON.stringify({
+        type: "auth",
+        access_token: resolved,
+      }),
+    );
+  }
+
   function bindSocket(sock: WebSocket) {
     clearReadyTimer();
     readyTimer = window.setTimeout(() => {
+      if (socket !== sock || closedByClient) return;
       if (!ready) markFallback("timeout");
     }, WS_READY_TIMEOUT_MS);
 
     sock.addEventListener("open", () => {
+      if (socket !== sock || closedByClient) return;
       sock.binaryType = "arraybuffer";
-      sock.send(
-        JSON.stringify({
-          type: "auth",
-          access_token: session.access_token,
-        }),
-      );
+      if (handlers.getAccessToken) {
+        try {
+          const maybeToken = handlers.getAccessToken();
+          if (maybeToken && typeof (maybeToken as Promise<string | null>).then === "function") {
+            void (maybeToken as Promise<string | null>)
+              .then((fresh) => sendAuthFrame(sock, fresh ?? session.access_token))
+              .catch(() => sendAuthFrame(sock, session.access_token));
+            return;
+          }
+          sendAuthFrame(sock, (maybeToken as string | null) ?? session.access_token);
+          return;
+        } catch {
+          sendAuthFrame(sock, session.access_token);
+          return;
+        }
+      }
+      sendAuthFrame(sock, session.access_token);
     });
     sock.addEventListener("message", (event) => {
+      if (socket !== sock || closedByClient) return;
       if (event.data instanceof ArrayBuffer) {
         void handlers.onMessage({
           channel: "media",
@@ -103,6 +142,7 @@ export function connectRemoteTransport(
       }
       if (typeof Blob !== "undefined" && event.data instanceof Blob) {
         void event.data.arrayBuffer().then((buf) => {
+          if (socket !== sock || closedByClient) return;
           void handlers.onMessage({
             channel: "media",
             name: "frame",
@@ -129,9 +169,8 @@ export function connectRemoteTransport(
       }
     });
     sock.addEventListener("close", () => {
-      if (socket === sock) {
-        socket = null;
-      }
+      if (socket !== sock) return;
+      socket = null;
       mode = "http";
       ready = false;
       clearReadyTimer();
@@ -141,6 +180,7 @@ export function connectRemoteTransport(
       }
     });
     sock.addEventListener("error", () => {
+      if (socket !== sock || closedByClient) return;
       markFallback("error");
     });
   }
@@ -162,12 +202,22 @@ export function connectRemoteTransport(
 
   function connectOnce() {
     if (closedByClient) return;
+    const prev = socket;
+    socket = null;
+    if (prev) {
+      try {
+        prev.close(1000, "replaced");
+      } catch {
+        /* ignore */
+      }
+    }
     try {
-      socket = new WebSocket(
+      const next = new WebSocket(
         remoteWebSocketUrl(session.transport.websocket_path, params),
       );
-      socket.binaryType = "arraybuffer";
-      bindSocket(socket);
+      socket = next;
+      next.binaryType = "arraybuffer";
+      bindSocket(next);
     } catch {
       markFallback("error");
       scheduleReconnect();
@@ -187,8 +237,9 @@ export function connectRemoteTransport(
       closedByClient = true;
       clearReadyTimer();
       clearReconnectTimer();
-      socket?.close(1000, "client close");
+      const prev = socket;
       socket = null;
+      prev?.close(1000, "client close");
       ready = false;
       mode = "http";
       handlers.onState?.("closed");
@@ -198,7 +249,7 @@ export function connectRemoteTransport(
   if (
     session.transport.signaling !== "ws" ||
     !session.transport.websocket_path ||
-    !session.access_token
+    (!session.access_token && !handlers.getAccessToken)
   ) {
     handlers.onState?.("fallback");
     return transport;

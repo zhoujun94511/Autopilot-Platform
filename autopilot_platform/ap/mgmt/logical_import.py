@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 import uuid
 from pathlib import Path
@@ -17,6 +18,8 @@ from ..model import serializer
 from ..intent.expectations import expectation_coverage
 from ..intent.bindings import ensure_empty_binding
 from ..intent.normalize import logical_texts_to_intent_steps, normalize_intent_steps
+
+_log = logging.getLogger(__name__)
 
 
 def _safe_filename(title: str, case_key: str) -> str:
@@ -279,10 +282,13 @@ def _existing_drafts(directory: Path) -> tuple[dict[tuple[str, str], Path], dict
     paths: dict[tuple[str, str], Path] = {}
     duplicates: dict[tuple[str, str], list[Path]] = {}
     for path in sorted(directory.rglob("*")):
-        if not path.is_file() or not path.name.lower().endswith((".tc.yaml", ".tc.yml")):
-            continue
         try:
+            if not path.is_file() or not path.name.lower().endswith((".tc.yaml", ".tc.yml")):
+                continue
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            _log.warning("读取已有逻辑用例草稿失败，已跳过 %s: %s", path, exc)
+            continue
         except (ValueError, yaml.YAMLError):
             continue
         if isinstance(doc, dict) and doc.get("logical_case_id"):

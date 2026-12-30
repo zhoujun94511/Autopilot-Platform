@@ -592,6 +592,33 @@ class JobResultIn(BaseModel):
     log: Optional[str] = Field(default=None, description="执行日志文本（可选，写入平台）")
 
 
+class FailureTriageStepOut(BaseModel):
+    case_name: str = ""
+    step_name: str = ""
+    keyword_id: str = ""
+    error: str = ""
+
+
+class FailureTriageOut(BaseModel):
+    job_id: str
+    category: Literal[
+        "product_bug",
+        "locator_stale",
+        "env_flaky",
+        "data_issue",
+        "script_error",
+        "unknown",
+    ]
+    category_label: str
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    summary: str
+    root_cause: str
+    suggested_fix: str
+    affected_steps: list[FailureTriageStepOut] = Field(default_factory=list)
+    used_llm: bool = False
+    evidence: list[str] = Field(default_factory=list)
+
+
 class LoginIn(BaseModel):
     username: str = Field(..., min_length=1)
     password: str = Field(..., min_length=1)

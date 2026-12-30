@@ -13,9 +13,62 @@ import logging
 import re
 from typing import Any
 
+from .image_codec import (
+    CROP_ENHANCED_LONG_SIDE,
+    CROP_FOCUS_MAX,
+    CROP_MAX_KB,
+    CROP_PAD_PX,
+    CROP_PAD_RATIO,
+    CROP_SKIP_COVER,
+    CROP_TARGET_LONG_SIDE,
+    DEEPSEEK_VISION_LOW_SIDE,
+    DEEPSEEK_VISION_MAX_SIDE,
+    DEEPSEEK_VISION_TARGET_LONG_SIDE,
+    HARD_MAX_IMAGE_BYTES,
+    UNCROPPED_MAX_SIDE,
+    compress_screenshot,
+    image_profile,
+    parse_element_bounds,
+    precrop_screenshot,
+    scale_element_bounds,
+    shift_element_bounds,
+    union_element_bounds,
+)
 from .synonyms import expand_intent_tokens
 
 log = logging.getLogger(__name__)
+
+__all__ = [
+    "CROP_ENHANCED_LONG_SIDE",
+    "CROP_FOCUS_MAX",
+    "CROP_MAX_KB",
+    "CROP_PAD_PX",
+    "CROP_PAD_RATIO",
+    "CROP_SKIP_COVER",
+    "CROP_TARGET_LONG_SIDE",
+    "DEEPSEEK_VISION_LOW_SIDE",
+    "DEEPSEEK_VISION_MAX_SIDE",
+    "DEEPSEEK_VISION_TARGET_LONG_SIDE",
+    "FULL_TEXT_LEN",
+    "HARD_MAX_IMAGE_BYTES",
+    "MAX_CLASS_COUNT",
+    "MAX_TEXT_LEN",
+    "UNCROPPED_MAX_SIDE",
+    "compact_signature",
+    "compress_screenshot",
+    "crop_focus_elements",
+    "filter_elements",
+    "full_signature",
+    "image_profile",
+    "parse_element_bounds",
+    "precrop_screenshot",
+    "scale_element_bounds",
+    "serialize_elements",
+    "shift_element_bounds",
+    "strip_embedded_images_from_text",
+    "text_has_embedded_image",
+    "union_element_bounds",
+]
 
 # Compact signature 字段（对齐 Midscene 缩写）
 MAX_TEXT_LEN = 16
@@ -36,55 +89,6 @@ _INTERACTIVE_TAGS = {
     "xcuielementtypebutton", "xcuielementtypetextfield", "xcuielementtypesecuretextfield",
     "xcuielementtypelink", "xcuielementtypeswitch", "xcuielementtypecell",
 }
-
-
-# DeepSeek 官方硬上限是 8192，那是拒收线，不是发送目标。
-# Midscene mobile 建议 shrink×2；定位任务裁后长边 384 足够（约 1 个 vision tile）。
-DEEPSEEK_VISION_MAX_SIDE = 8192
-CROP_PAD_PX = 16
-CROP_PAD_RATIO = 0.08
-CROP_SKIP_COVER = 0.70
-CROP_FOCUS_MAX = 3
-CROP_TARGET_LONG_SIDE = 384
-CROP_ENHANCED_LONG_SIDE = 512
-CROP_MAX_KB = 96
-UNCROPPED_MAX_SIDE = 512
-DEEPSEEK_VISION_LOW_SIDE = CROP_TARGET_LONG_SIDE
-DEEPSEEK_VISION_TARGET_LONG_SIDE = CROP_TARGET_LONG_SIDE
-
-
-def parse_element_bounds(el: dict[str, Any]) -> tuple[int, int, int, int] | None:
-    """归一化 ``bounds`` / ``rect`` / compact ``p`` 为 ``(x, y, w, h)``。"""
-    if not isinstance(el, dict):
-        return None
-    bounds = el.get("bounds") or el.get("rect")
-    if isinstance(bounds, (list, tuple)) and len(bounds) >= 4:
-        try:
-            x, y, w, h = (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3]))
-        except (TypeError, ValueError):
-            return None
-        if w > 0 and h > 0:
-            return x, y, w, h
-    if isinstance(bounds, dict):
-        try:
-            x = int(bounds.get("x", 0))
-            y = int(bounds.get("y", 0))
-            w = int(bounds.get("w", bounds.get("width", 0)))
-            h = int(bounds.get("h", bounds.get("height", 0)))
-        except (TypeError, ValueError):
-            return None
-        if w > 0 and h > 0:
-            return x, y, w, h
-    pos = el.get("p")
-    if isinstance(pos, str) and pos.count(",") >= 3:
-        parts = pos.split(",")
-        try:
-            x, y, w, h = (int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]))
-        except (TypeError, ValueError):
-            return None
-        if w > 0 and h > 0:
-            return x, y, w, h
-    return None
 
 
 def text_has_embedded_image(text: str) -> bool:
@@ -173,210 +177,6 @@ def crop_focus_elements(
     if not hits:
         return []
     return _nearest_cluster(hits, max_count=max_count)
-
-
-def union_element_bounds(
-    elements: list[dict[str, Any]],
-    image_w: int,
-    image_h: int,
-    *,
-    pad_ratio: float = CROP_PAD_RATIO,
-    pad_px: int = CROP_PAD_PX,
-    skip_cover: float = CROP_SKIP_COVER,
-) -> tuple[int, int, int, int] | None:
-    """意图控件外包 + 少量 padding。小目标保持小；铺满整屏则不裁。"""
-    iw, ih = max(1, int(image_w)), max(1, int(image_h))
-    boxes: list[tuple[int, int, int, int]] = []
-    for el in elements or []:
-        parsed = parse_element_bounds(el) if isinstance(el, dict) else None
-        if parsed:
-            boxes.append(parsed)
-    if not boxes:
-        return None
-    x0 = min(b[0] for b in boxes)
-    y0 = min(b[1] for b in boxes)
-    x1 = max(b[0] + b[2] for b in boxes)
-    y1 = max(b[1] + b[3] for b in boxes)
-    roi_w = max(0, x1 - x0)
-    roi_h = max(0, y1 - y0)
-    pad_x = max(int(pad_px), int(roi_w * pad_ratio))
-    pad_y = max(int(pad_px), int(roi_h * pad_ratio))
-    x0 = max(0, x0 - pad_x)
-    y0 = max(0, y0 - pad_y)
-    x1 = min(iw, x1 + pad_x)
-    y1 = min(ih, y1 + pad_y)
-    w, h = x1 - x0, y1 - y0
-    if w <= 0 or h <= 0:
-        return None
-    cover = (w * h) / float(iw * ih)
-    if cover >= skip_cover:
-        return None
-    return int(x0), int(y0), int(w), int(h)
-
-
-def shift_element_bounds(
-    elements: list[dict[str, Any]],
-    box: tuple[int, int, int, int],
-) -> list[dict[str, Any]]:
-    """把控件坐标平移到预裁剪后的图坐标系，避免 DOM ``p`` 与截图错位。"""
-    ox, oy = int(box[0]), int(box[1])
-    out: list[dict[str, Any]] = []
-    for el in elements or []:
-        if not isinstance(el, dict):
-            continue
-        copied = dict(el)
-        parsed = parse_element_bounds(copied)
-        if parsed:
-            x, y, w, h = parsed
-            shifted = [x - ox, y - oy, w, h]
-            copied["bounds"] = shifted
-            if "rect" in copied:
-                copied["rect"] = shifted
-        out.append(copied)
-    return out
-
-
-def precrop_screenshot(
-    image_bytes: bytes,
-    elements: list[dict[str, Any]] | None = None,
-    *,
-    pad_ratio: float = CROP_PAD_RATIO,
-    max_side: int = CROP_TARGET_LONG_SIDE,
-) -> tuple[bytes, str, dict[str, Any]]:
-    """按意图控件紧裁，再把长边压到 ``max_side``（默认 384，不是 8192）。
-
-    没有焦点控件时不裁，只把整图缩到 ``UNCROPPED_MAX_SIDE``，对齐 Midscene shrink。
-
-    Returns:
-        ``(bytes, mime, meta)``。
-    """
-    meta: dict[str, Any] = {"cropped": False, "box": None, "reason": "skip"}
-    if not image_bytes:
-        return b"", "image/png", {**meta, "reason": "empty"}
-    try:
-        # noinspection PyPackageRequirements,PyUnresolvedReferences
-        import cv2  # type: ignore[import-untyped]
-        # noinspection PyPackageRequirements,PyUnresolvedReferences
-        import numpy as np  # type: ignore[import-untyped]
-    except ImportError:
-        return image_bytes, "image/png", {**meta, "reason": "opencv_unavailable"}
-
-    arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is None:
-        return image_bytes, "image/png", {**meta, "reason": "decode_failed"}
-
-    src_h, src_w = img.shape[:2]
-    crop_box = union_element_bounds(elements or [], src_w, src_h, pad_ratio=pad_ratio)
-    cropped = img
-    if crop_box is not None:
-        x, y, cw, ch = crop_box
-        roi = img[y : y + ch, x : x + cw]
-        if roi.size == 0:
-            meta["reason"] = "empty_crop"
-        else:
-            cropped = roi
-            meta = {
-                "cropped": True,
-                "box": [x, y, cw, ch],
-                "reason": "element_union",
-                "src_wh": [src_w, src_h],
-            }
-    elif not elements:
-        meta["reason"] = "no_elements"
-    else:
-        meta["reason"] = "full_frame_or_no_bounds"
-
-    ch, cw = cropped.shape[:2]
-    cap = max(64, int(max_side))
-    if not meta.get("cropped"):
-        cap = max(cap, UNCROPPED_MAX_SIDE)
-    if max(ch, cw) > cap:
-        scale = float(cap) / float(max(ch, cw))
-        cropped = cv2.resize(
-            cropped,
-            (max(1, int(cw * scale)), max(1, int(ch * scale))),
-            interpolation=cv2.INTER_AREA,
-        )
-        meta["clamped_side"] = cap
-        if not meta.get("cropped"):
-            meta["reason"] = "max_side"
-
-    ok, buf = cv2.imencode(".png", cropped)
-    if not ok:
-        return image_bytes, "image/png", {**meta, "reason": "encode_failed", "cropped": False}
-    meta["dst_wh"] = [int(cropped.shape[1]), int(cropped.shape[0])]
-    return bytes(buf), "image/png", meta
-
-
-def compress_screenshot(
-    image_bytes: bytes,
-    *,
-    target_short_side: int = 480,
-    max_kb: int = 200,
-    quality: int = 85,
-    min_quality: int = 40,
-    max_long_side: int | None = None,
-) -> tuple[bytes, str]:
-    """缩放到短边并压成 JPEG。无 OpenCV 时原样返回 PNG。
-
-    ``max_long_side``：裁后/整图再压一次长边（默认约 384，不是厂商 8192 上限）。
-
-    Returns:
-        (bytes, mime) 例如 ``(jpeg_bytes, "image/jpeg")``
-    """
-    if not image_bytes:
-        return b"", "image/png"
-    # 已够小：仍尽量转 JPEG（视觉 token 按图计，体积越小越好），失败则原样
-    try:
-        # opencv-python-headless 提供 cv2；IDE 检查器常认不出包名映射
-        # noinspection PyPackageRequirements,PyUnresolvedReferences
-        import cv2  # type: ignore[import-untyped]
-        # noinspection PyPackageRequirements,PyUnresolvedReferences
-        import numpy as np  # type: ignore[import-untyped]
-    except ImportError:
-        log.debug("context_budget: opencv unavailable, keep raw screenshot")
-        return image_bytes, "image/png"
-
-    arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is None:
-        return image_bytes, "image/png"
-
-    h, w = img.shape[:2]
-    if max_long_side:
-        long = max(h, w)
-        cap = max(64, int(max_long_side))
-        if long > cap:
-            scale = float(cap) / float(long)
-            w, h = max(1, int(w * scale)), max(1, int(h * scale))
-            img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
-    short = min(h, w)
-    if short > max(64, int(target_short_side)):
-        scale = float(target_short_side) / float(short)
-        nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
-        img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
-
-    limit = max(16, int(max_kb)) * 1024
-    q = max(min_quality, min(95, int(quality)))
-    enc = None
-    while q >= min_quality:
-        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), q])
-        if not ok:
-            break
-        enc = bytes(buf)
-        if len(enc) <= limit:
-            break
-        q -= 10
-    if not enc:
-        return image_bytes, "image/png"
-    log.debug(
-        "context_budget: screenshot %sB → %sB jpeg q=%s",
-        len(image_bytes),
-        len(enc),
-        q,
-    )
-    return enc, "image/jpeg"
 
 
 def _filter_classes(raw: Any, *, max_count: int = MAX_CLASS_COUNT) -> list[str]:
@@ -622,50 +422,6 @@ def full_signature(el: dict[str, Any]) -> dict[str, Any]:
     if locators:
         compact["loc"] = {k: str(v)[:120] for k, v in locators.items() if v}
     return compact
-
-
-def image_profile(
-    *,
-    enhanced: bool = False,
-    element_count: int = 0,
-    short_side: int | None = None,
-    max_kb: int | None = None,
-    detail: str | None = None,
-) -> dict[str, Any]:
-    """截图画质档位（借鉴 Midscene：首轮省 token，失败/无 DOM 时升质）。
-
-    - standard：短边约 560（≈手机 shrink×2）、≤220KB、detail=low
-    - no_dom：无控件摘要时略升，detail=auto
-    - enhanced：短边 720、≤350KB、detail=high（定位失败重试）
-    """
-    ss = int(short_side) if short_side else None
-    mk = int(max_kb) if max_kb else None
-    if enhanced:
-        return {
-            "tier": "enhanced",
-            "short_side": max(ss or 720, 720),
-            "max_kb": max(mk or 350, 350),
-            "detail": detail or "high",
-            "dom_mode": "full",
-            "quality": 90,
-        }
-    if element_count <= 0:
-        return {
-            "tier": "no_dom",
-            "short_side": max(ss or 640, 640),
-            "max_kb": max(mk or 280, 280),
-            "detail": detail if detail in ("high", "auto", "original") else "auto",
-            "dom_mode": None,
-            "quality": 85,
-        }
-    return {
-        "tier": "standard",
-        "short_side": ss or 560,
-        "max_kb": mk or 220,
-        "detail": detail or "low",
-        "dom_mode": None,
-        "quality": 85,
-    }
 
 
 def _tokenize_prompt(prompt: str) -> set[str]:

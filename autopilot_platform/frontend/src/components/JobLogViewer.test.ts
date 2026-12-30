@@ -151,4 +151,76 @@ describe("JobLogViewer", () => {
     wrapper.unmount();
     expect(source.close).toHaveBeenCalled();
   });
+
+  it("closes stale EventSource on error, caps reconnect retries with fresh tokens, and cleans up on jobId change", async () => {
+    vi.useFakeTimers();
+    let tokenSeq = 0;
+    vi.spyOn(api, "sessionFetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/stream-token")) {
+        tokenSeq += 1;
+        return new Response(JSON.stringify({ access_token: `tok-${tokenSeq}` }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("line-1", {
+        status: 200,
+        headers: { "X-MC-Log-Bytes": "6" },
+      });
+    });
+
+    const wrapper = mount(JobLogViewer, {
+      props: { jobId: "job-a" },
+      global: {
+        stubs: {
+          ApModal: { template: "<div><slot /><slot name='actions' /></div>" },
+        },
+      },
+    });
+    try {
+      await flushPromises();
+      expect(MockEventSource.instances).toHaveLength(1);
+      expect(MockEventSource.instances[0].url).toContain("access_token=tok-1");
+
+      // Error 1 closes stale source immediately and schedules reconnect with a fresh token.
+      MockEventSource.instances[0].onerror?.(new Event("error"));
+      expect(MockEventSource.instances[0].close).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1_500);
+      await flushPromises();
+      expect(MockEventSource.instances).toHaveLength(2);
+      expect(MockEventSource.instances[1].url).toContain("access_token=tok-2");
+
+      // Error 2 schedules one more retry.
+      MockEventSource.instances[1].onerror?.(new Event("error"));
+      expect(MockEventSource.instances[1].close).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1_500);
+      await flushPromises();
+      expect(MockEventSource.instances).toHaveLength(3);
+      expect(MockEventSource.instances[2].url).toContain("access_token=tok-3");
+
+      // Error 3 reaches MAX_SSE_ERRORS and stops auto-reconnecting, showing the reconnect button.
+      MockEventSource.instances[2].onerror?.(new Event("error"));
+      expect(MockEventSource.instances[2].close).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushPromises();
+      expect(MockEventSource.instances).toHaveLength(3);
+      expect(wrapper.get('[role="alert"]').text()).toContain("重新连接");
+      expect(wrapper.findAll("button").some((b) => b.text() === "重新连接")).toBe(true);
+
+      // Switching jobId starts a clean stream and closes the previous EventSource on next switch.
+      await wrapper.setProps({ jobId: "job-b" });
+      await flushPromises();
+      expect(MockEventSource.instances).toHaveLength(4);
+      expect(MockEventSource.instances[3].url).toContain("/jobs/job-b/logs/stream");
+
+      await wrapper.setProps({ jobId: "job-c" });
+      await flushPromises();
+      expect(MockEventSource.instances[3].close).toHaveBeenCalledOnce();
+      expect(MockEventSource.instances).toHaveLength(5);
+    } finally {
+      wrapper.unmount();
+      vi.useRealTimers();
+    }
+  });
 });

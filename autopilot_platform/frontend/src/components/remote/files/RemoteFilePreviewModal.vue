@@ -29,17 +29,27 @@ const state = reactive({
   url: "",
 });
 
+let loadRequestId = 0;
+
+function revokePreviewUrl() {
+  if (state.url) {
+    URL.revokeObjectURL(state.url);
+    state.url = "";
+  }
+}
+
 function resetState() {
-  if (state.url) URL.revokeObjectURL(state.url);
+  loadRequestId += 1;
+  revokePreviewUrl();
   state.kind = null;
   state.loading = false;
   state.error = "";
   state.text = "";
-  state.url = "";
 }
 
 async function loadPreview() {
   resetState();
+  const reqId = loadRequestId;
   const target = props.target;
   if (!target) return;
 
@@ -53,20 +63,33 @@ async function loadPreview() {
   state.loading = true;
   try {
     const blob = await props.fetchPreviewBlob(target);
+    if (reqId !== loadRequestId) return;
     if (kind === "text") {
+      let text: string;
       if (blob.size > TEXT_PREVIEW_LIMIT) {
         const slice = blob.slice(0, TEXT_PREVIEW_LIMIT);
-        state.text = `${await slice.text()}\n\n— 预览已截断（${formatFileSize(blob.size)}）—`;
+        text = `${await slice.text()}\n\n— 预览已截断（${formatFileSize(blob.size)}）—`;
       } else {
-        state.text = await blob.text();
+        text = await blob.text();
       }
+      if (reqId !== loadRequestId) return;
+      state.text = text;
     } else {
-      state.url = URL.createObjectURL(blob);
+      const nextUrl = URL.createObjectURL(blob);
+      if (reqId !== loadRequestId) {
+        URL.revokeObjectURL(nextUrl);
+        return;
+      }
+      revokePreviewUrl();
+      state.url = nextUrl;
     }
   } catch (cause) {
+    if (reqId !== loadRequestId) return;
     state.error = cause instanceof Error ? cause.message : String(cause);
   } finally {
-    state.loading = false;
+    if (reqId === loadRequestId) {
+      state.loading = false;
+    }
   }
 }
 
@@ -76,6 +99,7 @@ watch(
     if (open && props.target) void loadPreview();
     else resetState();
   },
+  { immediate: true },
 );
 
 function onKey(event: KeyboardEvent) {

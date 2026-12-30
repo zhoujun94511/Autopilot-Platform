@@ -7,6 +7,7 @@ import logging
 from ....artifacts.report_object_store import delete_job_blob, get_job_blob, put_job_blob
 from .lifecycle import job_is_terminal, job_log_exists as _job_log_exists
 from .log_window import (
+    _log_lock,
     append_job_log as _append_job_log,
     job_log_path,
     read_job_log as _read_job_log,
@@ -41,8 +42,10 @@ def append_job_log(
     if not replace:
         try:
             path = job_log_path(job_id)
-            if not path.is_file():
-                _try_restore_job_log_from_s3(job_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with _log_lock(path):
+                if not path.is_file():
+                    _try_restore_job_log_from_s3(job_id)
         except ValueError:
             pass
     result = _append_job_log(job_id, text, replace=replace, max_bytes=max_bytes)
@@ -92,7 +95,12 @@ def delete_job_log(job_id: str, *, raise_on_s3_error: bool = False) -> bool:
     local_deleted = _remove_job_log(job_id)
     s3_deleted = False
     try:
-        s3_deleted = delete_job_blob(_S3_CATEGORY, job_id, path.name)
+        s3_deleted = delete_job_blob(
+            _S3_CATEGORY,
+            job_id,
+            path.name,
+            raise_on_error=raise_on_s3_error,
+        )
     except Exception as exc:  # noqa: BLE001
         log.warning("Failed to delete job log %s from S3: %s", job_id, exc)
         if raise_on_s3_error:

@@ -34,8 +34,47 @@ def _factory(ctx: ExecutionContext):
          legacy_impl="RedisKeyword:connectRedis")
 def connect_redis(ctx: ExecutionContext, alias="", redisIP="127.0.0.1",
                   redisPort="6379", redisPasswd="", **_kw) -> None:
+    key = alias or ""
     client = _factory(ctx)(redisIP, int(redisPort), redisPasswd, 0)
-    _manager(ctx)[alias or ""] = client
+    _close_alias(ctx, key)  # 重开同别名：先关旧连接（含各 db 的客户端）
+    _manager(ctx)[key] = client
+    _params(ctx)[key] = (redisIP, int(redisPort), redisPasswd)
+
+
+def _params(ctx: ExecutionContext) -> dict:
+    p = getattr(ctx, "redis_params", None)
+    if p is None:
+        p = {}
+        ctx.redis_params = p  # type: ignore[attr-defined]
+    return p
+
+
+def _db_clients(ctx: ExecutionContext) -> dict:
+    """(alias, db) → 非 0 库客户端；db0 复用 _manager 里的主客户端。"""
+    p = getattr(ctx, "redis_db_clients", None)
+    if p is None:
+        p = {}
+        ctx.redis_db_clients = p  # type: ignore[attr-defined]
+    return p
+
+
+def _close_quiet(obj: Any) -> None:
+    # noinspection PyBroadException
+    try:
+        obj.close()
+    except Exception:
+        pass
+
+
+def _close_alias(ctx: ExecutionContext, alias: str) -> None:
+    """关闭 alias 对应的全部客户端（尽力而为，不抛）。"""
+    old = _manager(ctx).pop(alias, None)
+    if old is not None:
+        _close_quiet(old)
+    pool = _db_clients(ctx)
+    for k in [k for k in pool if k[0] == alias]:
+        _close_quiet(pool.pop(k))
+    _params(ctx).pop(alias, None)
 
 
 def _client(ctx: ExecutionContext, alias: str):
@@ -50,13 +89,7 @@ def _client(ctx: ExecutionContext, alias: str):
          out_params=["redisValue"], legacy_impl="RedisKeyword:getRedisVal")
 def get_redis_val(ctx: ExecutionContext, alias="", dbIndex="0", redisKey="",
                   redisValue="", **_kw) -> dict:
-    c = _client(ctx, alias)
-    if hasattr(c, "select"):
-        # noinspection PyBroadException
-        try:
-            c.select(int(dbIndex))
-        except Exception:
-            pass
+    c = _c(ctx, alias, dbIndex)
     return {redisValue: c.get(redisKey)}
 
 
@@ -76,9 +109,7 @@ def del_redis_key(ctx: ExecutionContext, alias="", redisKey="", dbIndex="0",
     # dbIndex 切分片(防误删 db0)；delMode=模糊匹配 时按 redisKey 作前缀模式批量删
     c = _c(ctx, alias, dbIndex)
     if delMode == "模糊匹配":
-        keys = c.keys(redisKey)
-        if keys:
-            c.delete(*keys)
+        _delete_matching(c, redisKey)
     else:
         c.delete(redisKey)
 
@@ -86,32 +117,73 @@ def del_redis_key(ctx: ExecutionContext, alias="", redisKey="", dbIndex="0",
 @keyword("redis_quit_Redis", name="断开Redis", category="Public",
          legacy_impl="RedisKeyword:quitRedis")
 def quit_redis(ctx: ExecutionContext, alias="", **_kw) -> None:
-    c: Any = _manager(ctx).pop(alias or "", None)
-    if c is not None:
-        # noinspection PyBroadException
-        try:
-            c.close()
-        except Exception:
-            pass
+    _close_alias(ctx, alias or "")
 
 
 # ===================== Redis 扩展数据结构关键字 =====================
 # hash/set/sorted set/list/ttl/keys 等；复用上方 _client 取客户端。
 
 
-def _select(c, db_index) -> None:
-    """若客户端支持 select，则切换 db。"""
-    if hasattr(c, "select"):
-        # noinspection PyBroadException
-        try:
-            c.select(int(db_index))
-        except Exception:
-            pass
+_SCAN_COUNT = 500
+
+
+def _scan_keys(c, pattern) -> list:
+    """用 SCAN 迭代匹配 key（避免 KEYS 全量阻塞）；无 scan_iter 的桩客户端回退 keys。"""
+    if hasattr(c, "scan_iter"):
+        return list(c.scan_iter(match=pattern, count=_SCAN_COUNT))
+    return list(c.keys(pattern))
+
+
+def _delete_matching(c, pattern) -> int:
+    count = 0
+    batch: list = []
+    keys = c.scan_iter(match=pattern, count=_SCAN_COUNT) if hasattr(c, "scan_iter") \
+        else iter(c.keys(pattern))
+    for k in keys:
+        batch.append(k)
+        if len(batch) >= _SCAN_COUNT:
+            count += int(c.delete(*batch) or 0)
+            batch = []
+    if batch:
+        count += int(c.delete(*batch) or 0)
+    return count
 
 
 def _c(ctx, alias, db_index):
-    c = _client(ctx, alias)
-    _select(c, db_index)
+    """按 (alias, db) 取独立客户端（SELECT 对连接池只影响单个连接，故不用 select）。"""
+    base = _client(ctx, alias)
+    try:
+        db = int(str(db_index).strip() or "0")
+    except (TypeError, ValueError) as exc:
+        raise KeywordError(f"Redis dbIndex 非法：{db_index!r}") from exc
+    if db < 0:
+        raise KeywordError(f"Redis dbIndex 非法：{db_index!r}")
+    key = alias or ""
+    params = _params(ctx).get(key)
+    if params is None:
+        # 外部直接注入的客户端（无连接参数）：只能 SELECT，失败必须上报
+        if db == 0 and not hasattr(base, "select"):
+            return base
+        if not hasattr(base, "select"):
+            raise KeywordError(f"Redis 客户端不支持切换 db：alias={alias!r} db={db}")
+        try:
+            base.select(db)
+        except Exception as exc:
+            raise KeywordError(f"Redis SELECT {db} 失败：{exc}") from exc
+        return base
+    if db == 0:
+        return base
+    pool = _db_clients(ctx)
+    c = pool.get((key, db))
+    if c is None:
+        ip, port, pw = params
+        try:
+            c = _factory(ctx)(ip, port, pw, db)
+        except KeywordError:
+            raise
+        except Exception as exc:
+            raise KeywordError(f"Redis 连接 db{db} 失败：{exc}") from exc
+        pool[(key, db)] = c
     return c
 
 
@@ -185,7 +257,7 @@ def get_redis_key_ttl(ctx: ExecutionContext, alias="", dbIndex="0", redisKey="",
 def get_keys(ctx: ExecutionContext, alias="", dbIndex="0", redisKey="",
              redisValue="", **_kw) -> dict:
     c = _c(ctx, alias, dbIndex)
-    return {redisValue: c.keys(redisKey)}
+    return {redisValue: _scan_keys(c, redisKey)}
 
 
 # ---------------------------------------------------------------- 写入 (set)
@@ -254,8 +326,7 @@ def delete_redis_key_with_result(ctx: ExecutionContext, alias="", dbIndex="0",
                                  **_kw) -> dict:
     c = _c(ctx, alias, dbIndex)
     if delMode == "模糊匹配":
-        keys = c.keys(redisKey)
-        count = c.delete(*keys) if keys else 0
+        count = _delete_matching(c, redisKey)
     else:
         count = c.delete(redisKey)
     return {result: count}
@@ -293,7 +364,7 @@ def delete_redis_key_from_file(ctx: ExecutionContext, alias="", dbIndex="0",
 def verify_keys_num(ctx: ExecutionContext, alias="", dbIndex="0", redisKey="",
                     num="", **_kw) -> None:
     c = _c(ctx, alias, dbIndex)
-    actual = len(c.keys(redisKey))
+    actual = len(_scan_keys(c, redisKey))
     expected = int(num)
     if actual != expected:
         raise KeywordError(

@@ -28,6 +28,12 @@ from ..artifacts.upload_stream import UploadTooLarge, spool_upload
 router = APIRouter(tags=["artifacts"])
 
 
+def acl_svc_assert_write(db: Session, auth: AuthContext, project_id: str) -> None:
+    from ..tenancy.projects import assert_can_write_project
+
+    assert_can_write_project(db, auth, project_id)
+
+
 @router.get("/artifacts/{artifact_id}/entries", response_model=list[ArtifactEntryOut])
 def api_list_artifact_entries(
     artifact_id: str,
@@ -65,6 +71,15 @@ async def api_upload_artifact(
     auth: AuthContext = Depends(require_auth),
 ) -> ArtifactOut:
     max_mb = artifact_max_mb()
+    if max_mb > 0 and (file.size or 0) > max_mb * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"File too large: limit {max_mb} MB")
+    # Authorise (write access) BEFORE spooling the file body to disk.
+    try:
+        await asyncio.to_thread(
+            acl_svc_assert_write, db, auth, (project_id or "").strip()
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     try:
         temp_path, _ = await spool_upload(
             file, max_bytes=max_mb * 1024 * 1024 if max_mb > 0 else 0
@@ -97,8 +112,16 @@ async def api_upload_artifact(
         return await asyncio.to_thread(_persist)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ua.ArtifactQuotaExceeded as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except (FileExistsError, NotADirectoryError, IsADirectoryError) as exc:
+        # zip extraction clash (file-vs-directory entries) is a bad upload, not a server error
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid archive layout: {exc}",
+        ) from exc
     finally:
         await asyncio.to_thread(temp_path.unlink, True)
 

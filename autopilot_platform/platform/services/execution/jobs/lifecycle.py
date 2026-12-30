@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import OrderedDict
 from datetime import datetime, timedelta
 import json as _json
+import re as _re
+import threading
 import time
 
 from ....core import api_messages as msg
@@ -25,15 +27,22 @@ from autopilot_platform.core.schemas import JobCreate, JobOut, JobResultIn
 from ....core.models import AppBuildRow, ArtifactRow, DeviceRow, JobRow, ProjectRow, ReportRow, RunnerRow, utcnow, db_get, new_id
 from ....core.db import session_factory
 from ....auth import runner_scope_allows_project
-from ....authz.acl import assert_can_access_resource, can_access_resource
+from ....authz.acl import (
+    assert_can_access_resource,
+    can_access_resource,
+    resource_visibility_clause,
+    runner_scope_project_clause,
+)
 from ....core.metrics import note_job_terminal, note_stale_reclaimed
 from ....core.settings import (
     alert_on_failed,
     alert_on_stale,
     assert_raw_project_dir_allowed,
+    claim_scan_limit,
     enforce_runtime_version,
     require_artifact_manifest,
     job_log_retention_days,
+    job_max_reclaim_retries,
     job_stale_sec,
     require_job_devices,
 )
@@ -59,7 +68,6 @@ from ..job_claims import (
     lock_runner_for_execution,
     require_job_claim_generation,
 )
-from ....core.list_page import slice_page
 from ...shared.pagination import paginate
 
 # claim 占用设备失败需回退 pending（含 ORM 层错误）
@@ -369,8 +377,25 @@ def create_job(
         art_pid = str(art.project_id or "").strip()
         if project_id and art_pid and art_pid != project_id:
             raise PermissionError(f"制品属于项目 {art_pid}，不能跨项目提交到项目 {project_id}")
-        if not project_dir and art.extract_path:
-            project_dir = str(art.extract_path)
+        if not project_dir:
+            current_extract = (art.extract_path or "").strip()
+            stored_uri = (art.stored_path or "").strip()
+            if stored_uri:
+                try:
+                    from ....artifacts.storage import get_artifact_store
+
+                    materialized = get_artifact_store().ensure_extracted(
+                        str(art.id), stored_uri, current_extract
+                    )
+                    if materialized:
+                        project_dir = materialized
+                        if art.extract_path != materialized:
+                            art.extract_path = materialized
+                except (FileNotFoundError, OSError, ValueError, RuntimeError):
+                    if current_extract:
+                        project_dir = current_extract
+            elif current_extract:
+                project_dir = current_extract
         if not project_id and art.project_id:
             project_id = str(art.project_id)
         # 执行核版本契约：manifest.required_runtime_version vs ap.__version__
@@ -556,23 +581,18 @@ def list_jobs(
         )
     size = max(1, min(200, int(page_size)))
     pg = max(1, int(page))
-    if pid or auth is None:
-        rows, total = paginate(db, stmt, page=pg, page_size=size)
-        return [job_to_out(r) for r in rows], total
-    rows = list(db.scalars(stmt).all())
-    filtered = [
-        job_to_out(r)
-        for r in rows
-        if can_access_resource(
+    if not pid and auth is not None:
+        vis = resource_visibility_clause(
             db,
             auth,
             resource_type="job",
-            resource_id=str(r.id),
-            project_id=str(r.project_id or ""),
-            owner_username=str(r.created_by or ""),
+            id_col=JobRow.id,
+            project_id_col=JobRow.project_id,
         )
-    ]
-    return slice_page(filtered, page=pg, page_size=size)
+        if vis is not None:
+            stmt = stmt.where(vis)
+    rows, total = paginate(db, stmt, page=pg, page_size=size)
+    return [job_to_out(r) for r in rows], total
 
 
 def _normalized_udids(raw: list[str] | None) -> list[str]:
@@ -655,16 +675,38 @@ def claim_job_wait(runner_id: str, *, wait_sec: int = 0) -> JobOut | None:
         if remaining <= 0:
             return None
         time.sleep(min(interval, remaining))
+        interval = min(2.0, interval * 2.0)
+
+
+def _claim_candidate_filters(runner: RunnerRow, runner_id: str) -> list:
+    conds: list = [
+        JobRow.status == JobStatus.PENDING.value,
+        or_(
+            JobRow.preferred_runner_id.is_(None),
+            JobRow.preferred_runner_id == "",
+            JobRow.preferred_runner_id == runner_id,
+        ),
+    ]
+    scope_clause = runner_scope_project_clause(
+        JobRow.project_id,
+        org_id=(runner.org_id or "").strip(),
+        project_ids=tuple(runner.project_ids or ()),
+    )
+    if scope_clause is not None:
+        conds.append(scope_clause)
+    return conds
 
 
 def claim_job(db: Session, runner_id: str) -> JobOut | None:
-    # Read-only fast-path: verify runner online and check for any pending job
+    # Read-only fast-path: verify runner online and check for any eligible pending job
     # before acquiring a write lock on runners so idle runners generate zero DB write locks.
     pre_runner = db_get(db, RunnerRow, runner_id)
     if pre_runner is None or not is_online(pre_runner.last_heartbeat_at):
         raise PermissionError(msg.JOB_RUNNER_OFFLINE)
     has_pending = db.scalar(
-        select(JobRow.id).where(JobRow.status == JobStatus.PENDING.value).limit(1)
+        select(JobRow.id)
+        .where(*_claim_candidate_filters(pre_runner, runner_id))
+        .limit(1)
     )
     if has_pending is None:
         return None
@@ -673,10 +715,12 @@ def claim_job(db: Session, runner_id: str) -> JobOut | None:
     if runner is None or not is_online(runner.last_heartbeat_at):
         raise PermissionError(msg.JOB_RUNNER_OFFLINE)
 
+    scan_limit = claim_scan_limit()
     q = (
         select(JobRow)
-        .where(JobRow.status == JobStatus.PENDING.value)
-        .order_by(JobRow.created_at.asc())
+        .where(*_claim_candidate_filters(runner, runner_id))
+        .order_by(JobRow.created_at.asc(), JobRow.id.asc())
+        .limit(scan_limit)
     )
     candidates = list(db.scalars(q).all())
     for job in candidates:
@@ -1166,6 +1210,7 @@ _TERMINAL_JOB_STATUSES = frozenset(
 )
 
 
+_PURGED_LOG_LOCK = threading.Lock()
 _PURGED_LOG_JOB_IDS: OrderedDict[str, None] = OrderedDict()
 _PURGED_LOG_CACHE_MAX = 10_000
 _PURGED_LOG_EVICT_BATCH = 1_000
@@ -1187,10 +1232,13 @@ def purge_job_logs(
     cutoff = utcnow() - timedelta(days=days)
     rows = list(
         db.scalars(
-            select(JobRow).where(
+            select(JobRow)
+            .where(
                 JobRow.status.in_(tuple(_TERMINAL_JOB_STATUSES)),
                 JobRow.updated_at < cutoff,
             )
+            .order_by(JobRow.updated_at.desc())
+            .limit(500)
         ).all()
     )
     from .logs import delete_job_log, job_log_path
@@ -1199,17 +1247,21 @@ def purge_job_logs(
     for row in rows:
         try:
             # 已确认清理过的终态历史任务，只要本地没有新日志，直接跳过，避免 S3 周期重复 head_object
-            if row.id in _PURGED_LOG_JOB_IDS and not job_log_path(row.id).exists():
-                _PURGED_LOG_JOB_IDS.move_to_end(row.id)
+            with _PURGED_LOG_LOCK:
+                already_purged = row.id in _PURGED_LOG_JOB_IDS
+                if already_purged:
+                    _PURGED_LOG_JOB_IDS.move_to_end(row.id)
+            if already_purged and not job_log_path(row.id).exists():
                 continue
             if delete_job_log(row.id, raise_on_s3_error=True):
                 deleted += 1
-            if len(_PURGED_LOG_JOB_IDS) >= _PURGED_LOG_CACHE_MAX:
-                for _ in range(_PURGED_LOG_EVICT_BATCH):
-                    if not _PURGED_LOG_JOB_IDS:
-                        break
-                    _PURGED_LOG_JOB_IDS.popitem(last=False)
-            _PURGED_LOG_JOB_IDS[row.id] = None
+            with _PURGED_LOG_LOCK:
+                if len(_PURGED_LOG_JOB_IDS) >= _PURGED_LOG_CACHE_MAX:
+                    for _ in range(_PURGED_LOG_EVICT_BATCH):
+                        if not _PURGED_LOG_JOB_IDS:
+                            break
+                        _PURGED_LOG_JOB_IDS.popitem(last=False)
+                _PURGED_LOG_JOB_IDS[row.id] = None
         except Exception:  # noqa: BLE001
             # 含 ValueError 及 S3 删除失败：不记入已清理缓存，下个调度周期自动重试
             continue
@@ -1229,6 +1281,25 @@ def job_is_terminal(job_id: str) -> bool:
         return (row.status or "") in _TERMINAL_JOB_STATUSES
     finally:
         db.close()
+
+
+_RECLAIM_REQUEUE_TAG_RE = _re.compile(r"\[requeue\s+(\d+)/\d+\]")
+
+
+def _parse_reclaim_requeue_count(error: str | None) -> int:
+    m = _RECLAIM_REQUEUE_TAG_RE.search(error or "")
+    if not m:
+        return 0
+    try:
+        return max(0, int(m.group(1)))
+    except ValueError:
+        return 0
+
+
+def _format_reclaim_requeue_error(base_error: str, count: int, cap: int) -> str:
+    cleaned = _RECLAIM_REQUEUE_TAG_RE.sub("", base_error or "").strip()
+    tag = f"[requeue {count}/{cap}]"
+    return f"{cleaned} {tag}".strip()
 
 
 def _job_lost_device(db: Session, row: JobRow) -> bool:
@@ -1297,6 +1368,17 @@ def reclaim_stale_jobs(db: Session, *, older_than_sec: int | None = None) -> lis
                 continue
         err = (row.error or "") or f"reclaimed: stale >{sec}s"
         requeue = _job_lost_device(db, row)
+        if requeue:
+            max_requeues = job_max_reclaim_retries()
+            prior_requeues = _parse_reclaim_requeue_count(row.error)
+            if prior_requeues >= max_requeues:
+                requeue = False
+                err = (
+                    f"reclaimed: exceeded max requeue retries ({max_requeues}); "
+                    "device offline or disappeared"
+                )
+            else:
+                err = _format_reclaim_requeue_error(err, prior_requeues + 1, max_requeues)
         values: dict = {"error": err, "updated_at": now, "claimed_at": None}
         if requeue:
             values.update(

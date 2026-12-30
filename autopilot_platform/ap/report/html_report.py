@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import platform
 import sys
+import tempfile
 from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import datetime
 from typing import Any, Optional
@@ -830,6 +831,31 @@ def render_report(
     return _TEMPLATE.render(**ctx)
 
 
+def _atomic_write_text(path: str, content: str) -> None:
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    staged = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=".report-",
+            suffix=".tmp",
+            dir=directory,
+            delete=False,
+        ) as f:
+            staged = f.name
+            f.write(content)
+        os.replace(staged, path)
+        staged = ""
+    finally:
+        if staged:
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
+
+
 def write_report(
     suite: SuiteResult,
     path: str,
@@ -842,11 +868,8 @@ def write_report(
     if generated_at:
         meta.generated_at = generated_at
     html = render_report(suite, meta.generated_at, meta)
-    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(html)
+    _atomic_write_text(path, html)
     if write_latest and meta.project_dir:
         latest = os.path.join(meta.project_dir, "autopilot_report_latest.html")
-        with open(latest, "w", encoding="utf-8") as f:
-            f.write(html)
+        _atomic_write_text(latest, html)
     return path

@@ -207,36 +207,45 @@ export type ChatStreamEvent = {
   action_plan?: ActionPlan;
 };
 
-async function consumeChatSse(
+export async function consumeChatSse(
   res: Response,
-  onEvent: (ev: ChatStreamEvent) => void,
+  onEvent: (ev: ChatStreamEvent) => void | Promise<void>,
 ): Promise<void> {
   if (!res.body) throw new Error("流式响应不可用");
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   let buf = "";
 
-  const flushPart = (part: string) => {
+  const flushPart = async (part: string) => {
     let eventName = "";
+    const dataLines: string[] = [];
     for (const line of part.split("\n")) {
       if (line.startsWith("event:")) {
         eventName = line.slice(6).trim();
         continue;
       }
       if (!line.startsWith("data:")) continue;
-      const raw = line.slice(5).trim();
-      if (!raw) continue;
-      try {
-        const parsed = JSON.parse(raw) as ChatStreamEvent;
-        if (eventName === "action" && !parsed.type) {
-          parsed.type = "action";
-        }
-        onEvent(parsed);
-      } catch {
-        /* ignore malformed chunk */
-      }
+      let v = line.slice(5);
+      if (v.startsWith(" ")) v = v.slice(1);
+      dataLines.push(v);
     }
+    const raw = dataLines.join("\n").trim();
+    if (!raw) return;
+    let parsed: ChatStreamEvent;
+    try {
+      parsed = JSON.parse(raw) as ChatStreamEvent;
+    } catch {
+      return; /* ignore malformed chunk */
+    }
+    if (eventName === "action" && !parsed.type) {
+      parsed.type = "action";
+    }
+    // 回调错误（含 error 事件抛出的异常）必须向上传播
+    await onEvent(parsed);
   };
+
+  const splitEvents = (text: string) =>
+    text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n\n");
 
   try {
     while (true) {
@@ -246,26 +255,37 @@ async function consumeChatSse(
         break;
       }
       buf += dec.decode(value, { stream: true });
-      const parts = buf.split("\n\n");
+      const parts = splitEvents(buf);
       buf = parts.pop() || "";
       for (const part of parts) {
-        flushPart(part);
+        await flushPart(part);
       }
     }
     if (buf.trim()) {
-      for (const part of buf.split("\n\n")) {
-        if (part.trim()) flushPart(part);
+      for (const part of splitEvents(buf)) {
+        if (part.trim()) await flushPart(part);
       }
     }
+  } catch (e) {
+    try {
+      await reader.cancel();
+    } catch {
+      /* ignore */
+    }
+    throw e;
   } finally {
-    reader.releaseLock();
+    try {
+      reader.releaseLock();
+    } catch {
+      /* ignore */
+    }
   }
 }
 
 /** SSE 流式发送；失败时抛出以便上层 fallback 到 sendChatMessage */
 export async function streamChatMessage(
   body: ChatSendBody,
-  onEvent: (ev: ChatStreamEvent) => void,
+  onEvent: (ev: ChatStreamEvent) => void | Promise<void>,
   signal?: AbortSignal,
 ): Promise<void> {
   const res = await sessionFetch("/api/v1/design/chat/stream", {
@@ -302,7 +322,7 @@ export async function sendEphemeralChat(body: EphemeralChatBody): Promise<{
 
 export async function streamEphemeralChat(
   body: EphemeralChatBody,
-  onEvent: (ev: ChatStreamEvent) => void,
+  onEvent: (ev: ChatStreamEvent) => void | Promise<void>,
   signal?: AbortSignal,
 ): Promise<void> {
   const res = await sessionFetch("/api/v1/ops/ai/chat/stream", {

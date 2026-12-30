@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 
 # noinspection PyUnresolvedReferences
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.support.ui import Select
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -543,5 +545,43 @@ def upload_file(ctx: ExecutionContext, locator=None, text="", **_kw) -> None:
         raise KeywordError(f"上传文件不存在: {path!r}")
     el = find_element(ctx, locator)
     el.send_keys(path)
+
+
+# ---------------- 坐标点击（SoM / 视觉定位回退） ----------------
+
+@keyword("web_click_xy", name="点击页面坐标(web)", category="WebUI")
+def click_xy(ctx: ExecutionContext, x="", y="", **_kw) -> None:
+    """按视口像素坐标 (x, y) 点击页面。"""
+    try:
+        fx = float(x)
+        fy = float(y)
+    except (TypeError, ValueError) as exc:
+        raise KeywordError(f"无效的页面坐标: x={x!r}, y={y!r}") from exc
+    if math.isnan(fx) or math.isnan(fy) or math.isinf(fx) or math.isinf(fy):
+        raise KeywordError(f"无效的页面坐标: x={x!r}, y={y!r}")
+
+    mgr = get_manager(ctx)
+    drv = mgr.driver()
+    if _is_pw(ctx) or hasattr(drv, "page") or hasattr(drv, "mouse"):
+        page = getattr(drv, "page", drv)
+        mouse = getattr(page, "mouse", None)
+        if mouse is not None and callable(getattr(mouse, "click", None)):
+            mouse.click(fx, fy)
+            return
+
+    try:
+        clicked = drv.execute_script(
+            "var el = document.elementFromPoint(arguments[0], arguments[1]);"
+            "if (el) { el.click(); return true; } return false;",
+            fx,
+            fy,
+        )
+        if clicked:
+            return
+    except (WebDriverException, AttributeError, RuntimeError, TypeError):
+        pass
+
+    actions = ActionChains(drv)
+    actions.move_by_offset(int(round(fx)), int(round(fy))).click().perform()
 
 

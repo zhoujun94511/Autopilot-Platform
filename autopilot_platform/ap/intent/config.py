@@ -39,6 +39,7 @@ DEFAULT_VISION_DOM_MAX = "50"
 DEFAULT_VISION_IMAGE_MAX_KB = "220"
 DEFAULT_VISION_IMAGE_SHORT_SIDE = "560"
 DEFAULT_VISION_IMAGE_DETAIL = "low"  # low | auto | high | original；无 DOM 时自动升 auto，enhanced 升 high
+DEFAULT_VISION_IMAGE_FORMAT = "webp"  # webp | jpeg | auto
 # auto：按厂商能力决定是否传图；off：永不传图；force：强制传 image_url（真多模态网关）
 DEFAULT_VISION_IMAGE_MODE = "auto"
 # 单用例 vision 调用硬顶：0=不限（不建议）
@@ -514,6 +515,16 @@ def vision_image_detail() -> str:
     if raw in ("high", "auto", "low", "original"):
         return raw
     return "low"
+
+
+def vision_image_format() -> str:
+    """截图压缩输出格式：webp | jpeg | auto（默认 webp）。"""
+    raw = (_env("AUTOPILOT_VISION_IMAGE_FORMAT", DEFAULT_VISION_IMAGE_FORMAT) or "webp").lower()
+    if raw in ("jpeg", "jpg"):
+        return "jpeg"
+    if raw == "auto":
+        return "auto"
+    return "webp"
 
 
 def vision_image_enhanced() -> bool:

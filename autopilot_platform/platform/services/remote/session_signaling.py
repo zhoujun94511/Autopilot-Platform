@@ -63,18 +63,36 @@ def viewer_may_issue_command(name: str) -> bool:
     return (name or "").strip() in _VIEWER_READONLY_COMMANDS
 
 
+# 信封「消息种类」：Runner 的 normalize_reliable_command 只在 type 是可靠命令名时才把它当命令，
+# 普通 request/event 等种类不是命令名，不能参与观察者白名单判定。
+_ENVELOPE_KINDS = frozenset(
+    {"request", "result", "progress", "error", "event", "ping", "pong", "response", "reply"}
+)
+
+
 def command_names_from_envelope(message: dict[str, Any] | None) -> set[str]:
-    """信封 name 与 payload.t 一并取出，避免只读名夹带写操作。"""
+    """信封 name / type / t 与 payload.t / payload.name 一并取出，避免只读名夹带写操作。
+
+    ``type`` 为 ``request`` 等消息种类时不是命令名，忽略；``type`` 若是别的值（例如
+    ``input.tap``），Runner 会把它当命令名，必须参与判定。
+    """
     data = message if isinstance(message, dict) else {}
     names: set[str] = set()
-    top = str(data.get("name") or "").strip()
-    if top:
+    for key in ("name", "type", "t"):
+        top = data.get(key)
+        top = top.strip() if isinstance(top, str) else ""
+        if not top:
+            continue
+        if key == "type" and top.lower() in _ENVELOPE_KINDS:
+            continue
         names.add(top)
     payload = data.get("payload")
     if isinstance(payload, dict):
-        nested = str(payload.get("t") or payload.get("name") or "").strip()
-        if nested:
-            names.add(nested)
+        for key in ("t", "name"):
+            nested = payload.get(key)
+            nested = nested.strip() if isinstance(nested, str) else ""
+            if nested:
+                names.add(nested)
     return names
 
 
@@ -86,6 +104,27 @@ def command_name_from_envelope(message: dict[str, Any] | None) -> str:
         if nested:
             return nested
     return str(data.get("name") or "").strip()
+
+
+def canonicalize_viewer_envelope(message: dict[str, Any]) -> bool:
+    """Collapse viewer command names to one canonical name (in place).
+
+    Returns False if the envelope is not a single-name read-only command.
+    """
+    names = command_names_from_envelope(message)
+    if len(names) != 1 or not viewer_may_issue_command(next(iter(names))):
+        return False
+    name = next(iter(names))
+    message["name"] = name
+    raw_type = message.get("type")
+    if not (isinstance(raw_type, str) and raw_type.strip().lower() in _ENVELOPE_KINDS):
+        message["type"] = name
+    message.pop("t", None)
+    payload = message.get("payload")
+    if isinstance(payload, dict):
+        payload["t"] = name
+        payload.pop("name", None)
+    return True
 
 
 def viewer_may_issue_envelope(message: dict[str, Any] | None) -> bool:
@@ -669,8 +708,9 @@ def enqueue_ws_fallback(
                 if live_role != "controller":
                     raise PermissionError("旁观者为只读，不能控制设备")
             elif channel == "command":
-                if live_role != "controller" and not viewer_may_issue_envelope(
-                    message
+                if live_role != "controller" and not (
+                    viewer_may_issue_envelope(message)
+                    and canonicalize_viewer_envelope(message)
                 ):
                     raise PermissionError("旁观者为只读，不能控制设备")
         if channel == "signaling":

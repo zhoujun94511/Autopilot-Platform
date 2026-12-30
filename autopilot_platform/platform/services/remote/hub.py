@@ -12,6 +12,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 from fastapi import WebSocket
 
@@ -272,7 +273,10 @@ class DeviceRemoteSocketHub:
             loop=asyncio.get_running_loop(),
             user_id=user_id,
         )
-        key = connection_id or participant_id or f"{role}:{id(websocket)}"
+        # 注册表 key 完全由服务端决定，不信任客户端 connection_id（仅作信息标签）。
+        # 同一已认证主体+角色重连可替换自己的旧连接；Runner 每会话唯一。
+        ident = participant_id or ("runner" if role == "runner" else uuid4().hex)
+        key = f"{role}:{ident}"
         with self._guard:
             self._sessions.setdefault(session_id, {})[key] = socket
         return socket

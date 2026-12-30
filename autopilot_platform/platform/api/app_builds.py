@@ -20,6 +20,7 @@ from ..auth import AuthContext, require_auth, require_admin
 from ..core.db import get_session
 from ..core.list_page import normalize_page_params
 from ..core.settings import app_build_max_mb
+from ..tenancy.projects import assert_can_write_project
 from ..artifacts.upload_stream import UploadTooLarge, spool_upload
 
 router = APIRouter(tags=["app-builds"])
@@ -37,6 +38,11 @@ async def api_upload_app_build(
     auth: AuthContext = Depends(require_auth),
 ) -> AppBuildOut:
     max_mb = app_build_max_mb()
+    # Authorise (write access) BEFORE spooling the file body to disk.
+    try:
+        await asyncio.to_thread(assert_can_write_project, db, auth, (project_id or "").strip())
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     try:
         temp_path, _ = await spool_upload(
             file, max_bytes=max_mb * 1024 * 1024 if max_mb > 0 else 0

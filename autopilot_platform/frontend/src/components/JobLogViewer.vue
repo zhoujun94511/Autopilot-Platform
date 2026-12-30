@@ -9,6 +9,8 @@ const emit = defineEmits<{ close: [] }>();
 
 const MAX_LOG_CHARS = 800_000;
 const MAX_SSE_ERRORS = 3;
+const RECONNECT_DELAY_MS = 1_500;
+const STABLE_STREAM_MS = 15_000;
 type LogState = "loading" | "connecting" | "streaming" | "reconnecting" | "ended" | "error";
 const logText = ref("");
 const state = ref<LogState>("loading");
@@ -17,6 +19,12 @@ const preEl = ref<HTMLElement | null>(null);
 const following = ref(true);
 const newLog = ref(false);
 const retry = ref(0);
+let rangeResetCount = 0;
+
+function manualReconnect() {
+  rangeResetCount = 0;
+  retry.value += 1;
+}
 const title = computed(() => `任务日志 ${props.jobId.length > 12 ? props.jobId.slice(0, 12) + "…" : props.jobId}`);
 const stateLabel = computed(() => ({
   loading: "正在加载历史日志",
@@ -75,15 +83,28 @@ function toggleFollow() {
   }
 }
 
-watch([() => props.jobId, retry], async ([jobId], _previous, onCleanup) => {
+watch([() => props.jobId, retry], async ([jobId], previous, onCleanup) => {
+  if (previous && previous[0] !== jobId) {
+    rangeResetCount = 0;
+  }
   const request = new AbortController();
   let source: EventSource | undefined;
+  let reconnectTimer = 0;
   let loadedBytes = 0;
   let errorCount = 0;
 
+  function closeCurrentSource() {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = 0;
+    if (source) {
+      source.close();
+      source = undefined;
+    }
+  }
+
   onCleanup(() => {
     request.abort();
-    source?.close();
+    closeCurrentSource();
   });
   state.value = "loading";
   error.value = "";
@@ -92,6 +113,92 @@ watch([() => props.jobId, retry], async ([jobId], _previous, onCleanup) => {
   newLog.value = false;
   const path = `/api/v1/jobs/${encodeURIComponent(jobId)}/logs`;
   const signal = request.signal;
+
+  async function connectStream() {
+    if (signal.aborted) return;
+    closeCurrentSource();
+    state.value = errorCount > 0 ? "reconnecting" : "connecting";
+    const tokenRes = await sessionFetch(`${path}/stream-token`, { method: "POST", signal });
+    if (!tokenRes.ok) throw await parseApiError(tokenRes);
+    const tokenOut: { access_token?: string } = await tokenRes.json();
+    if (signal.aborted) return;
+    const token = tokenOut.access_token?.trim();
+    if (!token) throw new Error("未获取到实时日志凭据。");
+    const params = new URLSearchParams({ access_token: token, since: String(loadedBytes) });
+    const nextSource = new EventSource(`${path}/stream?${params}`);
+    source = nextSource;
+    let openedAt: number | undefined;
+    const isCurrent = () => !signal.aborted && source === nextSource;
+
+    nextSource.onopen = () => {
+      if (!isCurrent()) return;
+      openedAt = performance.now();
+      state.value = "streaming";
+    };
+    function consumeLog(event: MessageEvent, reset: boolean) {
+      if (!isCurrent()) return;
+      try {
+        const data = JSON.parse(event.data) as { start?: number; offset?: number; text?: string };
+        const offset = Number(data.offset);
+        if (typeof data.text !== "string" || !Number.isSafeInteger(offset) || offset < 0) return;
+        if (reset) {
+          logText.value = data.text.slice(-MAX_LOG_CHARS);
+        } else {
+          if (offset <= loadedBytes) return;
+          if (data.start !== undefined && data.start !== loadedBytes) {
+            // An unexpected byte range needs a fresh snapshot to avoid duplicating or skipping text.
+            closeCurrentSource();
+            rangeResetCount += 1;
+            if (rangeResetCount >= MAX_SSE_ERRORS) {
+              state.value = "error";
+              error.value = "实时日志偏移异常，请点击「重新连接」重试。";
+              return;
+            }
+            retry.value++;
+            return;
+          }
+          logText.value = (logText.value + data.text).slice(-MAX_LOG_CHARS);
+        }
+        loadedBytes = offset;
+        errorCount = 0;
+        rangeResetCount = 0;
+        state.value = "streaming";
+        if (following.value) scrollToBottom();
+        else newLog.value = true;
+      } catch {
+        // 继续读取后续可解析的日志事件。
+      }
+    }
+    nextSource.onmessage = (event) => consumeLog(event, false);
+    nextSource.addEventListener("reset", (event) => consumeLog(event as MessageEvent, true));
+    nextSource.addEventListener("end", () => {
+      if (!isCurrent()) return;
+      state.value = "ended";
+      closeCurrentSource();
+    });
+    nextSource.onerror = () => {
+      if (!isCurrent()) return;
+      // Close immediately so EventSource never loops on a stale URL or expired stream token.
+      closeCurrentSource();
+      const ranStable = openedAt !== undefined && performance.now() - openedAt >= STABLE_STREAM_MS;
+      if (ranStable) errorCount = 0;
+      errorCount += 1;
+      if (errorCount >= MAX_SSE_ERRORS) {
+        state.value = "error";
+        error.value = "实时日志连接已关闭，可以重新连接。";
+        return;
+      }
+      state.value = "reconnecting";
+      reconnectTimer = window.setTimeout(() => {
+        void connectStream().catch((cause) => {
+          if (signal.aborted) return;
+          state.value = "error";
+          error.value = apiErrorMessage(cause);
+        });
+      }, RECONNECT_DELAY_MS);
+    };
+  }
+
   try {
     const res = await sessionFetch(`${path}?tail=200000`, { signal });
     if (res.ok) {
@@ -105,66 +212,7 @@ watch([() => props.jobId, retry], async ([jobId], _previous, onCleanup) => {
       throw await parseApiError(res);
     }
 
-    if (signal.aborted) return;
-    state.value = "connecting";
-    const tokenRes = await sessionFetch(`${path}/stream-token`, { method: "POST", signal });
-    if (!tokenRes.ok) throw await parseApiError(tokenRes);
-    const tokenOut: { access_token?: string } = await tokenRes.json();
-    if (signal.aborted) return;
-    const token = tokenOut.access_token?.trim();
-    if (!token) throw new Error("未获取到实时日志凭据。");
-    const params = new URLSearchParams({ access_token: token, since: String(loadedBytes) });
-    source = new EventSource(`${path}/stream?${params}`);
-    source.onopen = () => {
-      if (signal.aborted) return;
-      errorCount = 0;
-      state.value = "streaming";
-    };
-    function consumeLog(event: MessageEvent, reset: boolean) {
-      if (signal.aborted) return;
-      try {
-        const data = JSON.parse(event.data) as { start?: number; offset?: number; text?: string };
-        const offset = Number(data.offset);
-        if (typeof data.text !== "string" || !Number.isSafeInteger(offset) || offset < 0) return;
-        if (reset) {
-          logText.value = data.text.slice(-MAX_LOG_CHARS);
-        } else {
-          if (offset <= loadedBytes) return;
-          if (data.start !== undefined && data.start !== loadedBytes) {
-            // An unexpected byte range needs a fresh snapshot to avoid duplicating or skipping text.
-            source?.close();
-            retry.value++;
-            return;
-          }
-          logText.value = (logText.value + data.text).slice(-MAX_LOG_CHARS);
-        }
-        loadedBytes = offset;
-        errorCount = 0;
-        state.value = "streaming";
-        if (following.value) scrollToBottom();
-        else newLog.value = true;
-      } catch {
-        // 继续读取后续可解析的日志事件。
-      }
-    }
-    source.onmessage = (event) => consumeLog(event, false);
-    source.addEventListener("reset", (event) => consumeLog(event as MessageEvent, true));
-    source.addEventListener("end", () => {
-      if (signal.aborted) return;
-      state.value = "ended";
-      source?.close();
-    });
-    source.onerror = () => {
-      if (signal.aborted) return;
-      errorCount += 1;
-      if (source?.readyState === EventSource.CLOSED || errorCount >= MAX_SSE_ERRORS) {
-        state.value = "error";
-        error.value = "实时日志连接已关闭，可以重新连接。";
-        source?.close();
-      } else {
-        state.value = "reconnecting";
-      }
-    };
+    await connectStream();
   } catch (cause) {
     if (signal.aborted) return;
     state.value = "error";
@@ -211,7 +259,7 @@ watch([() => props.jobId, retry], async ([jobId], _previous, onCleanup) => {
       </template>
     </div>
     <template #actions>
-      <button v-if="state === 'error'" type="button" class="small" @click="retry++">重新连接</button>
+      <button v-if="state === 'error'" type="button" class="small" @click="manualReconnect">重新连接</button>
       <button type="button" class="small" :aria-pressed="following" @click="toggleFollow">
         {{ following ? "暂停跟随" : "跟随最新日志" }}
       </button>

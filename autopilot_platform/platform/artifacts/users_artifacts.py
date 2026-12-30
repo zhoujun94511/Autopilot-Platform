@@ -7,7 +7,7 @@ from ..core import api_messages as msg
 from pathlib import Path
 
 # noinspection PyPackageRequirements
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 # noinspection PyPackageRequirements
 from sqlalchemy.orm import Session
@@ -628,6 +628,34 @@ def _should_refresh_existing_artifact(
     return False
 
 
+class ArtifactQuotaExceeded(ValueError):
+    """Per-project artifact quota (count / total size) would be exceeded."""
+
+
+def _assert_artifact_project_quota(db: Session, project_id: str, incoming_bytes: int) -> None:
+    from ..core.settings import artifact_project_max_count, artifact_project_max_mb
+
+    pid = (project_id or "").strip()
+    if not pid:
+        return
+    max_n = artifact_project_max_count()
+    if max_n > 0:
+        n = db.scalar(select(func.count()).select_from(ArtifactRow).where(ArtifactRow.project_id == pid))
+        if int(n or 0) >= max_n:
+            raise ArtifactQuotaExceeded(
+                f"Project artifact count limit reached: {max_n} (MC_ARTIFACT_PROJECT_MAX_COUNT)"
+            )
+    max_mb = artifact_project_max_mb()
+    if max_mb > 0:
+        total = db.scalar(
+            select(func.coalesce(func.sum(ArtifactRow.size_bytes), 0)).where(ArtifactRow.project_id == pid)
+        )
+        if int(total or 0) + int(incoming_bytes) > max_mb * 1024 * 1024:
+            raise ArtifactQuotaExceeded(
+                f"Project artifact size limit exceeded: {max_mb} MB (MC_ARTIFACT_PROJECT_MAX_MB)"
+            )
+
+
 def save_artifact_zip(
     db: Session,
     *,
@@ -653,6 +681,7 @@ def save_artifact_zip(
     pid = (project_id or "").strip()
     if auth is not None:
         assert_can_write_project(db, auth, pid)
+    _assert_artifact_project_quota(db, pid, size_bytes)
     aid = new_id()
     store = get_artifact_store()
     if source is not None:
@@ -826,8 +855,7 @@ def list_artifacts(
     project_id: str = "",
     auth: AuthContext | None = None,
 ) -> tuple[list[ArtifactOut], int]:
-    from ..authz.acl import can_access_resource
-    from ..core.list_page import slice_page
+    from ..authz.acl import resource_visibility_clause
     from ..services.shared.pagination import paginate
 
     pid = (project_id or "").strip()
@@ -840,23 +868,18 @@ def list_artifacts(
         stmt = stmt.where(ArtifactRow.project_id == pid)
     size = max(1, min(200, int(page_size)))
     pg = max(1, int(page))
-    if pid or auth is None:
-        rows, total = paginate(db, stmt, page=pg, page_size=size)
-        return [artifact_to_out(r) for r in rows], total
-    rows = list(db.scalars(stmt).all())
-    filtered = [
-        artifact_to_out(r)
-        for r in rows
-        if can_access_resource(
+    if not pid and auth is not None:
+        vis = resource_visibility_clause(
             db,
             auth,
             resource_type="artifact",
-            resource_id=str(r.id),
-            project_id=str(r.project_id or ""),
-            owner_username=str(r.uploaded_by or ""),
+            id_col=ArtifactRow.id,
+            project_id_col=ArtifactRow.project_id,
         )
-    ]
-    return slice_page(filtered, page=pg, page_size=size)
+        if vis is not None:
+            stmt = stmt.where(vis)
+    rows, total = paginate(db, stmt, page=pg, page_size=size)
+    return [artifact_to_out(r) for r in rows], total
 
 
 def get_artifact(db: Session, artifact_id: str) -> ArtifactRow | None:
@@ -867,25 +890,48 @@ def _artifact_has_active_references(db: Session, artifact_id: str) -> bool:
     from autopilot_platform.core.constants import JobStatus
     from ..core.models import DeviceRow, JobRow
 
-    jobs = list(db.scalars(select(JobRow).where(JobRow.artifact_id == artifact_id)).all())
-    active = {
+    active = (
         JobStatus.PENDING.value,
         JobStatus.CLAIMED.value,
         JobStatus.RUNNING.value,
-    }
-    if any(job.status in active for job in jobs):
-        return True
-    cancelled_ids = [job.id for job in jobs if job.status == JobStatus.CANCELLED.value]
-    if cancelled_ids and db.scalars(
-        select(DeviceRow).where(DeviceRow.busy_job_id.in_(cancelled_ids))
-    ).first() is not None:
-        return True
-    return db.scalars(
-        select(ScheduleRow).where(
-            ScheduleRow.artifact_id == artifact_id,
-            ScheduleRow.enabled.is_(True),
+    )
+    has_active_job = db.scalar(
+        select(
+            select(JobRow.id)
+            .where(
+                JobRow.artifact_id == artifact_id,
+                JobRow.status.in_(active),
+            )
+            .exists()
         )
-    ).first() is not None
+    )
+    if has_active_job:
+        return True
+    has_busy_cancelled = db.scalar(
+        select(
+            select(DeviceRow.id)
+            .join(JobRow, DeviceRow.busy_job_id == JobRow.id)
+            .where(
+                JobRow.artifact_id == artifact_id,
+                JobRow.status == JobStatus.CANCELLED.value,
+            )
+            .exists()
+        )
+    )
+    if has_busy_cancelled:
+        return True
+    return bool(
+        db.scalar(
+            select(
+                select(ScheduleRow.id)
+                .where(
+                    ScheduleRow.artifact_id == artifact_id,
+                    ScheduleRow.enabled.is_(True),
+                )
+                .exists()
+            )
+        )
+    )
 
 
 def delete_artifact(db: Session, artifact_id: str, auth: AuthContext | None = None) -> bool:

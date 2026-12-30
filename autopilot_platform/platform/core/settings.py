@@ -382,8 +382,16 @@ def production_security_errors() -> tuple[str, ...]:
         errors.append(
             "MC_SAML_ENABLED=1 时 MC_SAML_FRONTEND_REDIRECT 禁止指向明文回环地址（http://127.0.0.1 或 http://localhost）"
         )
-    if is_production() and not (os.environ.get("MC_CORS_ORIGINS") or "").strip():
-        errors.append("MC_CORS_ORIGINS 未配置（生产须显式允许跨域源）")
+    if is_production():
+        raw_cors = (os.environ.get("MC_CORS_ORIGINS") or "").strip()
+        if not raw_cors:
+            errors.append("MC_CORS_ORIGINS 未配置（生产须显式允许跨域源）")
+        else:
+            cors_origins = [x.strip() for x in raw_cors.split(",") if x.strip()]
+            if "*" in cors_origins:
+                errors.append(
+                    "MC_CORS_ORIGINS 生产环境不允许通配符 '*'（与 allow_credentials=True 冲突）"
+                )
     from .tls import production_https_errors, validate_tls_files
 
     errors.extend(validate_tls_files())
@@ -423,6 +431,16 @@ def validate_bind_security(host: str | None = None) -> None:
 def artifact_max_mb() -> int:
     """工程制品 zip 上传上限（MB）；0=不限。"""
     return _cfg_int("MC_ARTIFACT_MAX_MB", "512", minimum=0)
+
+
+def artifact_project_max_count() -> int:
+    """Per-project artifact count cap; 0 = unlimited."""
+    return _cfg_int("MC_ARTIFACT_PROJECT_MAX_COUNT", "0", minimum=0)
+
+
+def artifact_project_max_mb() -> int:
+    """Per-project total artifact size cap (MB); 0 = unlimited."""
+    return _cfg_int("MC_ARTIFACT_PROJECT_MAX_MB", "0", minimum=0)
 
 
 def jwt_expire_hours() -> int:
@@ -798,6 +816,16 @@ def saml_allow_unsigned() -> bool:
     return v in ("1", "true", "yes", "on")
 
 
+def saml_allow_idp_initiated() -> bool:
+    """Allow IdP-initiated SSO (no InResponseTo / no ``mc_saml_req_id`` cookie).
+
+    Env ``MC_SAML_ALLOW_IDP_INITIATED`` (default off). When off, the ACS requires the
+    SP-initiated request cookie and a matching InResponseTo (anti login-CSRF).
+    """
+    v = os.environ.get("MC_SAML_ALLOW_IDP_INITIATED", "0").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
 def saml_idp_cert_pem() -> str:
     """IdP 签名校验证书 PEM。优先 MC_SAML_IDP_CERT（可含 \\n），否则读 MC_SAML_IDP_CERT_FILE。"""
     raw = os.environ.get("MC_SAML_IDP_CERT", "").strip()
@@ -830,6 +858,27 @@ def saml_clock_skew_sec() -> int:
 def job_stale_sec() -> int:
     """claimed/running 超过该秒数视为僵死，可被回收。0=关闭。"""
     return _cfg_int("MC_JOB_STALE_SEC", "3600", minimum=0)
+
+
+def job_max_reclaim_retries() -> int:
+    """设备失联时 reclaim_stale_jobs 最多退回 pending 的次数（默认 5；超限标失败）。"""
+    try:
+        return max(0, int(os.environ.get("MC_JOB_MAX_RECLAIM_RETRIES", "5")))
+    except ValueError:
+        return 5
+
+
+def pat_last_used_debounce_sec() -> int:
+    """PAT last_used_at 写入节流秒数（默认 60；0 表示每次都写）。"""
+    try:
+        return max(0, int(os.environ.get("MC_PAT_LAST_USED_DEBOUNCE_SEC", "60")))
+    except ValueError:
+        return 60
+
+
+def claim_scan_limit() -> int:
+    """claim_job 单次扫描 pending 候选的最大行数（默认 50，上限 1000）。"""
+    return min(1000, _cfg_int("MC_CLAIM_SCAN_LIMIT", "50", minimum=1))
 
 
 def alert_webhook_url() -> str:

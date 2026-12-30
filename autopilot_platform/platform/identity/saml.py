@@ -30,6 +30,8 @@ from ..core.models import UserRow, new_id
 from ..core.security import hash_password
 from ..core.settings import (
     saml_acs_url,
+    is_production,
+    saml_allow_idp_initiated,
     saml_allow_unsigned,
     saml_auto_provision,
     saml_clock_skew_sec,
@@ -75,6 +77,7 @@ _CONSUMED_ASSERTIONS: dict[str, float] = {}
 _REPLAY_TTL_SEC = 3600.0
 _REPLAY_MAX_ENTRIES = 4096
 _SAML_REPLAY_DB_PREFIX = "saml_rp:"
+_REPLAY_STORE_ERROR = "SAML replay store unavailable; login rejected (fail closed)"
 
 
 def _resolve_db_session(db: Session | None) -> tuple[Session | None, bool]:
@@ -96,6 +99,8 @@ def _consume_assertion_db(
 ) -> None:
     sess, owns = _resolve_db_session(db)
     if sess is None:
+        if is_production():
+            raise ValueError(_REPLAY_STORE_ERROR)
         return
     try:
         from sqlalchemy import delete
@@ -129,8 +134,10 @@ def _consume_assertion_db(
     except IntegrityError as exc:
         sess.rollback()
         raise ValueError("SAML Assertion replay detected") from exc
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         sess.rollback()
+        if is_production():
+            raise ValueError(_REPLAY_STORE_ERROR) from exc
     finally:
         if owns:
             sess.close()
@@ -365,8 +372,11 @@ def _validate_in_response_to(
     outer_root: Any, verified_root: Any, expected_in_response_to: str
 ) -> None:
     expected = (expected_in_response_to or "").strip()
+    allow_idp_initiated = saml_allow_idp_initiated()
     if not expected:
-        return
+        if allow_idp_initiated:
+            return
+        raise ValueError("SAML request binding cookie missing (InResponseTo required)")
     found: list[str] = []
     for candidate in (outer_root, verified_root):
         if _local(candidate.tag) == "Response":
@@ -378,6 +388,8 @@ def _validate_in_response_to(
             irt = (el.get("InResponseTo") or "").strip()
             if irt:
                 found.append(irt)
+    if not found and not allow_idp_initiated:
+        raise ValueError("SAML Response missing InResponseTo")
     for irt in found:
         if irt != expected:
             raise ValueError(f"SAML InResponseTo mismatch: {irt!r}")

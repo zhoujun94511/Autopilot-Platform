@@ -201,6 +201,7 @@ Web 登录 `http://127.0.0.1:5173`（默认 `admin` / `admin`）后操作。
    - 上传校验：后缀、单包大小（`MC_APP_BUILD_MAX_MB`）、ZIP 魔数
    - 同项目 `sha256` 去重（复用既有记录，`reused=true`）
    - 项目配额：`MC_APP_BUILD_MAX_COUNT` / `MC_APP_BUILD_MAX_TOTAL_MB`
+   - 工程制品项目配额（默认 0=不限）：`MC_ARTIFACT_PROJECT_MAX_COUNT` / `MC_ARTIFACT_PROJECT_MAX_MB`；上传路由由 `BodyLimitMiddleware` 在解析 multipart 前按 `Content-Length` / 流式计数拒绝超限（413）
    - 超期清理：`MC_APP_BUILD_RETENTION_DAYS` + `POST /app-builds/purge`
    - ACL：`resource_type=app_build`（与制品同级分享）
 3. **批跑 Job** — 同时引用 `artifact_id`（或 `project_dir`）与可选 `app_build_id` + 设备
@@ -270,6 +271,7 @@ Web 登录 `http://127.0.0.1:5173`（默认 `admin` / `admin`）后操作。
 | `MC_SAML_IDP_CERT_FILE`    | 证书文件路径（优先于非 PEM 的 CERT 值）              |
 | `MC_SAML_CLOCK_SKEW_SEC`   | Conditions 时钟偏差，默认 120                 |
 | `MC_SAML_ALLOW_UNSIGNED=1` | **仅联调**跳过签名；生产务必关                      |
+| `MC_SAML_ALLOW_IDP_INITIATED=1` | 允许 IdP 发起的 SSO（无 InResponseTo / 请求 cookie）；默认关，ACS 强制要求 SP 发起并匹配 InResponseTo；生产重放存储不可用时登录 fail-closed |
 
 - 生产路径：未允许 unsigned 时**必须**配置证书并校验签名；顺带校验 Audience / NotBefore / NotOnOrAfter
 - SP metadata 在已配证书且非 unsigned 时 `WantAssertionsSigned=true`

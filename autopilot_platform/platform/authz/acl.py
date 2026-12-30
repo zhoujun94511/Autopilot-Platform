@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from ..core import api_messages as msg
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, and_, false, or_, select
 from sqlalchemy.orm import Session
 
 from autopilot_platform.core.schemas import AclGrantIn, AclGrantOut
 
 from ..auth import AuthContext, pat_scope_allows_target
 from ..core.list_page import slice_page
-from ..core.models import ResourceAclRow, UserRow, db_get, new_id
+from ..core.models import OrganizationMemberRow, ProjectRow, ResourceAclRow, UserRow, db_get, new_id
 from ..tenancy.projects import is_platform_admin, visible_project_filter
 
 
@@ -414,6 +414,177 @@ def window_after_acl(rows: list, *, allow, limit: int, offset: int) -> list:
     return out
 
 
+def in_clause_chunked(
+    col,
+    values: set[str] | list[str] | tuple[str, ...],
+    *,
+    chunk_size: int = 500,
+) -> ColumnElement[bool]:
+    """Build a bounded-parameter ``IN`` predicate (chunked to stay below DB bind limits)."""
+    items = sorted({str(v) for v in values if v})
+    if not items:
+        return false()
+    if len(items) <= chunk_size:
+        return col.in_(items)
+    return or_(
+        *(col.in_(items[i : i + chunk_size]) for i in range(0, len(items), chunk_size))
+    )
+
+
+def runner_scope_project_clause(
+    project_id_col,
+    *,
+    org_id: str = "",
+    project_ids: tuple[str, ...] | list[str] = (),
+) -> ColumnElement[bool] | None:
+    """SQL equivalent of ``runner_scope_allows_project``. None means unrestricted."""
+    oid = (org_id or "").strip()
+    allowed = tuple(str(p).strip() for p in (project_ids or ()) if str(p).strip())
+    if not oid and not allowed:
+        return None
+    parts: list[ColumnElement[bool]] = [
+        project_id_col.is_not(None),
+        project_id_col != "",
+    ]
+    if allowed:
+        parts.append(in_clause_chunked(project_id_col, allowed))
+    if oid:
+        parts.append(
+            project_id_col.in_(select(ProjectRow.id).where(ProjectRow.org_id == oid))
+        )
+    return and_(*parts)
+
+
+def _pat_scope_project_clause(
+    auth: AuthContext, project_id_col
+) -> ColumnElement[bool] | None:
+    if not (getattr(auth, "token_id", "") or "").strip():
+        return None
+    tok_proj = (getattr(auth, "token_project_id", "") or "").strip()
+    tok_org = (getattr(auth, "token_org_id", "") or "").strip()
+    if not tok_proj and not tok_org:
+        return None
+    parts: list[ColumnElement[bool]] = [
+        project_id_col.is_not(None),
+        project_id_col != "",
+    ]
+    if tok_proj:
+        parts.append(project_id_col == tok_proj)
+    if tok_org:
+        parts.append(
+            project_id_col.in_(
+                select(ProjectRow.id).where(ProjectRow.org_id == tok_org)
+            )
+        )
+    return and_(*parts)
+
+
+def resource_visibility_clause(
+    db: Session,
+    auth: AuthContext,
+    *,
+    resource_type: str,
+    id_col,
+    project_id_col,
+) -> ColumnElement[bool] | None:
+    """Push ``can_access_resource`` visibility rules into a SQL ``WHERE`` clause.
+
+    Returns ``None`` when the caller is an unrestricted platform admin (sees all rows,
+    including legacy rows with empty/NULL ``project_id``), or a SQLAlchemy boolean
+    expression (possibly ``false()``) otherwise.
+    """
+    rtype = (resource_type or "").strip().lower()
+    if rtype not in RESOURCE_TYPES:
+        return false()
+
+    pat_clause = _pat_scope_project_clause(auth, project_id_col)
+
+    if is_platform_admin(auth):
+        return pat_clause
+
+    if auth.kind == "user":
+        allowed_projects = visible_project_filter(db, auth) or set()
+        branches: list[ColumnElement[bool]] = []
+        if allowed_projects:
+            branches.append(in_clause_chunked(project_id_col, allowed_projects))
+        has_any_acl = (
+            db.scalar(
+                select(ResourceAclRow.id)
+                .where(
+                    ResourceAclRow.resource_type == rtype,
+                    ResourceAclRow.user_id == auth.user_id,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+        if has_any_acl:
+            acl_subq = select(ResourceAclRow.resource_id).where(
+                ResourceAclRow.resource_type == rtype,
+                ResourceAclRow.user_id == auth.user_id,
+            )
+            org_proj_subq = select(ProjectRow.id).where(
+                ProjectRow.org_id.is_not(None),
+                ProjectRow.org_id != "",
+                ProjectRow.org_id.in_(
+                    select(OrganizationMemberRow.org_id).where(
+                        OrganizationMemberRow.user_id == auth.user_id
+                    )
+                ),
+            )
+            acl_branch: ColumnElement[bool] = and_(
+                id_col.in_(acl_subq),
+                project_id_col.in_(org_proj_subq),
+            )
+            if pat_clause is not None:
+                acl_branch = and_(acl_branch, pat_clause)
+            branches.append(acl_branch)
+        if not branches:
+            return false()
+        return branches[0] if len(branches) == 1 else or_(*branches)
+
+    if auth.kind == "runner":
+        from autopilot_platform.core.constants import JobStatus
+        from ..core.models import JobRow
+
+        rid = (auth.runner_id or "").strip()
+        write_ok = (JobStatus.CLAIMED.value, JobStatus.RUNNING.value)
+        job_conds: list[ColumnElement[bool]] = []
+        if rid:
+            job_conds.append(JobRow.runner_id == rid)
+            scope_clause = runner_scope_project_clause(
+                JobRow.project_id,
+                org_id=auth.org_id,
+                project_ids=auth.project_ids,
+            )
+            if scope_clause is not None:
+                job_conds.append(scope_clause)
+        else:
+            job_conds.append(JobRow.status.in_(write_ok))
+
+        if rtype == "job":
+            clause: ColumnElement[bool] = id_col.in_(
+                select(JobRow.id).where(*job_conds)
+            )
+        elif rtype == "artifact":
+            clause = id_col.in_(
+                select(JobRow.artifact_id).where(
+                    JobRow.artifact_id.is_not(None), *job_conds
+                )
+            )
+        elif rtype == "app_build":
+            clause = id_col.in_(
+                select(JobRow.app_build_id).where(
+                    JobRow.app_build_id.is_not(None), *job_conds
+                )
+            )
+        else:
+            return false()
+        return and_(clause, pat_clause) if pat_clause is not None else clause
+
+    return false()
+
+
 # re-export helpers
 __all__ = [
     "RESOURCE_TYPES",
@@ -424,8 +595,11 @@ __all__ = [
     "filter_resources_by_acl",
     "grant_acl",
     "has_acl",
+    "in_clause_chunked",
     "list_acl",
+    "resource_visibility_clause",
     "revoke_acl",
     "runner_can_access_assigned_resource",
+    "runner_scope_project_clause",
     "window_after_acl",
 ]

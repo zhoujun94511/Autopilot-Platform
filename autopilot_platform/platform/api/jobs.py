@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from autopilot_platform.core.schemas import (
+    FailureTriageOut,
     JobCreate,
     JobListPage,
     JobOut,
@@ -159,6 +160,7 @@ async def api_claim_job(
             if remaining <= 0:
                 return None
             await asyncio.sleep(min(interval, remaining))
+            interval = min(2.0, interval * 2.0)
     except PermissionError as exc:
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
@@ -744,6 +746,37 @@ def api_retry_job(
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/triage", response_model=FailureTriageOut)
+def api_triage_job_failure(
+    job_id: str,
+    use_llm: bool = Query(True, description="是否启用 LLM 增强失败归因与修复建议"),
+    db: Session = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+) -> FailureTriageOut:
+    """对任务失败报告进行确定性预分类与可选 LLM 增强归因。"""
+    j = db_get(db, JobRow, job_id)
+    if j is None:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=msg.JOB_NOT_FOUND)
+    try:
+        acl_svc.assert_can_access_resource(
+            db,
+            auth,
+            resource_type="job",
+            resource_id=job_id,
+            project_id=j.project_id or "",
+            owner_username=j.created_by or "",
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    from ..ai.failure_triage import triage_job_failure
+
+    try:
+        result = triage_job_failure(db, job_id, use_llm=use_llm)
+    except LookupError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return FailureTriageOut.model_validate(result)
 
 
 @router.post("/reports/purge", response_model=ReportPurgeOut)

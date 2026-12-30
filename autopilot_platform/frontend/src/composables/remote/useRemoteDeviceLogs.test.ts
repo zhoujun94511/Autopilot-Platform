@@ -109,3 +109,77 @@ it("opens one log connection when multiple log filters are pending and closes it
   app = undefined;
   expect(current.close).toHaveBeenCalledOnce();
 });
+
+it("clears buffered logs on session switch, guards unsafe regexes, and defers blob URL revocation", async () => {
+  vi.useFakeTimers();
+  const sources: Array<{ onmessage?: (ev: { data: string }) => void; close: ReturnType<typeof vi.fn> }> = [];
+  class FakeEventSource {
+    onmessage?: (ev: { data: string }) => void;
+    close = vi.fn();
+    constructor() {
+      sources.push(this);
+    }
+  }
+  vi.stubGlobal("EventSource", FakeEventSource);
+  const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:log-test");
+  const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+  remoteDialogState.value = {
+    mode: "controller",
+    device: { id: "device-1" } as Device,
+    session: { id: "session-1" } as RemoteSessionInfo,
+    resolve: vi.fn(),
+  };
+  vi.spyOn(remoteApi, "apiCreateDeviceLogStreamToken").mockResolvedValue({
+    access_token: "tok",
+    expires_in: 120,
+    token_type: "bearer",
+  });
+
+  let logs!: ReturnType<typeof useRemoteDeviceLogs>;
+  app = createApp({ setup: () => {
+    logs = useRemoteDeviceLogs("ios");
+    return () => null;
+  } });
+  app.mount(document.createElement("div"));
+  await vi.waitFor(() => expect(sources).toHaveLength(1));
+
+  sources[0].onmessage?.({ data: "<Info> May 1 10:00:00 host SpringBoard[10]: hello world" });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(logs.totalCount.value).toBe(1);
+
+  // Safe regex checks: invalid syntax, >200 chars, nested quantifier ReDoS
+  logs.regexOn.value = true;
+  logs.grep.value = "[unclosed";
+  expect(logs.searchErr.value).toBe(true);
+  expect(logs.visibleLines.value).toEqual([]);
+
+  logs.grep.value = "a".repeat(201);
+  expect(logs.searchErr.value).toBe(true);
+
+  logs.grep.value = "(a+)+";
+  expect(logs.searchErr.value).toBe(true);
+
+  logs.grep.value = "SpringBoard";
+  expect(logs.searchErr.value).toBe(false);
+  expect(logs.visibleLines.value).toHaveLength(1);
+
+  // Deferred URL.revokeObjectURL on save()
+  logs.save();
+  expect(createUrl).toHaveBeenCalledOnce();
+  expect(revokeUrl).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(revokeUrl).toHaveBeenCalledExactlyOnceWith("blob:log-test");
+
+  // Switching session clears previous log buffer
+  remoteDialogState.value = {
+    mode: "controller",
+    device: { id: "device-2" } as Device,
+    session: { id: "session-2" } as RemoteSessionInfo,
+    resolve: vi.fn(),
+  };
+  await nextTick();
+  expect(logs.totalCount.value).toBe(0);
+  expect(logs.visibleLines.value).toEqual([]);
+});

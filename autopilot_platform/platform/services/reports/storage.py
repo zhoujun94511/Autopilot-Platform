@@ -21,7 +21,6 @@ from .compare import compare_case_lists, refine_verdict
 from autopilot_platform.core.schemas import ReportIndex
 
 from autopilot_platform.core.constants import JobStatus
-from ...core.list_page import slice_page
 from ...core.models import ArtifactRow, AppBuildRow, JobRow, ProjectRow, ReportRow, db_get, new_id, utcnow
 from ...core.settings import job_report_retention_days, reports_root
 from ..execution.job_claims import lock_job_upload_claim, require_job_upload_claim
@@ -287,7 +286,7 @@ def list_reports(
     platform: str = "",
     auth=None,
 ) -> tuple[list[ReportIndex], int]:
-    from ...authz.acl import can_access_resource
+    from ...authz.acl import resource_visibility_clause
 
     q = (
         select(ReportRow)
@@ -303,8 +302,11 @@ def list_reports(
 
         assert_can_access_project(db, auth, pid)
     org_id = (auth.org_id or "") if auth else ""
-    need_job_join = bool(pid or plat or org_id)
-    if need_job_join or aid or bid:
+    need_auth_filter = auth is not None and not pid
+    need_job_join = bool(pid or plat or org_id or aid or bid)
+    if need_auth_filter:
+        q = q.join(JobRow, ReportRow.job_id == JobRow.id)
+    elif need_job_join:
         q = q.outerjoin(JobRow, ReportRow.job_id == JobRow.id)
     if org_id:
         q = q.where(JobRow.project_id.in_(select(ProjectRow.id).where(ProjectRow.org_id == org_id)))
@@ -322,21 +324,19 @@ def list_reports(
             (ReportRow.app_build_id == bid)
             | ((ReportRow.app_build_id.is_(None)) & (JobRow.app_build_id == bid))
         )
+    if need_auth_filter:
+        vis = resource_visibility_clause(
+            db,
+            auth,
+            resource_type="job",
+            id_col=JobRow.id,
+            project_id_col=JobRow.project_id,
+        )
+        if vis is not None:
+            q = q.where(vis)
     size = max(1, min(200, int(page_size)))
     pg = max(1, int(page))
-    if auth is None or pid:
-        rows, total = paginate(db, q, page=pg, page_size=size)
-        job_ids = list({r.job_id for r in rows if r.job_id})
-        jobs_by_id = (
-            {
-                j.id: j
-                for j in db.scalars(select(JobRow).where(JobRow.id.in_(job_ids))).all()
-            }
-            if job_ids
-            else {}
-        )
-        return [report_to_index(db, r, jobs_by_id.get(r.job_id)) for r in rows], total
-    rows = list(db.scalars(q).all())
+    rows, total = paginate(db, q, page=pg, page_size=size)
     job_ids = list({r.job_id for r in rows if r.job_id})
     jobs_by_id = (
         {
@@ -346,22 +346,7 @@ def list_reports(
         if job_ids
         else {}
     )
-    filtered: list[ReportIndex] = []
-    for r in rows:
-        job = jobs_by_id.get(r.job_id)
-        if job is None:
-            continue
-        if not can_access_resource(
-            db,
-            auth,
-            resource_type="job",
-            resource_id=job.id,
-            project_id=job.project_id or "",
-            owner_username=job.created_by or "",
-        ):
-            continue
-        filtered.append(report_to_index(db, r, job))
-    return slice_page(filtered, page=pg, page_size=size)
+    return [report_to_index(db, r, jobs_by_id.get(r.job_id)) for r in rows], total
 
 
 def _report_snapshot(db: Session, job_id: str, auth=None) -> dict:
@@ -476,6 +461,70 @@ def compare_reports(db: Session, left_job_id: str, right_job_id: str, auth=None)
     }
 
 
+def _cleanup_superseded_report_files(
+    dest_dir: Path,
+    *,
+    keep_paths: set[str],
+    old_paths: list[str],
+) -> None:
+    """After DB commit, remove superseded versioned report files/evidence dirs inside ``dest_dir``."""
+    try:
+        resolved_dest = dest_dir.resolve()
+    except OSError:
+        return
+    if not resolved_dest.is_dir():
+        return
+
+    keep_resolved: set[Path] = set()
+    for raw in keep_paths:
+        text = (raw or "").strip()
+        if not text:
+            continue
+        try:
+            keep_resolved.add(Path(text).resolve())
+        except OSError:
+            continue
+
+    candidates: set[Path] = set()
+    for raw in old_paths:
+        text = (raw or "").strip()
+        if not text:
+            continue
+        try:
+            candidates.add(Path(text).resolve())
+        except OSError:
+            continue
+
+    try:
+        for entry in resolved_dest.iterdir():
+            name = entry.name
+            if name.startswith(_EVIDENCE_VERSION_PREFIX) or name.startswith(".report-"):
+                try:
+                    candidates.add(entry.resolve())
+                except OSError:
+                    continue
+    except OSError as exc:
+        log.warning("failed to scan superseded report files in %s: %s", resolved_dest, exc)
+
+    for candidate in candidates:
+        if candidate in keep_resolved or candidate == resolved_dest:
+            continue
+        try:
+            candidate.relative_to(resolved_dest)
+        except ValueError:
+            continue
+        name = candidate.name
+        if not (name.startswith(_EVIDENCE_VERSION_PREFIX) or name.startswith(".report-")):
+            continue
+        try:
+            if candidate.is_dir():
+                shutil.rmtree(candidate)
+            elif candidate.exists():
+                candidate.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("failed to clean up superseded report path %s: %s", candidate, exc)
+
+
 def store_job_report(
     db: Session,
     job_id: str,
@@ -544,6 +593,12 @@ def store_job_report(
             db.add(rep)
             row.report = rep
 
+        prev_paths = [
+            str(rep.evidence_path or ""),
+            str(rep.result_json_path or ""),
+            str(rep.stored_path or ""),
+        ]
+
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
             if staged_evidence_dir is not None:
@@ -584,6 +639,15 @@ def store_job_report(
         db.commit()
         moved_target = None
         db.refresh(rep)
+        _cleanup_superseded_report_files(
+            dest_dir,
+            keep_paths={
+                str(rep.evidence_path or ""),
+                str(rep.result_json_path or ""),
+                str(rep.stored_path or ""),
+            },
+            old_paths=prev_paths,
+        )
         return report_to_index(db, rep, row)
     except BaseException:
         if moved_target is not None:

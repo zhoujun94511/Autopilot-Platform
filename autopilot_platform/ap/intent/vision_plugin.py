@@ -24,6 +24,7 @@ from .config import (
     vision_dom_mode,
     vision_image_detail,
     vision_image_enhanced,
+    vision_image_format,
     vision_image_max_kb,
     vision_image_mode,
     vision_image_short_side,
@@ -36,18 +37,26 @@ from .context_budget import (
     CROP_ENHANCED_LONG_SIDE,
     CROP_MAX_KB,
     CROP_TARGET_LONG_SIDE,
+    HARD_MAX_IMAGE_BYTES,
     compress_screenshot,
     crop_focus_elements,
     filter_elements,
     image_profile,
     precrop_screenshot,
+    scale_element_bounds,
     serialize_elements,
     shift_element_bounds,
     strip_embedded_images_from_text,
     text_has_embedded_image,
 )
-from .provider_profile import detect_provider
 from .manual_bind import default_keyword_id
+from .provider_profile import detect_provider
+from .som import (
+    annotate_som_screenshot,
+    build_som_index,
+    format_som_legend,
+    resolve_som_candidate,
+)
 from .ui_context import collect_ui_elements
 
 log = logging.getLogger(__name__)
@@ -167,6 +176,17 @@ def looks_like_unsupported_image(text: str) -> bool:
     return any(m in raw for m in _UNSUPPORTED_IMAGE_MARKERS)
 
 
+def _effective_vision_connection() -> tuple[str, str, str, str]:
+    """返回 (provider_hint, model, base_url, api_key)，显式配置 grounding profile 时优先采用。"""
+    from .config import ai_provider_env
+    from .model_profiles import resolve_model_profile
+
+    prof = resolve_model_profile("grounding")
+    if prof.source in ("env", "json"):
+        return prof.provider, prof.model, prof.base_url, prof.api_key
+    return ai_provider_env(), vision_model(), vision_base_url(), vision_api_key()
+
+
 def normalize_user_content(
     parts: list[dict[str, Any]],
     *,
@@ -178,7 +198,8 @@ def normalize_user_content(
     - 纯文本型号：拼接为 string（官方 schema 要求 Text content）
     """
     usable = parts if accepts_images else text_parts_only(parts)
-    if not accepts_images or vision_provider_is_text_only():
+    _, eff_model, eff_base, _ = _effective_vision_connection()
+    if not accepts_images or vision_provider_is_text_only(base_url=eff_base, model=eff_model):
         return flatten_text_content(usable)
     return usable
 
@@ -233,8 +254,24 @@ def _strip_fence(text: str) -> str:
     return s.strip()
 
 
+def _image_dimensions(raw: bytes | None) -> tuple[int, int] | None:
+    if not raw:
+        return None
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            w, h = img.size
+            if w > 0 and h > 0:
+                return int(w), int(h)
+    except (ImportError, OSError, ValueError, TypeError):
+        return None
+    return None
+
+
 def parse_vision_response(content: str) -> list[dict[str, Any]]:
-    """解析模型 JSON → [{locator, confidence, reason}, ...]。"""
+    """解析模型 JSON → [{locator, mark_id?, bbox?, point?, confidence, reason}, ...]。"""
     raw = _strip_fence(content)
     try:
         data = json.loads(raw)
@@ -254,19 +291,24 @@ def parse_vision_response(content: str) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         loc = str(item.get("locator") or "").strip()
-        if not loc:
+        has_som = any(
+            item.get(k) is not None for k in ("mark_id", "index", "bbox", "bbox_1000", "point")
+        )
+        if not loc and not has_som:
             continue
         try:
             conf = float(item.get("confidence") if item.get("confidence") is not None else 0.5)
         except (TypeError, ValueError):
             conf = 0.5
-        out.append(
-            {
-                "locator": loc,
-                "confidence": max(0.0, min(1.0, conf)),
-                "reason": str(item.get("reason") or "")[:200],
-            }
-        )
+        entry: dict[str, Any] = {
+            "locator": loc,
+            "confidence": max(0.0, min(1.0, conf)),
+            "reason": str(item.get("reason") or "")[:200],
+        }
+        for key in ("mark_id", "index", "bbox", "bbox_1000", "point", "coord_space"):
+            if item.get(key) is not None:
+                entry[key] = item[key]
+        out.append(entry)
     return out
 
 
@@ -276,13 +318,36 @@ def candidates_from_hints(
     action: str,
     value: str,
     platform: str,
+    som_index: dict[int, dict[str, Any]] | None = None,
+    screen_size: tuple[int, int] | None = None,
+    crop_box: tuple[int, int, int, int] | None = None,
+    scale_xy: tuple[float, float] = (1.0, 1.0),
 ) -> list[dict[str, Any]]:
-    """把视觉 hint 转成 IntentRuntime 候选。"""
+    """把视觉 hint（含 SoM mark_id/bbox/point 或传统 locator）转成 IntentRuntime 候选。"""
     plat = (platform or "web").strip().lower() or "web"
     act = (action or "click").strip().lower() or "click"
     kid = default_keyword_id(plat, act)
     out: list[dict[str, Any]] = []
     for h in hints:
+        if not isinstance(h, dict):
+            continue
+        has_som = any(
+            h.get(k) is not None for k in ("mark_id", "index", "bbox", "bbox_1000", "point")
+        )
+        if has_som:
+            resolved = resolve_som_candidate(
+                h,
+                som_index or {},
+                action=act,
+                value=value,
+                platform=plat,
+                screen_size=screen_size,
+                crop_box=crop_box,
+                scale_xy=scale_xy,
+            )
+            if resolved is not None:
+                out.append(resolved)
+                continue
         loc = str(h.get("locator") or "").strip()
         if not loc:
             continue
@@ -318,6 +383,7 @@ def build_vision_payload(
     ctx: Any = None,
     png: bytes | None = None,
     enhanced: bool | None = None,
+    som: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """组装多模态 content parts + 调试元数据。
 
@@ -328,7 +394,8 @@ def build_vision_payload(
     plat = (platform or "web").strip().lower() or "web"
     prompt_key = f"{action} {target} {value}".strip()
     use_enhanced = bool(enhanced) if enhanced is not None else vision_image_enhanced()
-    accepts_images = vision_accepts_images()
+    _prov_hint, eff_model, eff_base, _eff_key = _effective_vision_connection()
+    accepts_images = vision_accepts_images(base_url=eff_base, model=eff_model)
     elements_json = "[]"
     meta: dict[str, Any] = {
         "screenshot": False,
@@ -341,8 +408,16 @@ def build_vision_payload(
         "accepts_images": accepts_images,
         "image_mode": vision_image_mode(),
         "image_skipped_reason": "",
-        "text_only_provider": vision_provider_is_text_only(),
+        "text_only_provider": vision_provider_is_text_only(
+            base_url=eff_base, model=eff_model
+        ),
         "image_crop": {},
+        "crop_box": None,
+        "crop_scale_xy": (1.0, 1.0),
+        "som": False,
+        "som_count": 0,
+        "som_index": {},
+        "screen_size": None,
     }
 
     dom_mode = vision_dom_mode()
@@ -369,9 +444,16 @@ def build_vision_payload(
             meta["image_crop"] = crop_meta
             box = crop_meta.get("box") if crop_meta.get("cropped") else None
             if isinstance(box, (list, tuple)) and len(box) >= 4:
-                filtered = shift_element_bounds(
-                    filtered, (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
-                )
+                crop_box = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+                meta["crop_box"] = crop_box
+                filtered = shift_element_bounds(filtered, crop_box)
+            scale_xy = crop_meta.get("scale_xy")
+            if isinstance(scale_xy, (list, tuple)) and len(scale_xy) >= 2:
+                sx, sy = float(scale_xy[0]), float(scale_xy[1])
+                if sx > 0 and sy > 0:
+                    meta["crop_scale_xy"] = (sx, sy)
+                if sx != 1.0 or sy != 1.0:
+                    filtered = scale_element_bounds(filtered, sx, sy)
 
     packed: list[dict[str, Any]] = []
     if vision_dom_enabled():
@@ -382,6 +464,24 @@ def build_vision_payload(
         meta["dom"] = bool(packed)
         meta["element_count"] = len(packed)
         meta["dom_mode"] = mode
+
+    screen_size = _image_dimensions(raw) if raw else None
+    som_index: dict[int, dict[str, Any]] = {}
+    som_legend = ""
+    if som and filtered:
+        som_index = build_som_index(
+            filtered,
+            max_marks=vision_dom_max(),
+            screen_size=screen_size,
+        )
+        if som_index:
+            meta["som"] = True
+            meta["som_count"] = len(som_index)
+            meta["som_index"] = som_index
+            meta["screen_size"] = screen_size
+            som_legend = format_som_legend(som_index)
+            if will_attach_image and raw:
+                raw = annotate_som_screenshot(raw, som_index)
 
     profile = image_profile(
         enhanced=use_enhanced,
@@ -401,7 +501,7 @@ def build_vision_payload(
     if meta.get("image_crop", {}).get("cropped"):
         profile["short_side"] = min(int(profile["short_side"]), max_long_side)
         profile["max_kb"] = min(int(profile["max_kb"]), CROP_MAX_KB)
-    elif detect_provider("", vision_model(), vision_base_url()) == "deepseek" and accepts_images:
+    elif detect_provider("", eff_model, eff_base) == "deepseek" and accepts_images:
         profile["short_side"] = min(int(profile["short_side"]), max_long_side)
     meta["image_tier"] = str(profile.get("tier") or "")
 
@@ -423,6 +523,19 @@ def build_vision_payload(
         platform=plat,
         elements_json=safe_elements_json,
     )
+    if som_legend:
+        _, safe_som_legend = _mask_vision_sensitive(
+            action=action or "custom",
+            target=target or "",
+            value=value or "",
+            elements_json=som_legend,
+        )
+        prompt = (
+            f"{prompt}\n"
+            "SoM 编号图例（优先在 candidates 中直接返回 {\"mark_id\": 编号, \"confidence\": 0.9, \"reason\": \"...\"} "
+            "或 {\"bbox\": [x1,y1,x2,y2]}，无需手写 XPath）：\n"
+            f"{safe_som_legend}\n"
+        )
     if text_has_embedded_image(prompt):
         log.warning("vision: text prompt contained embedded image; stripped")
         prompt = strip_embedded_images_from_text(prompt)
@@ -445,8 +558,13 @@ def build_vision_payload(
             max_kb=int(profile["max_kb"]),
             quality=int(profile.get("quality") or 85),
             max_long_side=max_long_side,
+            preferred_format=vision_image_format(),
         )
-        if len(img) > max(int(profile["max_kb"]) * 1024 * 3, 600_000):
+        max_allowed = min(
+            max(int(profile["max_kb"]) * 1024 * 3, 600_000),
+            HARD_MAX_IMAGE_BYTES,
+        )
+        if len(img) > max_allowed:
             log.warning("vision: screenshot still too large (%s), skip image", len(img))
             meta["image_skipped_reason"] = "image_too_large"
         else:
@@ -477,7 +595,6 @@ def _post_vision_chat(
     import httpx
 
     from .config import (
-        ai_provider_env,
         vision_reasoning_effort,
         vision_temperature,
         vision_verbosity,
@@ -496,9 +613,7 @@ def _post_vision_chat(
     )
     from .usage import empty_usage, extract_usage, record_vision_usage
 
-    model = vision_model()
-    base = vision_base_url()
-    prov_hint = ai_provider_env()
+    prov_hint, model, base, _eff_key = _effective_vision_connection()
     provider = detect_provider(prov_hint, model, base)
     use_anthropic = is_native_anthropic_endpoint(prov_hint, model, base)
     if use_anthropic:
@@ -543,17 +658,20 @@ def _post_vision_chat(
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
         }
-    with httpx.Client(timeout=vision_timeout_sec()) as client:
-        resp = client.post(url, headers=headers, json=body)
-        if resp.status_code >= 400:
-            detail = (resp.text or "")[:500]
-            raise RuntimeError(f"vision HTTP {resp.status_code}: {detail}")
-        data = resp.json()
+    try:
+        with httpx.Client(timeout=vision_timeout_sec()) as client:
+            resp = client.post(url, headers=headers, json=body)
+            if resp.status_code >= 400:
+                detail = (resp.text or "")[:500]
+                raise RuntimeError(f"vision HTTP {resp.status_code}: {detail}")
+            data = resp.json()
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Vision HTTP error: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"vision 响应结构异常: {data!r}")
     try:
         usage = extract_usage(data)
-        record_vision_usage(usage, model=vision_model())
+        record_vision_usage(usage, model=model)
     except (TypeError, ValueError, KeyError, OSError):
         usage = empty_usage()
     try:
@@ -583,7 +701,7 @@ def call_vision_api(
     DeepSeek 非 vision 型号走纯文本（string content + DOM）；vision / 其它多模态传 image_url。
     若误传图片导致 400 / ``[Unsupported Image]``，自动降级为文本重试一次。
     """
-    key = vision_api_key()
+    _prov_hint, eff_model, eff_base, key = _effective_vision_connection()
     if not key:
         raise RuntimeError("vision api key not configured")
 
@@ -603,7 +721,7 @@ def call_vision_api(
     if not parts:
         raise RuntimeError("vision context empty (screenshot/dom both unavailable)")
 
-    accepts = vision_accepts_images()
+    accepts = vision_accepts_images(base_url=eff_base, model=eff_model)
     has_image = any(
         isinstance(p, dict) and str(p.get("type") or "").lower() in ("image_url", "image")
         for p in parts
@@ -700,4 +818,13 @@ def propose_candidates(
         log.warning("vision API failed: %s", exc)
         return []
     hints = parse_vision_response(content)
-    return candidates_from_hints(hints, action=action, value=value, platform=platform)
+    return candidates_from_hints(
+        hints,
+        action=action,
+        value=value,
+        platform=platform,
+        som_index=meta.get("som_index"),
+        screen_size=meta.get("screen_size"),
+        crop_box=meta.get("crop_box"),
+        scale_xy=meta.get("crop_scale_xy") or (1.0, 1.0),
+    )

@@ -33,7 +33,12 @@ from ..core.models import (
     db_get,
     new_id,
 )
-from .projects import _lock_project_membership, is_platform_admin
+from .projects import (
+    _lock_project_membership,
+    is_platform_admin,
+    notify_released_remote_sessions,
+    release_user_remote_resources,
+)
 from ..core.list_page import slice_page
 from ..services.shared.pagination import paginate
 
@@ -466,7 +471,9 @@ def remove_org_member(db: Session, org_id: str, user_id: str, auth: AuthContext)
             )
 
     db.delete(member)
+    closed = release_user_remote_resources(db, user_id, org_id=oid)
     db.commit()
+    notify_released_remote_sessions(user_id, closed)
 
 
 def list_org_members(

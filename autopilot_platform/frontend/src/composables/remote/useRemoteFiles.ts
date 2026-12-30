@@ -334,8 +334,12 @@ export function useRemoteFiles() {
     });
   }
 
-  async function pullAsBlob(remotePath: string, app = resolveApp()): Promise<Blob> {
-    return pullRemoteFileBlobRaw(remotePath, app);
+  async function pullAsBlob(
+    remotePath: string,
+    app = resolveApp(),
+    maxBytes?: number,
+  ): Promise<Blob> {
+    return pullRemoteFileBlobRaw(remotePath, app, maxBytes);
   }
 
   async function statRemoteFile(path: string, app = resolveApp()): Promise<RemoteFileEntry | null> {
@@ -353,7 +357,7 @@ export function useRemoteFiles() {
     anchor.href = url;
     anchor.download = filename;
     anchor.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   return {

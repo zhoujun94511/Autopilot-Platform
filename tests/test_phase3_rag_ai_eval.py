@@ -252,7 +252,7 @@ def test_pgvector_store_sql_and_rrf_fusion(monkeypatch: pytest.MonkeyPatch) -> N
     assert store is not None
 
     hits, engine = store.hybrid_search("p1", query="auth login", query_vector=[1.0, 0.0], top_k=3)
-    assert engine == "pgvector+tsvector+rrf"
+    assert engine.startswith("pgvector+tsvector+rrf")
     assert [h["id"] for h in hits][:2] == ["both", "v1"]
     assert any("embedding <=> :q_vec" in sql for sql, _ in sess.executed)
     assert any("to_tsvector" in sql and "plainto_tsquery" in sql for sql, _ in sess.executed)

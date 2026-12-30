@@ -345,6 +345,7 @@ def test_saml_escaping_conditions_replay_and_oidc_state_replay_and_cookie(
     monkeypatch.setenv("MC_SAML_SP_ENTITY_ID", 'https://sp.example/mc?a=1&b="2"')
     monkeypatch.setenv("MC_SAML_ACS_URL", "http://testserver/api/v1/auth/saml/acs")
     monkeypatch.setenv("MC_SAML_ALLOW_UNSIGNED", "1")
+    monkeypatch.setenv("MC_SAML_ALLOW_IDP_INITIATED", "1")
 
     meta = saml_mod.sp_metadata_xml()
     assert "&amp;" in meta and "&quot;" in meta
@@ -447,7 +448,7 @@ def test_saml_escaping_conditions_replay_and_oidc_state_replay_and_cookie(
     monkeypatch.setattr(
         oidc_mod,
         "_decode_id_token",
-        lambda _t: {"sub": "oidc-sub-9", "preferred_username": "oidc_u9"},
+        lambda _t, **_k: {"sub": "oidc-sub-9", "preferred_username": "oidc_u9"},
     )
     start_res = client.get("/api/v1/auth/oidc/start", follow_redirects=False)
     assert start_res.status_code == 302

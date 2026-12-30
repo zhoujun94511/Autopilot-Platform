@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from . import ai_config as ai_config
     from . import ai_requirements_analyze as ai_requirements_analyze
     from . import ai_usage as ai_usage
+    from . import failure_triage as failure_triage
 
 __all__ = [
     "ai_client",
@@ -21,6 +22,7 @@ __all__ = [
     "ai_case_generator",
     "ai_requirements_analyze",
     "ai_usage",
+    "failure_triage",
 ]
 
 

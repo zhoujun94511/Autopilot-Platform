@@ -854,7 +854,8 @@ function releaseParticipantKeepalive(
   }
 }
 
-function handlePageUnload() {
+function handlePageUnload(ev: PageTransitionEvent) {
+  if (ev.persisted) return;
   const session = activeSession.value;
   const auth = activeSessionAuth;
   if (session && auth) {
@@ -867,12 +868,10 @@ function handlePageUnload() {
 
 onMounted(() => {
   window.addEventListener("pagehide", handlePageUnload);
-  window.addEventListener("beforeunload", handlePageUnload);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("pagehide", handlePageUnload);
-  window.removeEventListener("beforeunload", handlePageUnload);
   void teardown();
 });
 

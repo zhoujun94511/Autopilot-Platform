@@ -6,6 +6,7 @@ import { computed, watch, type Ref } from "vue";
 import {
   api,
   apiErrorMessage,
+  ApiHttpError,
   getAuthSessionVersion,
   parseApiError,
   sessionFetch,
@@ -270,9 +271,13 @@ export async function refreshRunners() {
   const current = () => sameScope() && requestId === runnerRequestId;
   try {
     const runners = await fetchAllRunners(undefined);
-    if (current()) S.runners.value = runners;
-  } catch {
-    if (current()) S.runners.value = [];
+    if (current()) {
+      S.runners.value = runners;
+      S.runnersRefreshError.value = "";
+    }
+  } catch (err) {
+    // 瞬态轮询/网络异常时保留上一次有效列表，避免 UI 闪空；仅记录陈旧/错误状态。
+    if (current()) S.runnersRefreshError.value = apiErrorMessage(err);
   } finally {
     // 失败时也 bump，避免 RunnersPanel 分页表钉死 stale online 态。
     if (current()) S.runnersListVersion.value += 1;
@@ -286,14 +291,24 @@ export async function refreshManagedRunner() {
   const current = () => sameScope() && requestId === managedRunnerRequestId;
   if (!d.isPlatformAdmin.value) {
     S.managedRunner.value = null;
+    S.managedRunnerRefreshError.value = "";
     return;
   }
   try {
     const runner = await api<ManagedRunnerStatus>("/api/v1/runners/managed?log_lines=30");
-    if (current()) S.managedRunner.value = runner || null;
-  } catch {
-    // 非 admin / 功能关闭时静默；按钮区会根据 null / enabled 隐藏
-    if (current()) S.managedRunner.value = null;
+    if (current()) {
+      S.managedRunner.value = runner || null;
+      S.managedRunnerRefreshError.value = "";
+    }
+  } catch (err) {
+    if (!current()) return;
+    // 非 admin (403) 或功能关闭 (404) 时清空；瞬态网络/5xx 错误保留上次状态。
+    if (err instanceof ApiHttpError && (err.status === 403 || err.status === 404)) {
+      S.managedRunner.value = null;
+      S.managedRunnerRefreshError.value = "";
+    } else {
+      S.managedRunnerRefreshError.value = apiErrorMessage(err);
+    }
   }
 }
 
@@ -313,11 +328,11 @@ export async function refreshDevicesData() {
     S.devices.value = all;
     S.dispatchDevices.value = dispatch ?? all;
     S.deviceBoard.value = board ? { summary: board.summary } : null;
-  } catch {
+    S.devicesRefreshError.value = "";
+  } catch (err) {
+    // 瞬态轮询/网络异常时保留上一次有效设备列表与看板汇总，不清空 UI。
     if (!current()) return;
-    S.devices.value = [];
-    S.dispatchDevices.value = [];
-    S.deviceBoard.value = null;
+    S.devicesRefreshError.value = apiErrorMessage(err);
   } finally {
     if (current()) S.devicesVersion.value += 1;
   }
@@ -1263,6 +1278,7 @@ export function installExecFormWatchers(): void {
   }, { flush: "sync" });
   watch(workspaceScopeVersion, () => {
     S.resetJobDraft(d.filterProjectId.value);
+    closeJobLog();
     closeJobReport();
     resetReportComparison();
   }, { flush: "sync" });
@@ -1287,9 +1303,12 @@ export function installExecFormWatchers(): void {
       S.scheduleForm.entry_paths = [];
       if (orgId !== previousOrgId || userId !== previousUserId) {
         S.runners.value = [];
+        S.runnersRefreshError.value = "";
         S.runnersListVersion.value = 0;
         S.managedRunner.value = null;
+        S.managedRunnerRefreshError.value = "";
         S.devices.value = [];
+        S.devicesRefreshError.value = "";
         S.deviceBoard.value = null;
       }
       S.dispatchDevices.value = [];

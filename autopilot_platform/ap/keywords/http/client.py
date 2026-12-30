@@ -6,13 +6,15 @@ header/request 既接受 dict（变量持有），也接受字符串（JSON 或 
 
 from __future__ import annotations
 
+import contextlib
 import json as _json
 import os
+import posixpath
 import re
 import time
 import uuid
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 # noinspection PyUnresolvedReferences
 import httpx
@@ -21,6 +23,60 @@ from ..registry import keyword, KeywordError
 from ..context import ExecutionContext
 from .mock_server import get_mock_server
 from ...runtime.paths import join_project, to_native
+
+
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "token",
+    "access_token",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "sig",
+    "signature",
+    "auth",
+})
+
+
+def _redact_url(url: str) -> str:
+    """脱敏 URL 中的 userinfo 密码和敏感查询参数（仅用于日志/错误文案，不改动真实请求 URL）。"""
+    raw = str(url or "")
+    if not raw:
+        return raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+
+    netloc = parts.netloc
+    if parts.password is not None:
+        user = parts.username or ""
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port is not None else ""
+        netloc = f"{user}:REDACTED@{host}{port}"
+
+    query = parts.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        changed = False
+        redacted_pairs: list[tuple[str, str]] = []
+        for k, v in pairs:
+            if k.lower() in _SENSITIVE_QUERY_KEYS:
+                redacted_pairs.append((k, "REDACTED"))
+                changed = True
+            else:
+                redacted_pairs.append((k, v))
+        if changed:
+            query = urlencode(redacted_pairs, doseq=True)
+
+    if netloc == parts.netloc and query == parts.query:
+        return raw
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 
 
 def _parse_mapping(val: Any) -> dict:
@@ -79,6 +135,51 @@ def _collect_out(
     return out
 
 
+def _client_kwargs(
+    state: Any, *, timeout: float, follow: bool, proxy_url: Optional[str] = ""
+) -> dict[str, Any]:
+    """构造 httpx.Client kwargs：有会话则复刻其 verify/proxy/headers/base_url/cookies。"""
+    kwargs: dict[str, Any] = {}
+    if state is not None:
+        kwargs.update(getattr(state, "client_kwargs", None) or {})
+        if "headers" not in kwargs and getattr(state, "default_headers", None):
+            kwargs["headers"] = dict(state.default_headers)
+        try:
+            kwargs["cookies"] = state.client.cookies
+        except AttributeError:
+            pass
+    kwargs["follow_redirects"] = follow
+    kwargs["timeout"] = timeout
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    return kwargs
+
+
+@contextlib.contextmanager
+def _client_for(state: Any, *, timeout: float, follow: bool, proxy_url: Optional[str] = ""):
+    """会话且无需覆盖代理 → 复用会话 Client（不关闭）；否则按同一份设置建临时 Client。"""
+    if state is not None and not proxy_url:
+        yield state.client
+        return
+    with httpx.Client(**_client_kwargs(state, timeout=timeout, follow=follow,
+                                       proxy_url=proxy_url)) as cli:
+        try:
+            yield cli
+        finally:
+            if state is not None:
+                # noinspection PyBroadException
+                try:
+                    state.client.cookies.update(cli.cookies)
+                except Exception:
+                    pass
+
+
+def _session_of(ctx: Any) -> Any:
+    from .session import get_http_session  # 延迟：拆 client↔session 环
+
+    return get_http_session(ctx) if ctx is not None else None
+
+
 def _send_httpx(
     state: Any,
     method: str,
@@ -94,8 +195,8 @@ def _send_httpx(
     proxy_url: str,
 ) -> httpx.Response:
     """会话内复用 Client；无会话则短生命周期 Client。始终返回 Response。"""
-    if state is not None:
-        return state.client.request(
+    with _client_for(state, timeout=timeout, follow=follow, proxy_url=proxy_url) as cli:
+        return cli.request(
             method,
             target,
             headers=headers or None,
@@ -105,21 +206,6 @@ def _send_httpx(
             params=params or None,
             timeout=timeout,
             follow_redirects=follow,
-        )
-    cli_kwargs: dict[str, Any] = {
-        "follow_redirects": follow,
-        "timeout": timeout,
-    }
-    if proxy_url:
-        cli_kwargs["proxy"] = proxy_url
-    with httpx.Client(**cli_kwargs) as cli:
-        return cli.request(
-            method,
-            target,
-            headers=headers or None,
-            cookies=cookies or None,
-            content=content,
-            json=json_obj,
         )
 
 
@@ -202,7 +288,7 @@ def _request(
     elapsed_ms = int((time.monotonic() - start) * 1000)
     _record_last_http(ctx, resp, elapsed_ms)
     if ctx is not None:
-        ctx.log(f"{method.upper()} {resp.url} → {resp.status_code} ({elapsed_ms}ms)")
+        ctx.log(f"{method.upper()} {_redact_url(str(resp.url))} → {resp.status_code} ({elapsed_ms}ms)")
     return _collect_out(
         resp,
         elapsed_ms,
@@ -359,12 +445,17 @@ def http_post_mock(_ctx, url="", interface="", req_cookie="", header="", request
                    encode="UTF-8", mock_info="", resp_code="", resp_header="",
                    resp_cookie="", resp_body="", redirect_url="", **_kw) -> dict:
     """发送 POST 并回读 mock 收到的请求报文（中性实现，基于内置通用 Mock Server）。"""
-    headers = _parse_mapping(header)
+    from .session import merge_headers
+
+    state = _session_of(_ctx)
+    headers = merge_headers(state, header)
     cookies = _cookies(req_cookie)
     content, json_obj = _body(request)
-    with httpx.Client(follow_redirects=True, timeout=20.0) as cli:
-        resp = cli.post(url, headers=headers or None, cookies=cookies or None,
-                        content=content, json=json_obj)
+    target = state.resolve_url(url) if state is not None else url
+    with _client_for(state, timeout=20.0, follow=True) as cli:
+        resp = cli.post(target, headers=headers or None, cookies=cookies or None,
+                        content=content, json=json_obj, timeout=20.0,
+                        follow_redirects=True)
     out: dict = {}
     if resp_code:
         out[resp_code] = resp.status_code
@@ -386,6 +477,28 @@ def _ctx_project_root(ctx) -> str:
     return str(val or getattr(ctx, "project_path", None) or os.getcwd())
 
 
+def _download_max_bytes() -> int:
+    raw = os.environ.get("AP_HTTP_DOWNLOAD_MAX_MB", "512").strip()
+    try:
+        mb = float(raw)
+    except ValueError:
+        mb = 512.0
+    return max(0, int(mb * 1024 * 1024))
+
+
+def _safe_download_name(url: str) -> str:
+    """URL 末段 → 安全文件名（去目录、反斜杠、盘符/ADS、..）。"""
+    path = (url or "").split("?")[0].split("#")[0]
+    segment = path.rstrip("/").rsplit("/", 1)[-1]
+    name = unquote(segment).replace("\\", "/")
+    name = posixpath.basename(name.rstrip("/")) if name else ""
+    if not name:
+        name = "download"
+    if name in (".", "..") or ":" in name or "/" in name or "\\" in name or "\x00" in name:
+        raise KeywordError(f"非法下载文件名：{name!r}")
+    return name
+
+
 @keyword("http_get_download", name="HTTP_GET下载请求", category="Http",
          out_params=["resp_code", "resp_header", "resp_cookie", "download_file_path"],
          legacy_impl="HttpKeyword:doGetDownload")
@@ -394,11 +507,13 @@ def http_get_download(ctx, url="", req_cookie="", header="",
                       file_path="", download_file_path="", **_kw) -> dict:
     from ...runtime.paths import assert_contained_path
 
-    headers = _parse_mapping(header)
+    from .session import merge_headers
+
+    state = _session_of(ctx)
+    headers = merge_headers(state, header)
     cookies = _cookies(req_cookie)
-    with httpx.Client(follow_redirects=True, timeout=20.0) as cli:
-        resp = cli.get(url, headers=headers or None, cookies=cookies or None)
-    filename = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "download"
+    target = state.resolve_url(url) if state is not None else url
+    filename = _safe_download_name(url)
     base = to_native(file_path)
     if file_selector == "工程":
         proj = _ctx_project_root(ctx)
@@ -410,8 +525,39 @@ def http_get_download(ctx, url="", req_cookie="", header="",
         assert_contained_path(base, raw_path=file_path)
     os.makedirs(base, exist_ok=True)
     full = os.path.join(base, filename)
-    with open(full, "wb") as f:
-        f.write(resp.content)
+    if file_selector == "工程":
+        assert_contained_path(full, raw_path=filename, project_dir=_ctx_project_root(ctx))
+    else:
+        assert_contained_path(full, raw_path=filename)
+    max_bytes = _download_max_bytes()
+    try:
+        with _client_for(state, timeout=20.0, follow=True) as cli:
+            with cli.stream("GET", target, headers=headers or None,
+                            cookies=cookies or None, timeout=20.0,
+                            follow_redirects=True) as resp:
+                try:
+                    resp.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    raise KeywordError(
+                        f"下载失败：HTTP {resp.status_code} {_redact_url(str(url))}") from exc
+                declared = resp.headers.get("content-length", "")
+                if max_bytes and declared.isdigit() and int(declared) > max_bytes:
+                    raise KeywordError(
+                        f"下载内容 {declared} 字节超过上限 {max_bytes}"
+                        "（AP_HTTP_DOWNLOAD_MAX_MB）")
+                total = 0
+                with open(full, "wb") as f:
+                    for chunk in resp.iter_bytes():
+                        total += len(chunk)
+                        if max_bytes and total > max_bytes:
+                            raise KeywordError(
+                                f"下载内容超过上限 {max_bytes} 字节（AP_HTTP_DOWNLOAD_MAX_MB）")
+                        f.write(chunk)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if os.path.exists(full):
+                os.remove(full)
+        raise
     saved = full if file_selector == "本地" else os.path.join(file_path, filename)
     out: dict = {}
     if resp_code:
@@ -438,8 +584,12 @@ def http_post_multipart(ctx, http_method="POST", url="", req_cookie="", header="
                         filePath="", fileKey="file", textBody="",
                         resp_code="", resp_header="", resp_cookie="", resp_body="",
                         **_kw) -> dict:
-    headers = _parse_mapping(header)
+    from .session import merge_headers
+
+    state = _session_of(ctx)
+    headers = merge_headers(state, header)
     cookies = _cookies(req_cookie)
+    target = state.resolve_url(url) if state is not None else url
     if filePath:
         from ...runtime.paths import assert_contained_path
 
@@ -466,9 +616,10 @@ def http_post_multipart(ctx, http_method="POST", url="", req_cookie="", header="
                     continue
                 data[k] = v
     method = "PUT" if str(http_method).upper() == "PUT" else "POST"
-    with httpx.Client(follow_redirects=True, timeout=10.0) as cli:
-        resp = cli.request(method, url, headers=headers or None,
-                           cookies=cookies or None, files=files, data=data or None)
+    with _client_for(state, timeout=10.0, follow=True) as cli:
+        resp = cli.request(method, target, headers=headers or None,
+                           cookies=cookies or None, files=files, data=data or None,
+                           timeout=10.0, follow_redirects=True)
     out: dict = {}
     if resp_code:
         out[resp_code] = resp.status_code

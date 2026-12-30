@@ -12,6 +12,7 @@ security / users / JWT 签发实现。
 
 from __future__ import annotations
 
+import re
 import threading
 from typing import Any
 
@@ -19,6 +20,7 @@ from .client import MgmtClient, MgmtClientError
 from ..runtime import settings
 
 _REFRESH_LOCK = threading.Lock()
+_HTTP_401_RE = re.compile(r"(?i)\b(?:http\s+401|401)\b")
 
 
 def _is_auth_rejection(exc: BaseException) -> bool:
@@ -34,8 +36,11 @@ def _is_unauthorized(exc: BaseException) -> bool:
     code = int(getattr(exc, "status_code", 0) or 0)
     if code == 401:
         return True
-    text = str(exc).lower()
-    return "401" in text or "unauthorized" in text or "登录已失效" in str(exc)
+    if code > 0:
+        return False
+    raw = str(exc)
+    text = raw.lower()
+    return bool(_HTTP_401_RE.search(text)) or "unauthorized" in text or "登录已失效" in raw
 
 
 def persist_token_pair(out: dict[str, Any], *, fallback_username: str = "") -> str:
@@ -228,6 +233,9 @@ def ensure_user_session(*, require: bool = True, timeout: float = 60.0) -> tuple
             if _is_unauthorized(exc):
                 jwt = _renew_access(failed_jwt=jwt)
                 return MgmtClient(url, jwt=jwt, timeout=timeout), jwt
+            raise
+        except Exception:
+            client.close()
             raise
 
     if require:

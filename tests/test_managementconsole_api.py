@@ -1237,7 +1237,7 @@ def test_oidc_login_flow_mocked(client: TestClient, monkeypatch):
     monkeypatch.setattr(
         oidc_mod,
         "_decode_id_token",
-        lambda _t: {"sub": "oidc-user-1", "preferred_username": "sso_alice"},
+        lambda _t, **_k: {"sub": "oidc-user-1", "preferred_username": "sso_alice"},
     )
 
     r = client.get(
@@ -1369,6 +1369,7 @@ def test_saml_status_and_acs_login(client: TestClient, monkeypatch):
     monkeypatch.setenv("MC_SAML_IDP_SSO_URL", "https://idp.example/sso")
     monkeypatch.setenv("MC_SAML_IDP_ENTITY_ID", "https://idp.example")
     monkeypatch.setenv("MC_SAML_ALLOW_UNSIGNED", "1")
+    monkeypatch.setenv("MC_SAML_ALLOW_IDP_INITIATED", "1")
     monkeypatch.setenv("MC_SAML_FRONTEND_REDIRECT", "http://front.test/")
 
     r = client.get("/api/v1/auth/saml/status")
@@ -1451,6 +1452,7 @@ def test_saml_signature_verify_with_idp_cert(client: TestClient, monkeypatch, tm
     monkeypatch.setenv("MC_SAML_IDP_SSO_URL", "https://idp.example/sso")
     monkeypatch.setenv("MC_SAML_IDP_ENTITY_ID", "https://idp.example")
     monkeypatch.setenv("MC_SAML_ALLOW_UNSIGNED", "0")
+    monkeypatch.setenv("MC_SAML_ALLOW_IDP_INITIATED", "1")
     monkeypatch.setenv("MC_SAML_IDP_CERT_FILE", str(cert_path))
     monkeypatch.setenv("MC_SAML_SP_ENTITY_ID", "http://sp.example/mc")
     monkeypatch.setenv("MC_SAML_ACS_URL", "http://127.0.0.1:8000/api/v1/auth/saml/acs")

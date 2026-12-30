@@ -503,6 +503,8 @@ async function onSaveCase(payload: {
 }) {
   const row = editingCase.value;
   if (!row || !canEdit.value || busy.value) return;
+  const savedOrgId = filterOrgId.value;
+  const savedProjectId = filterProjectId.value;
   busy.value = true;
   saveError.value = "";
   notice.value = "";
@@ -514,12 +516,18 @@ async function onSaveCase(payload: {
       intent_steps: payload.intent_steps,
       logical_steps: payload.intent_steps.map((s) => s.text || s.target || s.action),
     });
-    if (editingCase.value?.logical_case_id !== row.logical_case_id) return;
+    if (filterOrgId.value !== savedOrgId || filterProjectId.value !== savedProjectId) return;
     notice.value = "已保存用例";
-    closeCase();
+    if (editingCase.value?.logical_case_id === row.logical_case_id) {
+      closeCase();
+    }
     await loadCases();
   } catch (e: any) {
-    if (editingCase.value?.logical_case_id === row.logical_case_id) {
+    if (
+      filterOrgId.value === savedOrgId &&
+      filterProjectId.value === savedProjectId &&
+      editingCase.value?.logical_case_id === row.logical_case_id
+    ) {
       saveError.value = e?.message || String(e);
     }
   } finally {

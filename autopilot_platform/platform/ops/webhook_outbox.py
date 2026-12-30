@@ -26,6 +26,7 @@ _FALLBACK_ENC_PREFIX = "enc:wh1:"
 _BASE_BACKOFF_SEC = 30
 _MAX_BACKOFF_SEC = 3600
 _DEFAULT_MAX_ATTEMPTS = 5
+_DELIVERY_LEASE_SEC = 60
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -275,7 +276,11 @@ def enqueue_webhook_deliveries(
             created.append(row)
 
     if created:
-        db.commit()
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
         for r in created:
             db.refresh(r)
 
@@ -292,15 +297,24 @@ def process_pending_webhooks(
     *,
     limit: int = 20,
     now: datetime | None = None,
+    lease_sec: int = _DELIVERY_LEASE_SEC,
 ) -> dict[str, int]:
-    """Deliver due pending WebhookDeliveryRow records with exponential backoff and dead-lettering."""
+    """Deliver due pending WebhookDeliveryRow records with exponential backoff and dead-lettering.
+
+    Phase 1 claims due ``pending`` rows (and lease-expired ``sending`` rows for crash recovery)
+    in a short transaction and commits immediately so no DB row lock is held during HTTP I/O.
+    Phase 2 performs HTTP POST deliveries completely outside any DB transaction.
+    Phase 3 records each delivery outcome in a short DB commit.
+    """
     current = _as_utc(now) if now is not None else utcnow()
     batch_limit = max(1, int(limit))
+    lease_until = current + timedelta(seconds=max(5, int(lease_sec)))
 
+    # Phase 1: Claim due pending rows (or expired 'sending' rows) in a short transaction.
     stmt = (
         select(WebhookDeliveryRow)
         .where(
-            WebhookDeliveryRow.status == "pending",
+            WebhookDeliveryRow.status.in_(("pending", "sending")),
             or_(
                 WebhookDeliveryRow.next_retry_at.is_(None),
                 WebhookDeliveryRow.next_retry_at <= current,
@@ -320,17 +334,43 @@ def process_pending_webhooks(
     if not due:
         return stats
 
+    claimed: list[tuple[str, str, str, str, str, int, int]] = []
     for row in due:
-        stats["processed"] += 1
-        secret = decrypt_webhook_secret(row.secret_enc or "")
-        body = (row.payload_json or "{}").encode("utf-8")
+        row.status = "sending"
+        row.next_retry_at = lease_until
+        claimed.append(
+            (
+                str(row.id),
+                str(row.url or ""),
+                str(row.event or ""),
+                str(row.secret_enc or ""),
+                str(row.payload_json or "{}"),
+                int(row.attempt_count or 0),
+                max(1, int(row.max_attempts or _DEFAULT_MAX_ATTEMPTS)),
+            )
+        )
+    db.commit()
+
+    # Phase 2: Perform HTTP deliveries outside any DB transaction / row lock.
+    outcomes: list[tuple[str, bool, int | None, str, int, int]] = []
+    for delivery_id, url, event, secret_enc, payload_json, prev_attempts, max_att in claimed:
+        secret = decrypt_webhook_secret(secret_enc)
+        body = payload_json.encode("utf-8")
         ok, status_code, err = deliver_webhook_http(
-            row.url,
+            url,
             body,
-            event=row.event or "",
+            event=event,
             secret=secret,
         )
-        row.attempt_count = int(row.attempt_count or 0) + 1
+        outcomes.append((delivery_id, ok, status_code, err, prev_attempts + 1, max_att))
+
+    # Phase 3: Persist delivery outcomes in short commits.
+    for delivery_id, ok, status_code, err, next_attempts, max_att in outcomes:
+        row = db.get(WebhookDeliveryRow, delivery_id)
+        if row is None or row.status != "sending":
+            continue
+        stats["processed"] += 1
+        row.attempt_count = next_attempts
         row.last_status_code = status_code
         if ok:
             row.status = "delivered"
@@ -340,7 +380,6 @@ def process_pending_webhooks(
             stats["delivered"] += 1
         else:
             row.last_error = (err or "delivery failed")[:1000]
-            max_att = max(1, int(row.max_attempts or _DEFAULT_MAX_ATTEMPTS))
             if row.attempt_count >= max_att:
                 row.status = "dead"
                 row.next_retry_at = None
@@ -350,6 +389,6 @@ def process_pending_webhooks(
                 row.status = "pending"
                 row.next_retry_at = current + timedelta(seconds=delay_sec)
                 stats["retried"] += 1
+        db.commit()
 
-    db.commit()
     return stats

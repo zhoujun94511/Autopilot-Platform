@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import os
 import threading
 from dataclasses import dataclass
@@ -183,11 +184,22 @@ def release_device_runtime(udid: str) -> None:
     _REGISTRY.release(udid)
 
 
+_CURRENT_LEASE: contextvars.ContextVar["DeviceRuntimeLease | None"] = contextvars.ContextVar(
+    "autopilot_current_device_lease", default=None)
+
+
 class DeviceRuntimeLease:
-    """本趟 acquire 的 UDID 引用，离开 with 时一律 release。"""
+    """本趟 acquire 的 UDID 引用，离开 with 时一律 release。
+
+    若并行 worker 在 drain 超时后仍在运行（straggler），可调用
+    ``defer_release_until(futures)``：离开 with 时改由后台线程等这些 future 结束再 release，
+    避免新 Job 复用仍被占用的 UDID/端口。
+    """
 
     def __init__(self) -> None:
         self._udids: list[str] = []
+        self._deferred: list = []
+        self._token = None
 
     def hold(self, udids: list[str]) -> None:
         seen = set(self._udids)
@@ -197,14 +209,42 @@ class DeviceRuntimeLease:
                 seen.add(uid)
                 self._udids.append(uid)
 
+    def defer_release_until(self, futures) -> None:
+        """登记仍在运行的 future；__exit__ 时等它们结束后才 release。"""
+        self._deferred.extend(f for f in futures if not f.done())
+
+    @staticmethod
+    def current() -> "DeviceRuntimeLease | None":
+        return _CURRENT_LEASE.get()
+
     def __enter__(self) -> DeviceRuntimeLease:
+        self._token = _CURRENT_LEASE.set(self)
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        for uid in self._udids:
-            release_device_runtime(uid)
-        self._udids = []
+        if self._token is not None:
+            try:
+                _CURRENT_LEASE.reset(self._token)
+            except ValueError:
+                pass
+            self._token = None
+        udids, self._udids = self._udids, []
+        pending = [f for f in self._deferred if not f.done()]
+        self._deferred = []
+        if not pending:
+            for uid in udids:
+                release_device_runtime(uid)
+            return
 
+        def _wait_then_release() -> None:
+            from concurrent.futures import wait as _wait
+            _wait(pending)
+            for u in udids:
+                release_device_runtime(u)
+
+        threading.Thread(
+            target=_wait_then_release, name="device-lease-deferred-release", daemon=True,
+        ).start()
 
 def peek_device_runtime(udid: str) -> IsolatedRuntime | None:
     return _REGISTRY.peek(udid)

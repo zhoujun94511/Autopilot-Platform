@@ -205,3 +205,20 @@ def test_concurrent_jobs_are_isolated(layout):
         "a": str(layout.proj), "a-kw": os.path.join(str(layout.proj), "f.txt"),
         "b": str(other), "b-kw": os.path.join(str(other), "f.txt"),
     }
+
+
+def test_sandboxed_ssh_open_passes_timeout_through(layout):
+    """Runner sandbox wraps ssh._open_client; new kwargs such as timeout must not be rejected."""
+    seen: dict = {}
+
+    def factory(ip, port, user, passwd, *, allow_unknown_host=False, known_hosts="", timeout=15.0):
+        seen.update(ip=ip, timeout=timeout)
+        return object()
+
+    with job_sandbox(str(layout.proj)):
+        ctx = ExecutionContext()
+        ctx.ssh_factory = factory
+        client = ssh._open_client(ctx, "h", 22, "u", "p", allow_unknown_host=False,
+                                  known_hosts="", timeout=7.0)
+        assert client is not None
+    assert seen == {"ip": "h", "timeout": 7.0}

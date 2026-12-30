@@ -152,8 +152,10 @@ def delete_job_blob(
     category: str,
     job_id: str,
     name: str,
+    *,
+    raise_on_error: bool = False,
 ) -> bool:
-    """从 S3/MinIO 删除任务日志/报告对象；非 S3 模式、对象不存在或失败返回 False。"""
+    """从 S3/MinIO 删除任务日志/报告对象；非 S3 模式、对象不存在或失败返回 False（raise_on_error=True 时异常透传）。"""
     if storage_backend() != "s3":
         return False
     bucket = s3_bucket()
@@ -173,4 +175,6 @@ def delete_job_blob(
         return True
     except Exception as exc:  # noqa: BLE001
         log.warning("delete_job_blob(%s, %s, %s) failed: %s", category, job_id, name, exc)
+        if raise_on_error:
+            raise
         return False

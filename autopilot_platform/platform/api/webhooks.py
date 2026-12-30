@@ -164,7 +164,7 @@ def api_create_webhook_subscription(
                 status_code=status.HTTP_404_NOT_FOUND, detail="项目不存在"
             )
         proj_org = (getattr(proj, "org_id", None) or "").strip()
-        if clean_org and proj_org and clean_org != proj_org:
+        if clean_org and clean_org != proj_org:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="project_id 与 org_id 不匹配",

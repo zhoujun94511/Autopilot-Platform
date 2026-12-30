@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .aes_client import AesClientSession, is_aes_retry_response
+
 AI_CODEGEN_WIRE_VERSION = "1.0"
 
 
@@ -76,6 +78,125 @@ def _is_conflict_exists(msg: str) -> bool:
     )
 
 
+class _AesHttpProxy:
+    """Thin proxy around httpx.Client adding proactive/reactive AES-256-GCM transport."""
+
+    def __init__(self, raw_client: Any, aes: AesClientSession, base_url: str) -> None:
+        self._raw = raw_client
+        self._aes = aes
+        self._base_url = base_url
+
+    @property
+    def headers(self) -> Any:
+        return self._raw.headers
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def _send_encrypted(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Any = None,
+        params: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        merged_headers = dict(headers or {})
+        if json is not None:
+            enc_body, enc_headers = self._aes.encrypt_json(json)
+            merged_headers.update(enc_headers)
+            return self._raw.request(
+                method,
+                path,
+                content=enc_body,
+                params=params,
+                headers=merged_headers,
+            )
+        merged_headers.update(self._aes.empty_encrypted_headers())
+        return self._raw.request(
+            method,
+            path,
+            params=params,
+            headers=merged_headers,
+        )
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Any = None,
+        params: Any = None,
+        headers: dict[str, str] | None = None,
+        files: Any = None,
+        data: Any = None,
+    ) -> Any:
+        method_up = method.upper()
+        can_encrypt = (
+            method_up in ("POST", "PUT", "PATCH")
+            and files is None
+            and data is None
+        )
+        if can_encrypt and self._aes.is_active:
+            r = self._send_encrypted(
+                method_up,
+                path,
+                json=json,
+                params=params,
+                headers=headers,
+            )
+        elif hasattr(self._raw, "request"):
+            r = self._raw.request(
+                method_up,
+                path,
+                json=json,
+                params=params,
+                headers=headers,
+                files=files,
+                data=data,
+            )
+        else:
+            fn = getattr(self._raw, method_up.lower())
+            call_kw: dict[str, Any] = {}
+            if json is not None:
+                call_kw["json"] = json
+            if params is not None:
+                call_kw["params"] = params
+            if headers is not None:
+                call_kw["headers"] = headers
+            if files is not None:
+                call_kw["files"] = files
+            if data is not None:
+                call_kw["data"] = data
+            r = fn(path, **call_kw)
+        if can_encrypt and is_aes_retry_response(r):
+            self._aes.handshake(self._raw, self._base_url)
+            r = self._send_encrypted(
+                method_up,
+                path,
+                json=json,
+                params=params,
+                headers=headers,
+            )
+        return r
+
+    def get(self, path: str, **kwargs: Any) -> Any:
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path: str, **kwargs: Any) -> Any:
+        return self.request("POST", path, **kwargs)
+
+    def put(self, path: str, **kwargs: Any) -> Any:
+        return self.request("PUT", path, **kwargs)
+
+    def patch(self, path: str, **kwargs: Any) -> Any:
+        return self.request("PATCH", path, **kwargs)
+
+    def delete(self, path: str, **kwargs: Any) -> Any:
+        return self.request("DELETE", path, **kwargs)
+
+
 class MgmtClient:
     def __init__(
         self,
@@ -107,12 +228,29 @@ class MgmtClient:
             headers["X-Org-Id"] = oid
         from ..runtime.http_ssl import httpx_verify
 
+        self._aes = AesClientSession()
         self._client = httpx.Client(
             base_url=self.base_url,
             headers=headers,
             timeout=timeout,
             verify=httpx_verify(),
         )
+
+    @property
+    def _client(self) -> _AesHttpProxy:
+        return self._http_proxy
+
+    @_client.setter
+    def _client(self, raw_client: Any) -> None:
+        if isinstance(raw_client, _AesHttpProxy):
+            self._http_proxy = raw_client
+        else:
+            aes = getattr(self, "_aes", None)
+            if aes is None:
+                aes = AesClientSession()
+                self._aes = aes
+            base_url = getattr(self, "base_url", "")
+            self._http_proxy = _AesHttpProxy(raw_client, aes, base_url)
 
     def close(self) -> None:
         self._client.close()
@@ -139,11 +277,11 @@ class MgmtClient:
         return [r for r in rows if isinstance(r, dict)]
 
     @staticmethod
-    def _check(r) -> Any:  # noqa: ANN001
+    def _check_response(r: Any, aes: AesClientSession | None = None) -> Any:
         if r.status_code >= 400:
             detail = r.text
             try:
-                body = r.json()
+                body = aes.decrypt_response(r) if aes is not None else r.json()
                 if isinstance(body, dict):
                     detail = body.get("message") or body.get("detail") or detail
                     if isinstance(detail, dict):
@@ -152,7 +290,7 @@ class MgmtClient:
                             or detail.get("error")
                             or r.text
                         )
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RuntimeError):
                 pass
             raise MgmtClientError(
                 str(detail) if detail else f"请求失败（{r.status_code}）",
@@ -160,7 +298,14 @@ class MgmtClient:
             )
         if not r.content or r.text in ("", "null"):
             return None
-        return r.json()
+        return aes.decrypt_response(r) if aes is not None else r.json()
+
+    class _CheckDescriptor:
+        def __get__(self, instance: MgmtClient | None, owner: type[MgmtClient]) -> Any:
+            aes = getattr(instance, "_aes", None) if instance is not None else None
+            return lambda r: owner._check_response(r, aes)
+
+    _check = _CheckDescriptor()
 
     def health(self) -> dict:
         r = self._client.get("/health")

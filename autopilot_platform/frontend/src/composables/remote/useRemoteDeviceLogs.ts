@@ -49,6 +49,20 @@ const FLUSH_MS = 80;
 const RENDER_CAP = 600;
 const MAX_RECONNECT = 4;
 const RECONNECT_MS = 2000;
+const MAX_REGEX_PATTERN_LEN = 200;
+const NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/;
+
+function compileSearchRegex(pattern: string): { regex: RegExp | null; error: boolean } {
+  if (!pattern) return { regex: null, error: false };
+  if (pattern.length > MAX_REGEX_PATTERN_LEN || NESTED_QUANTIFIER_RE.test(pattern)) {
+    return { regex: null, error: true };
+  }
+  try {
+    return { regex: new RegExp(pattern, "i"), error: false };
+  } catch {
+    return { regex: null, error: true };
+  }
+}
 const TS_RE = /^[A-Z][a-z]{2}\s+\d+\s+[\d:]+\s+\S+\s+/;
 const PROC_RE = /(?:^|\s)([A-Za-z0-9_.\-]+)(?:\([^)]*\))?\[\d+\]/;
 const ANDROID_THREADTIME =
@@ -109,7 +123,6 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
   const error = ref("");
   const status = ref("正在连接…");
   const copied = ref(false);
-  const searchErr = ref(false);
   const lines = shallowRef<DeviceLogLine[]>([]);
   const viewEl = ref<HTMLElement | null>(null);
   const sessionReady = computed(() => Boolean(remoteDialogState.value?.session?.id));
@@ -160,18 +173,18 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
   let mounted = true;
   let copyTimer = 0;
 
+  const compiledSearch = computed(() => {
+    const needle = grep.value.trim();
+    if (!needle || !regexOn.value) return { regex: null as RegExp | null, error: false };
+    return compileSearchRegex(needle);
+  });
+
+  const searchErr = computed(() => compiledSearch.value.error);
+
   const visibleLines = computed(() => {
     const needle = grep.value.trim();
     const procNeedle = proc.value.trim().toLowerCase();
-    searchErr.value = false;
-    let regex: RegExp | null = null;
-    if (needle && regexOn.value) {
-      try {
-        regex = new RegExp(needle, "i");
-      } catch {
-        searchErr.value = true;
-      }
-    }
+    const regex = compiledSearch.value.regex;
     const out: DeviceLogLine[] = [];
     const all = lines.value;
     for (let i = all.length - 1; i >= 0 && out.length < RENDER_CAP; i -= 1) {
@@ -385,7 +398,7 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(href);
+    window.setTimeout(() => URL.revokeObjectURL(href), 1000);
   }
 
   async function copyLines() {
@@ -432,11 +445,14 @@ export function useRemoteDeviceLogs(platform: string, readonly = false) {
     () => remoteDialogState.value?.session?.id || "",
     (sid, previous) => {
       if (!mounted || sid === previous) return;
+      stopStream();
+      clearLocal();
+      error.value = "";
+      reconnects = 0;
       if (!sid) {
-        stopStream();
+        status.value = "等待远控会话";
         return;
       }
-      reconnects = 0;
       void openStream();
     },
   );

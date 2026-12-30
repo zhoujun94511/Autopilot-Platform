@@ -45,6 +45,9 @@ _STATE_LOCK = threading.Lock()
 _CONSUMED_STATE_NONCES: dict[str, float] = {}
 _MAX_CONSUMED_STATES = 4096
 _OIDC_STATE_DB_PREFIX = "oidc_st:"
+_JWKS_CLIENTS: dict[str, PyJWKClient] = {}
+_JWKS_LOCK = threading.Lock()
+_JWKS_MAX_CLIENTS = 16
 
 
 def _resolve_db_session(db: Session | None) -> tuple[Session | None, bool]:
@@ -140,6 +143,8 @@ def reset_oidc_cache() -> None:
     _discovery_at = 0.0
     with _STATE_LOCK:
         _CONSUMED_STATE_NONCES.clear()
+    with _JWKS_LOCK:
+        _JWKS_CLIENTS.clear()
     sess, owns = _resolve_db_session(None)
     if sess is not None:
         try:
@@ -161,10 +166,24 @@ def reset_oidc_cache() -> None:
 def make_state(*, cookie_bound: bool = False) -> str:
     """签名 state（含随机 nonce + 过期），配合单次消费缓存防重放。"""
     now = int(time.time())
-    payload: dict[str, Any] = {"n": secrets.token_urlsafe(16), "exp": now + 600, "iat": now}
+    payload: dict[str, Any] = {
+        "n": secrets.token_urlsafe(16),
+        "nn": secrets.token_urlsafe(24),  # OIDC id_token nonce
+        "exp": now + 600,
+        "iat": now,
+    }
     if cookie_bound:
         payload["cb"] = 1
     return jwt.encode(payload, jwt_secret(), algorithm="HS256")
+
+
+def state_oidc_nonce(state: str) -> str:
+    """Nonce bound to a (signed) state; sent to the IdP and checked in the id_token."""
+    try:
+        payload = jwt.decode(state, jwt_secret(), algorithms=["HS256"])
+    except jwt.PyJWTError as exc:
+        raise ValueError(msg.AUTH_OIDC_INVALID_STATE) from exc
+    return str(payload.get("nn") or "")
 
 
 def is_cookie_bound_state(state: str) -> bool:
@@ -218,6 +237,7 @@ def build_authorize_url(*, state: str | None = None, cookie_bound: bool = False)
             "redirect_uri": oidc_redirect_uri(),
             "scope": oidc_scopes(),
             "state": st,
+            "nonce": state_oidc_nonce(st),
         }
     )
     return f"{auth_ep}?{q}", st
@@ -242,21 +262,41 @@ def _exchange_code(code: str) -> dict[str, Any]:
         return r.json()
 
 
-def _decode_id_token(id_token: str) -> dict[str, Any]:
+def _get_jwks_client(jwks_uri: str) -> PyJWKClient:
+    with _JWKS_LOCK:
+        client = _JWKS_CLIENTS.get(jwks_uri)
+        if client is None:
+            if len(_JWKS_CLIENTS) >= _JWKS_MAX_CLIENTS:
+                _JWKS_CLIENTS.pop(next(iter(_JWKS_CLIENTS)))
+            client = PyJWKClient(jwks_uri)
+            _JWKS_CLIENTS[jwks_uri] = client
+        return client
+
+
+def _decode_id_token(id_token: str, *, expected_nonce: str | None = None) -> dict[str, Any]:
     disc = get_discovery()
     jwks_uri = disc.get("jwks_uri")
     if not jwks_uri:
         raise RuntimeError("OIDC discovery missing jwks_uri")
-    jwks = PyJWKClient(jwks_uri)
+    jwks = _get_jwks_client(str(jwks_uri))
     key = jwks.get_signing_key_from_jwt(id_token)
     issuer = disc.get("issuer") or oidc_issuer()
-    return jwt.decode(
+    claims = jwt.decode(
         id_token,
         key.key,
         algorithms=["RS256", "ES256", "RS384", "ES384", "RS512", "ES512"],
         audience=oidc_client_id(),
         issuer=issuer,
     )
+    if expected_nonce is not None:
+        got = claims.get("nonce")
+        if (
+            not expected_nonce
+            or not isinstance(got, str)
+            or not secrets.compare_digest(got, expected_nonce)
+        ):
+            raise ValueError("id_token nonce mismatch")
+    return claims
 
 
 def _username_from_claims(claims: dict[str, Any]) -> str:
@@ -324,7 +364,7 @@ def complete_oidc_login(db: Session, *, code: str, state: str) -> TokenOut:
     id_token = tokens.get("id_token")
     if not id_token:
         raise ValueError("token response missing id_token")
-    claims = _decode_id_token(str(id_token))
+    claims = _decode_id_token(str(id_token), expected_nonce=state_oidc_nonce(state))
     user = resolve_or_create_user(db, claims)
     from .session_tokens import issue_session
 

@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from .executor import Executor, RunResult, FaultStrategy
+from .executor import Executor, RunResult, StepResult, FaultStrategy
+from .interrupt import RunInterrupted
 from .keyword_store import KeywordStore, discover_keywords
 from ..keywords.context import ExecutionContext
 from ..model.testcase import Shell, TestCase, TestSuite
@@ -258,6 +259,21 @@ def _apply_case_device_vars(ctx: ExecutionContext, tc: TestCase,
             ctx.variables["__device_udid__"] = udid
 
 
+def _synth_case_result(tc: TestCase, exc: BaseException | None,
+                       cancelled: bool = False) -> RunResult:
+    """Executor 意外抛错时为该用例合成结果（FAIL 或取消），套件继续。"""
+    name = str(getattr(tc, "name", "") or "")
+    path = str(getattr(tc, "source_path", "") or "")
+    rr = RunResult(case_name=name, source_path=path,
+                   platform=str(getattr(tc, "platform", "") or ""),
+                   cancelled=cancelled)
+    if not cancelled:
+        rr.results.append(StepResult(
+            "testcase", name, "FAIL",
+            f"用例执行异常: {type(exc).__name__}: {exc} (case={name!r}, path={path!r})"))
+    return rr
+
+
 def run_cases(testcases: list[TestCase], name: str = "Suite",
               fault_strategy: FaultStrategy = FaultStrategy.CONTINUE,
               base_vars: dict | None = None,
@@ -304,6 +320,10 @@ def run_cases(testcases: list[TestCase], name: str = "Suite",
                 rr = Executor(ctx, fault_strategy, keyword_store=keyword_store,
                               cancel_event=cancel_event, pause_event=pause_event,
                               on_step=on_step).run_testcase(tc)
+            except RunInterrupted:
+                rr = _synth_case_result(tc, None, cancelled=True)
+            except Exception as exc:  # noqa: BLE001  单用例异常不得丢失已完成结果
+                rr = _synth_case_result(tc, exc)
             finally:
                 # noinspection PyBroadException
                 try:
@@ -480,12 +500,27 @@ def _merge_dataconfig_vars(project_dir: str, dataconfig: str, base: dict) -> dic
     name = (dataconfig or "").strip()
     if not name or not project_dir:
         return base
-    # 相对工程根；兼容已写 config/ 前缀
-    candidates = [
-        os.path.join(project_dir, name),
-        os.path.join(project_dir, "config", name),
-        os.path.join(project_dir, "config", os.path.basename(name)),
-    ]
+    # 相对工程根；兼容已写 config/ 前缀。
+    # 本机 IDE/CLI 沿用既有语义（用户可显式指定工程外的 DataConfig 绝对路径）；
+    # Runner 沙箱作用域内（runner_sandbox_scope / job_sandbox）名字必须落在工程内。
+    import logging
+    from ..runtime.paths import is_runner_sandbox_active, safe_path_under_project
+
+    _log = logging.getLogger("autopilot.engine.suite")
+    raw_candidates = (name, "config/" + name, "config/" + os.path.basename(name.replace("\\", "/")))
+    candidates: list[str] = []
+    if is_runner_sandbox_active():
+        for rel in raw_candidates:
+            try:
+                candidates.append(safe_path_under_project(project_dir, rel))
+            except ValueError as e:
+                _log.warning("DataConfig 路径越出工程，已忽略: %s (%s)", rel, e)
+    else:
+        candidates = [
+            os.path.join(project_dir, name),
+            os.path.join(project_dir, "config", name),
+            os.path.join(project_dir, "config", os.path.basename(name)),
+        ]
     path = next((p for p in candidates if os.path.isfile(p)), "")
     if not path:
         return base
@@ -497,9 +532,9 @@ def _merge_dataconfig_vars(project_dir: str, dataconfig: str, base: dict) -> dic
         for k, v in cfg.as_dict().items():
             out.setdefault(str(k), str(v) if v is not None else "")
         return out
-    except Exception:
+    except Exception as e:  # noqa: BLE001
+        _log.warning("DataConfig 读取/解析失败，已忽略: %s (%s)", name, e)
         return base
-
 
 def run_testplan(tp, project_dir: str,
                  fault_strategy: FaultStrategy = FaultStrategy.CONTINUE,

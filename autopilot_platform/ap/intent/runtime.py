@@ -20,9 +20,11 @@ from .bindings import (
     upsert_step_binding,
 )
 from .config import heal_budget_ms, heal_candidate_timeout_ms
+from .fingerprint import find_fingerprint_candidates, match_element_for_locator
 from .heal_attr import classify_intent_failure
 from .resolve import detect_platform, effective_channel, normalize_channel, resolve_candidates
 from .risk import assert_intent_keyword_allowed
+from .ui_context import collect_ui_elements
 
 log = logging.getLogger(__name__)
 MAX_HEAL_TRIES = 3
@@ -59,8 +61,10 @@ def _is_assert_action(action: str) -> bool:
 
 def _strategy_from_resolver(resolver: str, *, healing: bool) -> str:
     r = (resolver or "").strip().lower()
-    if r == "vision":
-        return "vision"
+    if r.startswith("vision"):
+        return r
+    if r == "fingerprint":
+        return "fingerprint"
     if healing:
         return "heal"
     if r in {
@@ -546,69 +550,7 @@ class IntentRuntime:
         heal_t0 = time.monotonic()
         act = (action or "custom").strip().lower()
         tgt = target or text
-        candidates = resolve_candidates(
-            action=act,
-            target=tgt,
-            value=value,
-            platform=plat,
-            ctx=self.ctx,
-            channel="ui",
-        )
-        # 自愈时优先新鲜候选；跳过与失败 cache locator 相同的项
-        if cached and isinstance(cached.get("candidates"), list):
-            failed_loc = str((cached.get("params") or {}).get("locator") or "")
-            merged = list(candidates) + list(cached.get("candidates") or [])
-            seen: set[str] = set()
-            uniq: list[dict[str, Any]] = []
-            for c in merged:
-                if not isinstance(c, dict):
-                    continue
-                loc = str(c.get("locator") or (c.get("params") or {}).get("locator") or "")
-                if failed_loc and loc == failed_loc:
-                    continue
-                key = f"{c.get('keyword_id')}|{loc}"
-                if key in seen:
-                    continue
-                seen.add(key)
-                uniq.append(c)
-            candidates = uniq
-
-        if not candidates:
-            candidates = resolve_candidates(
-                action=act,
-                target=tgt,
-                value=value,
-                platform=plat,
-                ctx=self.ctx,
-                include_vision=True,
-                channel="ui",
-            )
-
-        if not candidates:
-            attr = classify_intent_failure(
-                had_candidates=False,
-                message=f"无法解析意图: {text or target or iid}",
-                intent_text=intent_blob,
-                channel="ui",
-            )
-            out = IntentOutcome(
-                intent_id=iid,
-                binding_hit="failed",
-                message=attr["detail"],
-                fail_reason=attr["code"],
-                fail_reason_label=attr["label"],
-            )
-            self._fill_trace(
-                out,
-                plat=plat,
-                t0=t0,
-                candidate_count=0,
-                resolve_strategy="heuristic",
-                action=action,
-                success=False,
-            )
-            self._publish_meta(out)
-            raise KeywordError(out.message)
+        failed_loc = str((cached.get("params") or {}).get("locator") or "") if cached else ""
 
         errors: list[str] = []
         verifier_failed = False
@@ -616,9 +558,23 @@ class IntentRuntime:
         tried: set[str] = set()
         budget_exhausted = False
         vision_shot_used = False
+        live_elements_cache: list[dict[str, Any]] | None = None
 
         def _elapsed_ms() -> int:
             return int((time.monotonic() - heal_t0) * 1000)
+
+        def _get_live_elements() -> list[dict[str, Any]]:
+            nonlocal live_elements_cache
+            if live_elements_cache is not None:
+                return live_elements_cache
+            try:
+                elems = collect_ui_elements(self.ctx, platform=plat)
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                elems = []
+            live_elements_cache = elems if isinstance(elems, list) else []
+            if live_elements_cache:
+                self.ctx.set_var("__last_ui_elements_count__", len(live_elements_cache))
+            return live_elements_cache
 
         def _attempt(cands: list[dict[str, Any]], *, healing: bool) -> IntentOutcome | None:
             nonlocal budget_exhausted, vision_shot_used, verifier_failed
@@ -646,11 +602,22 @@ class IntentRuntime:
                     continue
                 hit_kind = "healed" if (cached or len(tried) > 1) else "resolved"
                 resolver = str(cand.get("resolver") or "heuristic")
-                if resolver == "vision":
+                if resolver.startswith("vision"):
                     vision_shot_used = bool(
                         self.ctx.get_var("__last_vision_used_screenshot__")
                     )
                 if lid:
+                    fresh_fp = (
+                        cand.get("fingerprint")
+                        if isinstance(cand.get("fingerprint"), dict) and cand.get("fingerprint")
+                        else None
+                    )
+                    if not fresh_fp and params.get("locator"):
+                        live_elems = _get_live_elements()
+                        if live_elems:
+                            fresh_fp = match_element_for_locator(
+                                str(params.get("locator") or ""), live_elems
+                            )
                     with _record_binding(lid, iid):
                         upsert_step_binding(
                             project_dir,
@@ -665,6 +632,7 @@ class IntentRuntime:
                             revision_id=revision_id,
                             signature=signature,
                             provisional=(hit_kind == "healed"),
+                            fingerprint=fresh_fp,
                         )
                         note_step_run(
                             project_dir,
@@ -687,7 +655,7 @@ class IntentRuntime:
                     resolve_strategy=_strategy_from_resolver(
                         resolver, healing=hit_kind == "healed"
                     ),
-                    used_screenshot=vision_shot_used if resolver == "vision" else False,
+                    used_screenshot=vision_shot_used if resolver.startswith("vision") else False,
                     action=action,
                     success=True,
                 )
@@ -695,7 +663,87 @@ class IntentRuntime:
                 return outcome
             return None
 
-        attempt_hit = _attempt(candidates, healing=bool(cached))
+        # Layer 1: 0-LLM Fingerprint Self-Healing before heuristic / Vision fallback
+        if cached and isinstance(cached.get("fingerprint"), dict) and cached.get("fingerprint"):
+            live_elems = _get_live_elements()
+            if live_elems:
+                fp_candidates = find_fingerprint_candidates(
+                    cached["fingerprint"],
+                    live_elems,
+                    keyword_id=str(cached.get("keyword_id") or ""),
+                    action=act,
+                    value=value,
+                    exclude_locators={failed_loc} if failed_loc else None,
+                )
+                if fp_candidates:
+                    fp_hit = _attempt(fp_candidates, healing=True)
+                    if fp_hit is not None:
+                        return fp_hit
+
+        candidates = resolve_candidates(
+            action=act,
+            target=tgt,
+            value=value,
+            platform=plat,
+            ctx=self.ctx,
+            channel="ui",
+        )
+        # 自愈时优先新鲜候选；跳过与失败 cache locator 相同的项
+        if cached and isinstance(cached.get("candidates"), list):
+            merged = list(candidates) + list(cached.get("candidates") or [])
+            seen: set[str] = set()
+            uniq: list[dict[str, Any]] = []
+            for c in merged:
+                if not isinstance(c, dict):
+                    continue
+                loc = str(c.get("locator") or (c.get("params") or {}).get("locator") or "")
+                if failed_loc and loc == failed_loc:
+                    continue
+                key = f"{c.get('keyword_id')}|{loc}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                uniq.append(c)
+            candidates = uniq
+
+        if not candidates:
+            candidates = resolve_candidates(
+                action=act,
+                target=tgt,
+                value=value,
+                platform=plat,
+                ctx=self.ctx,
+                include_vision=True,
+                channel="ui",
+            )
+
+        if not candidates and not errors:
+            attr = classify_intent_failure(
+                had_candidates=False,
+                message=f"无法解析意图: {text or target or iid}",
+                intent_text=intent_blob,
+                channel="ui",
+            )
+            out = IntentOutcome(
+                intent_id=iid,
+                binding_hit="failed",
+                message=attr["detail"],
+                fail_reason=attr["code"],
+                fail_reason_label=attr["label"],
+            )
+            self._fill_trace(
+                out,
+                plat=plat,
+                t0=t0,
+                candidate_count=0,
+                resolve_strategy="heuristic",
+                action=action,
+                success=False,
+            )
+            self._publish_meta(out)
+            raise KeywordError(out.message)
+
+        attempt_hit = _attempt(candidates, healing=bool(cached)) if candidates else None
         if attempt_hit is not None:
             return attempt_hit
 
@@ -722,7 +770,7 @@ class IntentRuntime:
                         c
                         for c in boosted
                         if isinstance(c, dict)
-                        and str(c.get("resolver") or "") == "vision"
+                        and str(c.get("resolver") or "").startswith("vision")
                         and f"{c.get('keyword_id')}|{c.get('locator')}" not in tried
                     ]
                     if not extra:

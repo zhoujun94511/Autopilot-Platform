@@ -11,7 +11,7 @@ import logging
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed, Future, wait, FIRST_COMPLETED
+from concurrent.futures import as_completed, Future, wait, FIRST_COMPLETED
 
 from .config import RunConfig
 from ..executor import RunResult, StepResult
@@ -82,8 +82,76 @@ def _collect_done(
             results.append(_fail_suite_for_slot(slot_idx, udid, slot_cases.get(slot_idx, []), e))
 
 
+class _DaemonPool:
+    """每任务一个 daemon 线程的极简线程池。
+
+    与 ThreadPoolExecutor 不同：线程为 daemon，不会在解释器退出时被 join，
+    drain 超时后遗留的 straggler 可被安全放弃而不阻塞进程退出。
+    """
+
+    def __init__(self, max_workers: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._futures: list[Future] = []
+        self._closed = False
+
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        fut: Future = Future()
+
+        def _run() -> None:
+            if not fut.set_running_or_notify_cancel():
+                return
+            try:
+                fut.set_result(fn(*args, **kwargs))
+            except BaseException as e:  # noqa: BLE001
+                fut.set_exception(e)
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            th = threading.Thread(target=_run, name="parallel-device-worker", daemon=True)
+            self._threads.append(th)
+            self._futures.append(fut)
+        th.start()
+        return fut
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        with self._lock:
+            self._closed = True
+            threads = list(self._threads)
+            futs = list(self._futures)
+        if cancel_futures:
+            for f in futs:
+                f.cancel()
+        if wait:
+            for th in threads:
+                th.join()
+
+
+def _defer_stragglers(
+    futures: dict[Future, int], sessions, slot_cases: dict[int, list[TestCase]],
+) -> None:
+    """未结束的 worker：告警并让设备租约等它们结束后才释放。"""
+    stuck = [f for f in futures if not f.done()]
+    if not stuck:
+        return
+    desc = []
+    for f in stuck:
+        slot_idx = futures[f]
+        udid = sessions[slot_idx].udid if sessions and slot_idx < len(sessions) else ""
+        names = [getattr(tc, "name", "") for tc in slot_cases.get(slot_idx, [])]
+        desc.append(f"slot={slot_idx} udid={udid} cases={names}")
+    log.warning(
+        "并行 worker 在 drain 超时后仍未结束，设备租约将延后到其结束才释放：%s", "; ".join(desc))
+    from ...runtime.device_runtime import DeviceRuntimeLease  # 延迟：避免循环导入
+
+    lease = DeviceRuntimeLease.current()
+    if lease is not None:
+        lease.defer_release_until(stuck)
+
+
 def _drain_after_cancel(
-    pool: ThreadPoolExecutor,
+    pool: _DaemonPool,
     futures: dict[Future, int],
     results: list[tuple[int, SuiteResult]],
     seen: set[Future],
@@ -119,6 +187,7 @@ def _drain_after_cancel(
     # 超时仍未完成：强制取消，已收录的结果保留
     pool.shutdown(wait=False, cancel_futures=True)
     _collect_done(futures, results, seen, sessions, slot_cases)
+    _defer_stragglers(futures, sessions, slot_cases)
 
 
 def run_parallel_device(
@@ -206,13 +275,12 @@ def run_parallel_device(
 
     results: list[tuple[int, SuiteResult]] = []
     seen: set[Future] = set()
-    pool = ThreadPoolExecutor(max_workers=len(active_slots))
+    pool = _DaemonPool(max_workers=len(active_slots))
+    futures: dict[Future, int] = {}
     # noinspection PyBroadException
     try:
-        futures: dict[Future, int] = {
-            pool.submit(worker, i, copy.deepcopy(slot_cases[i])): i
-            for i in active_slots
-        }
+        for i in active_slots:
+            futures[pool.submit(worker, i, copy.deepcopy(slot_cases[i]))] = i
         aborted = False
         aborted_on_failure = False
         for fut in as_completed(futures):
@@ -247,6 +315,7 @@ def run_parallel_device(
             _collect_done(futures, results, seen, sessions, slot_cases)
     except Exception:
         pool.shutdown(wait=False, cancel_futures=True)
+        _defer_stragglers(futures, sessions, slot_cases)
         raise
 
     suite = SuiteResult(name=config.name)

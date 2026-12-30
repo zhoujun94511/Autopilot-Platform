@@ -13,7 +13,7 @@ import re
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -101,6 +101,7 @@ from .session_signaling import (
     post_command as post_command,
     post_media as post_media,
     post_signaling as post_signaling,
+    canonicalize_viewer_envelope as canonicalize_viewer_envelope,
     viewer_may_issue_command as viewer_may_issue_command,
     viewer_may_issue_envelope as viewer_may_issue_envelope,
 )
@@ -122,15 +123,17 @@ def _count_active_remote_for_runner(db: Session, runner_id: str) -> int:
     rid = (runner_id or "").strip()
     if not rid:
         return 0
-    rows = list(
-        db.scalars(
-            select(DeviceRemoteSessionRow).where(
+    return int(
+        db.scalar(
+            select(func.count())
+            .select_from(DeviceRemoteSessionRow)
+            .where(
                 DeviceRemoteSessionRow.runner_id == rid,
                 DeviceRemoteSessionRow.status.in_(tuple(_ACTIVE)),
             )
-        ).all()
+        )
+        or 0
     )
-    return len(rows)
 
 
 def _caps_for_platform(platform: str) -> list[str]:
@@ -144,28 +147,30 @@ def _caps_for_platform(platform: str) -> list[str]:
 
 def expire_remote_sessions(db: Session) -> int:
     now = utcnow()
-    n = 0
     rows = list(
         db.scalars(
             select(DeviceRemoteSessionRow).where(
-                DeviceRemoteSessionRow.status.in_(tuple(_ACTIVE))
+                DeviceRemoteSessionRow.status.in_(tuple(_ACTIVE)),
+                DeviceRemoteSessionRow.expires_at.is_not(None),
+                DeviceRemoteSessionRow.expires_at <= now,
             )
         ).all()
     )
+    if not rows:
+        return 0
+    expired_ids: list[str] = []
     for row in rows:
-        exp = row.expires_at
-        if exp is not None and exp.tzinfo is None and now.tzinfo is not None:
-            exp = exp.replace(tzinfo=now.tzinfo)
-        if exp is not None and exp <= now:
-            row.status = "closed"
-            row.closed_at = now
-            row.error_message = row.error_message or "expired"
-            _close_participants(db, row, now)
-            device_log_bus.drop(row.id)
-            n += 1
-    if n:
-        db.commit()
-    return n
+        row.status = "closed"
+        row.closed_at = now
+        row.error_message = row.error_message or "expired"
+        _close_participants(db, row, now)
+        device_log_bus.drop(row.id)
+        expired_ids.append(row.id)
+    db.commit()
+    hub = get_remote_socket_hub()
+    for sid in expired_ids:
+        hub.invalidate_session(sid, closed=True)
+    return len(expired_ids)
 
 
 def close_active_remote_sessions_on_startup(
@@ -473,6 +478,9 @@ def update_runner_status(
     st = (status or "").strip().lower()
     if st not in ("ready", "connected", "failed", "closed"):
         raise ValueError("非法 status")
+    if row.status not in _ACTIVE:
+        # 已关闭/失败/过期的会话不可被迟到或重放的 Runner 上报复活；保持原状返回。
+        return _session_out(db, row)
     row.status = st
     if error_message:
         row.error_message = error_message[:512]
@@ -482,6 +490,7 @@ def update_runner_status(
         row.closed_at = utcnow()
         _close_participants(db, row, row.closed_at)
         device_log_bus.drop(session_id)
+        get_remote_socket_hub().invalidate_session(session_id, closed=True)
     else:
         get_remote_socket_hub().invalidate_session(session_id, closed=False)
     db.commit()

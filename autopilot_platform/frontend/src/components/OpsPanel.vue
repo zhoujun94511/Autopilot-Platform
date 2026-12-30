@@ -34,6 +34,7 @@ import {
 } from "../api/opsConfig";
 import { buildOpsHealthRows } from "../utils/opsHealthRows";
 import OpsHealthOverview from "./OpsHealthOverview.vue";
+import AesWhitelistPanel from "./AesWhitelistPanel.vue";
 
 const TECH_KEYS_LS = "ap-mc-ops-show-tech-keys";
 
@@ -810,6 +811,7 @@ onActivated(() => {
         </div>
       </footer>
     </div>
+    <AesWhitelistPanel />
   </section>
 </template>
 

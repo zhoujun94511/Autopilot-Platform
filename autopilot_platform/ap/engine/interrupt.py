@@ -100,6 +100,73 @@ def terminate_child_procs(ctx: Any) -> None:
     procs.clear()
 
 
+def communicate_cancellable(
+    proc: subprocess.Popen,
+    ctx: Any,
+    *,
+    poll_sec: float = 0.1,
+    timeout: Optional[float] = None,
+) -> tuple[bytes, bytes]:
+    """边运行边排空 stdout/stderr（避免管道写满死锁）；取消/超时则终止进程。
+
+    取消抛 RunInterrupted；超时抛 subprocess.TimeoutExpired（output/stderr 带已捕获内容）。
+    """
+    bufs: dict[str, bytearray] = {"out": bytearray(), "err": bytearray()}
+
+    def _drain(stream: Any, key: str) -> None:
+        # noinspection PyBroadException
+        try:
+            while True:
+                chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+                if not chunk:
+                    break
+                bufs[key].extend(chunk)
+        except Exception:
+            pass
+
+    threads = []
+    for stream, key in ((proc.stdout, "out"), (proc.stderr, "err")):
+        if stream is not None:
+            t = threading.Thread(target=_drain, args=(stream, key), daemon=True)
+            t.start()
+            threads.append(t)
+
+    def _stop() -> None:
+        # noinspection PyBroadException
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        # noinspection PyBroadException
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            # noinspection PyBroadException
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _join() -> None:
+        for th in threads:
+            th.join(timeout=2)
+
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while proc.poll() is None:
+        if flow_checkpoint(ctx):
+            _stop()
+            _join()
+            raise RunInterrupted("用户停止")
+        if deadline is not None and time.monotonic() >= deadline:
+            _stop()
+            _join()
+            raise subprocess.TimeoutExpired(proc.args, timeout or 0,
+                                            output=bytes(bufs["out"]), stderr=bytes(bufs["err"]))
+        time.sleep(poll_sec)
+    _join()
+    return bytes(bufs["out"]), bytes(bufs["err"])
+
+
 def adb_shell_cancellable(
     command: str,
     ctx: Any,
@@ -130,26 +197,9 @@ def adb_shell_cancellable(
     )
     register_child_proc(ctx, proc)
     try:
-        while proc.poll() is None:
-            if flow_checkpoint(ctx):
-                # noinspection PyBroadException
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                # noinspection PyBroadException
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    # noinspection PyBroadException
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                raise RunInterrupted("用户停止")
-            time.sleep(poll_sec)
-        out = (proc.stdout.read() if proc.stdout else b"").decode("utf-8", "replace")
-        err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace")
+        out_b, err_b = communicate_cancellable(proc, ctx, poll_sec=poll_sec)
+        out = out_b.decode("utf-8", "replace")
+        err = err_b.decode("utf-8", "replace")
         if proc.returncode != 0:
             raise RuntimeError(f"adb shell 失败({proc.returncode}): {command}\n{err or out}")
         return out

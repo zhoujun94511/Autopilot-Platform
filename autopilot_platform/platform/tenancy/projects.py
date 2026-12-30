@@ -337,6 +337,111 @@ def _assert_project_owner_retained(db: Session, member: ProjectMemberRow, role: 
         raise ValueError(msg.PROJECT_CANNOT_REMOVE_LAST_OWNER)
 
 
+def release_user_remote_resources(
+    db: Session, user_id: str, *, org_id: str
+) -> list[str]:
+    """Close a user's active remote sessions and release device reservations on
+    runners of ``org_id`` (no commit). Returns closed session ids; callers should
+    pass them to ``notify_released_remote_sessions`` after committing.
+
+    Project membership has no direct runner mapping, so project removal releases
+    the user's resources within the project's whole org (documented trade-off).
+    """
+    from ..core.models import (
+        DeviceRemoteParticipantRow,
+        DeviceRemoteSessionRow,
+        DeviceReservationRow,
+        DeviceRow,
+        RunnerRow,
+        utcnow,
+    )
+
+    oid = (org_id or "").strip()
+    uid = (user_id or "").strip()
+    if not oid or not uid:
+        return []
+    now = utcnow()
+    org_runner_ids = select(RunnerRow.runner_id).where(RunnerRow.org_id == oid)
+    org_device_ids = select(DeviceRow.id).where(DeviceRow.runner_id.in_(org_runner_ids))
+    res_ids = list(
+        db.scalars(
+            select(DeviceReservationRow.id).where(
+                DeviceReservationRow.user_id == uid,
+                DeviceReservationRow.status == "active",
+                DeviceReservationRow.device_id.in_(org_device_ids),
+            )
+        ).all()
+    )
+    if res_ids:
+        db.execute(
+            update(DeviceReservationRow)
+            .where(DeviceReservationRow.id.in_(res_ids))
+            .values(status="released", released_at=now)
+        )
+        db.execute(
+            update(DeviceRow)
+            .where(DeviceRow.reservation_id.in_(res_ids))
+            .values(reservation_id=None, updated_at=now)
+        )
+    active = ("pending", "ready", "connected")
+    sids = [
+        str(s)
+        for s in db.scalars(
+            select(DeviceRemoteSessionRow.id).where(
+                DeviceRemoteSessionRow.user_id == uid,
+                DeviceRemoteSessionRow.status.in_(active),
+                DeviceRemoteSessionRow.device_id.in_(org_device_ids),
+            )
+        ).all()
+    ]
+    if sids:
+        db.execute(
+            update(DeviceRemoteSessionRow)
+            .where(DeviceRemoteSessionRow.id.in_(sids))
+            .values(status="closed", closed_at=now)
+        )
+        db.execute(
+            update(DeviceRemoteParticipantRow)
+            .where(
+                DeviceRemoteParticipantRow.session_id.in_(sids),
+                DeviceRemoteParticipantRow.left_at.is_(None),
+            )
+            .values(status="left", left_at=now)
+        )
+    # 该用户作为参与者加入他人会话（同组织设备）也要离开
+    db.execute(
+        update(DeviceRemoteParticipantRow)
+        .where(
+            DeviceRemoteParticipantRow.user_id == uid,
+            DeviceRemoteParticipantRow.left_at.is_(None),
+            DeviceRemoteParticipantRow.session_id.in_(
+                select(DeviceRemoteSessionRow.id).where(
+                    DeviceRemoteSessionRow.device_id.in_(org_device_ids)
+                )
+            ),
+        )
+        .values(status="left", left_at=now)
+    )
+    return sids
+
+
+def notify_released_remote_sessions(user_id: str, session_ids: list[str]) -> None:
+    """Best-effort: drop cached state and close live sockets after commit."""
+    try:
+        from ..services.remote.hub import get_remote_socket_hub
+
+        hub = get_remote_socket_hub()
+        for sid in session_ids:
+            hub.notify_and_close_session(
+                sid,
+                {"type": "session.closed", "session_id": sid, "reason": "membership_removed"},
+                code=4403,
+            )
+        hub.close_user_sockets(user_id, code=4403, reason="成员已被移除")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def remove_member(db: Session, project_id: str, user_id: str, auth: AuthContext) -> None:
     proj = db.get(ProjectRow, project_id)
     if proj is None:
@@ -364,7 +469,9 @@ def remove_member(db: Session, project_id: str, user_id: str, auth: AuthContext)
         raise LookupError(msg.PROJECT_MEMBER_NOT_FOUND)
     _assert_project_owner_retained(db, member, None)
     db.delete(member)
+    closed = release_user_remote_resources(db, user_id, org_id=proj.org_id or "")
     db.commit()
+    notify_released_remote_sessions(user_id, closed)
 
 
 def list_members(

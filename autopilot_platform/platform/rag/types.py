@@ -29,10 +29,14 @@ class RagResult:
     context_text: str = ""
     hits: list[RagHit] = field(default_factory=list)
     engine: str = "none"
+    embedder: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "context_text": self.context_text,
             "hits": [h.to_dict() for h in self.hits],
             "engine": self.engine,
         }
+        if self.embedder:
+            out["embedder"] = self.embedder
+        return out

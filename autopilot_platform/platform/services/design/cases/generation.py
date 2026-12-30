@@ -56,7 +56,7 @@ def _generate_logical_cases_inner(db: Session, body: LogicalCaseGenerateIn, auth
         # 延迟：RAG/embedding 为可选 design extra，仅 use_rag 时加载
         from autopilot_platform.platform.rag.service import retrieve_for_generation  # 延迟：RAG extra
         rag_info = retrieve_for_generation(db, project_id=body.project_id, query=body.requirement_text, confirmed_only=bool(getattr(body, 'confirmed_only', False)), score_threshold=getattr(body, 'score_threshold', None))
-        tp_ctx = _test_points_context(db, body.project_id)
+        tp_ctx = _test_points_context(db, body.project_id, query=body.requirement_text)
         parts = [p for p in (rag_info.get('context_text'), tp_ctx) if p]
         if parts:
             rag_context = '\n\n'.join(parts)
@@ -93,8 +93,22 @@ def _generate_logical_cases_inner(db: Session, body: LogicalCaseGenerateIn, auth
         meta['degraded'] = bool(degraded)
         meta['content_dedup'] = dedup_meta
         if body.use_rag:
+            rag_engine = str(rag_info.get('engine') or '')
+            rag_embedder = str(rag_info.get('embedder') or '')
+            embedder_degraded = (
+                rag_embedder.lower().startswith('hashing')
+                or rag_engine.lower().startswith('hashing')
+            )
             meta['use_rag'] = True
-            meta['rag'] = {'engine': rag_info.get('engine'), 'hit_count': len(rag_info.get('hits') or []), 'hits': rag_info.get('hits') or [], 'score_threshold': getattr(body, 'score_threshold', None), 'confirmed_only': bool(getattr(body, 'confirmed_only', False))}
+            meta['rag'] = {
+                'engine': rag_info.get('engine'),
+                'embedder': rag_embedder or None,
+                'embedder_degraded': embedder_degraded,
+                'hit_count': len(rag_info.get('hits') or []),
+                'hits': rag_info.get('hits') or [],
+                'score_threshold': getattr(body, 'score_threshold', None),
+                'confirmed_only': bool(getattr(body, 'confirmed_only', False)),
+            }
         else:
             meta['use_rag'] = False
         quality: dict[str, Any] = assess_logical_case(title=draft.title, logical_steps=draft.logical_steps, expected_results=draft.expected_results, requirement_text=body.requirement_text, intent_steps=[s.model_dump() if hasattr(s, 'model_dump') else dict(s) for s in draft.intent_steps or []] or None)
@@ -119,16 +133,55 @@ def _generate_logical_cases_inner(db: Session, body: LogicalCaseGenerateIn, auth
         created.append(create_logical_case(db, draft, auth))
     return created
 
-def _test_points_context(db: Session, project_id: str, *, limit: int=20) -> str:
-    """把项目内测试点拼进生成上下文（comprehensive 产物回流）。"""
+def _test_points_context(
+    db: Session,
+    project_id: str,
+    *,
+    query: str = '',
+    limit: int = 20,
+) -> str:
+    """把项目内测试点拼进生成上下文（comprehensive 产物回流），支持按需求语义相关性过滤。"""
     pid = (project_id or '').strip()
     if not pid:
         return ''
-    rows = list(db.scalars(select(TestPointRow).where(TestPointRow.project_id == pid).order_by(TestPointRow.created_at.desc()).limit(max(1, min(int(limit), 50)))).all())
+    cap = max(1, min(int(limit), 50))
+    q_clean = (query or '').strip()
+    fetch_limit = max(100, cap) if q_clean else cap
+    rows = list(
+        db.scalars(
+            select(TestPointRow)
+            .where(TestPointRow.project_id == pid)
+            .order_by(TestPointRow.created_at.desc())
+            .limit(fetch_limit)
+        ).all()
+    )
     if not rows:
         return ''
+    selected = rows[:cap]
+    if q_clean:
+        from autopilot_platform.platform.rag.reranker import tokenize_text
+
+        q_low = q_clean.lower()
+        q_tokens = tokenize_text(q_low)
+        if q_tokens:
+            q_len = float(len(q_tokens))
+            scored: list[tuple[float, int, TestPointRow]] = []
+            for idx, r in enumerate(rows):
+                t_text = (r.title or '').strip().lower()
+                d_text = (r.description or '').strip().lower()
+                t_tokens = tokenize_text(t_text)
+                d_tokens = tokenize_text(d_text)
+                t_overlap = len(q_tokens & t_tokens) / q_len
+                d_overlap = len(q_tokens & d_tokens) / q_len
+                phrase_bonus = 0.25 if (q_low in t_text or (t_text and t_text in q_low)) else 0.0
+                score = 2.0 * t_overlap + d_overlap + phrase_bonus
+                if score > 0.0:
+                    scored.append((score, -idx, r))
+            if scored:
+                scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                selected = [item[2] for item in scored[:cap]]
     chunks = []
-    for r in rows:
+    for r in selected:
         title = (r.title or '').strip() or '测试点'
         desc = (r.description or '').strip()
         chunks.append(f'- {title}' + (f'：{desc[:400]}' if desc else ''))

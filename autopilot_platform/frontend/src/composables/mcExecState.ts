@@ -6,8 +6,11 @@ import { reactive, ref } from "vue";
 import type { AppBuild, Artifact, Device, Job, ManagedRunnerStatus, Runner } from "../api";
 
 export const runners = ref<Runner[]>([]);
+export const runnersRefreshError = ref("");
 export const managedRunner = ref<ManagedRunnerStatus | null>(null);
+export const managedRunnerRefreshError = ref("");
 export const devices = ref<Device[]>([]);
+export const devicesRefreshError = ref("");
 /** 批跑/计划选机：按当前项目池资格收窄；看板用 `devices` 组织视图。 */
 export const dispatchDevices = ref<Device[]>([]);
 export const devicesVersion = ref(0);

@@ -11,6 +11,7 @@ import ipaddress
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -75,6 +76,8 @@ OPS_CONFIG_KEYS: tuple[str, ...] = (
     "MC_APP_BUILD_MAX_MB",
     "MC_APP_BUILD_MAX_COUNT",
     "MC_APP_BUILD_MAX_TOTAL_MB",
+    "MC_ARTIFACT_PROJECT_MAX_COUNT",
+    "MC_ARTIFACT_PROJECT_MAX_MB",
     "MC_METRICS_ENABLED",
     "MC_REQUIRE_JOB_DEVICES",
     "MC_REQUIRE_ARTIFACT_MANIFEST",
@@ -125,6 +128,14 @@ DESIGN_CONFIG_KEYS: tuple[str, ...] = (
 
 # 运行时 JSON 允许落盘的全部键（运维 ∪ 设计）；前端统一入口为「运维」配置中心
 EDITABLE_KEYS: tuple[str, ...] = OPS_CONFIG_KEYS + DESIGN_CONFIG_KEYS
+
+# 内部持久化的运行时键（不暴露在 /ops/config 表单，但允许随 runtime_config 落盘）
+INTERNAL_RUNTIME_KEYS: frozenset[str] = frozenset(
+    {
+        "AP_AES_TRANSPORT_POLICY_JSON",
+    }
+)
+_PERSISTABLE_KEYS: frozenset[str] = frozenset(EDITABLE_KEYS) | INTERNAL_RUNTIME_KEYS
 
 # 统一配置中心分类（供 GET /ops/config；overview 无键，仅 UI 快照）
 CONFIG_CATEGORIES: tuple[dict[str, Any], ...] = (
@@ -236,6 +247,8 @@ CONFIG_CATEGORIES: tuple[dict[str, Any], ...] = (
             "MC_APP_BUILD_MAX_MB",
             "MC_APP_BUILD_MAX_COUNT",
             "MC_APP_BUILD_MAX_TOTAL_MB",
+            "MC_ARTIFACT_PROJECT_MAX_COUNT",
+            "MC_ARTIFACT_PROJECT_MAX_MB",
         ],
     },
     {
@@ -461,7 +474,7 @@ def _decode_loaded(raw: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     secure = has_secure_config_secret_material()
     for k, v in raw.items():
         key = str(k)
-        if key not in EDITABLE_KEYS:
+        if key not in _PERSISTABLE_KEYS:
             continue
         if key in SECRET_KEYS and isinstance(v, str) and v.startswith(_ENC_PREFIX):
             plain, used_legacy = _decrypt_secret_with_meta(v)
@@ -482,13 +495,33 @@ def _encode_for_disk(data: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in data.items():
         key = str(k)
-        if key not in EDITABLE_KEYS:
+        if key not in _PERSISTABLE_KEYS:
             continue
         if key in SECRET_KEYS and v is not None and str(v) != "":
             out[key] = encrypt_secret(str(v))
         else:
             out[key] = v
     return out
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write JSON via same-directory temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _load_unlocked() -> dict[str, Any]:
@@ -514,12 +547,8 @@ def _load_unlocked() -> dict[str, Any]:
             logger.warning("runtime config load failed: %s", exc)
     if needs_reencrypt:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             disk = _encode_for_disk(data)
-            path.write_text(
-                json.dumps(disk, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            _atomic_write_json(path, disk)
             logger.info(
                 "runtime config secrets re-encrypted with secure "
                 "MC_CONFIG_SECRET/MC_JWT_SECRET (legacy ciphertext or plaintext upgrade)"
@@ -649,7 +678,11 @@ def save_runtime_config(updates: dict[str, Any], *, replace: bool = False) -> di
     )
     with _lock:
         loaded = dict(_load_unlocked())
-        cur = {} if replace else dict(loaded)
+        cur = (
+            {k: v for k, v in loaded.items() if k in INTERNAL_RUNTIME_KEYS}
+            if replace
+            else dict(loaded)
+        )
         if updates and "AP_AI_BASE_URL" in updates and updates["AP_AI_BASE_URL"] is not None:
             new_base_clean = validate_ai_base_url(updates["AP_AI_BASE_URL"])
             if new_base_clean:
@@ -684,7 +717,7 @@ def save_runtime_config(updates: dict[str, Any], *, replace: bool = False) -> di
 
         for k, v in (updates or {}).items():
             key = str(k)
-            if key not in EDITABLE_KEYS:
+            if key not in _PERSISTABLE_KEYS:
                 continue
             if v is None:
                 cur.pop(key, None)
@@ -702,12 +735,8 @@ def save_runtime_config(updates: dict[str, Any], *, replace: bool = False) -> di
                 v = validate_webhook_url(str(v or "").strip(), resolve=False)
             cur[key] = v
         path = runtime_config_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
         disk = _encode_for_disk(cur)
-        path.write_text(
-            json.dumps(disk, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        _atomic_write_json(path, disk)
         _cache = cur
         _cache_path = path
         _cache_mtime = _stat_mtime_ns(path)
@@ -835,6 +864,8 @@ def describe_config() -> dict[str, Any]:
         "MC_APP_BUILD_MAX_MB": str(mc_settings.app_build_max_mb()),
         "MC_APP_BUILD_MAX_COUNT": str(mc_settings.app_build_max_count_per_project()),
         "MC_APP_BUILD_MAX_TOTAL_MB": str(mc_settings.app_build_max_total_mb_per_project()),
+        "MC_ARTIFACT_PROJECT_MAX_COUNT": str(mc_settings.artifact_project_max_count()),
+        "MC_ARTIFACT_PROJECT_MAX_MB": str(mc_settings.artifact_project_max_mb()),
         "MC_METRICS_ENABLED": "1" if mc_settings.metrics_enabled() else "0",
         "MC_REQUIRE_JOB_DEVICES": "1" if mc_settings.require_job_devices() else "0",
         "MC_REQUIRE_ARTIFACT_MANIFEST": (
@@ -896,10 +927,11 @@ def describe_config() -> dict[str, Any]:
     public_values = dict(effective)
     for k in SECRET_KEYS:
         public_values[k] = SECRET_MASK if secret_configured[k] else ""
-    # 覆盖字典也不回传明文密钥
+    # 覆盖字典也不回传明文密钥或内部保留键
     public_overrides = {
         k: (SECRET_MASK if k in SECRET_KEYS and str(v or "").strip() else v)
         for k, v in overrides.items()
+        if k in EDITABLE_KEYS
     }
     return {
         "path": str(runtime_config_path()),
@@ -961,6 +993,8 @@ _OPS_INT_VALIDATE: dict[str, tuple[int, int | None]] = {
     "MC_APP_BUILD_MAX_MB": (0, None),
     "MC_APP_BUILD_MAX_COUNT": (0, None),
     "MC_APP_BUILD_MAX_TOTAL_MB": (0, None),
+    "MC_ARTIFACT_PROJECT_MAX_COUNT": (0, None),
+    "MC_ARTIFACT_PROJECT_MAX_MB": (0, None),
 }
 
 _OPS_BOOL_KEYS: frozenset[str] = frozenset(

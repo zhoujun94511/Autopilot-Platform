@@ -478,6 +478,7 @@ async def device_remote_websocket(
                         allow_readonly = (
                             channel == "command"
                             and remote_svc.viewer_may_issue_envelope(message)
+                            and remote_svc.canonicalize_viewer_envelope(message)
                         )
                         if not allow_readonly:
                             await _send_ws_error(

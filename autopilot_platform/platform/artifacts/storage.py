@@ -36,8 +36,49 @@ class ArtifactStore(Protocol):
     def resolve_zip_path(self, stored_uri: str) -> Path:
         """供 FileResponse / 下载：保证返回本地 zip 路径（S3 会拉到缓存）。"""
 
+    def ensure_extracted(
+        self, artifact_id: str, stored_uri: str, extract_path: str = ""
+    ) -> str:
+        """确保本机存在可执行的解压目录；缺失时按需从存储重新解压（原子目录替换）。"""
+
     def delete(self, artifact_id: str, stored_uri: str) -> None:
         """删除本地/远端制品文件（忽略缺失）。"""
+
+
+def _swap_extracted_dir(root: Path, stage_dir: Path, token: str) -> Path:
+    """将临时解压目录原子替换到 ``root/project``，并清理旧目录。"""
+    extract_dir = root / "project"
+    old_dir: Path | None = None
+    try:
+        if extract_dir.exists():
+            old_dir = root / f".project.{token}.old"
+            os.replace(extract_dir, old_dir)
+        os.replace(stage_dir, extract_dir)
+    except OSError:
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        os.replace(stage_dir, extract_dir)
+    finally:
+        if old_dir is not None and old_dir.exists():
+            shutil.rmtree(old_dir, ignore_errors=True)
+    return _detect_project_root(extract_dir).resolve()
+
+
+def _atomic_extract_zip(root: Path, zip_path: Path) -> Path:
+    """将已有 zip 解压到同级临时目录后原子替换 ``root/project``。"""
+    root.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    stage_dir = root / f".project.{token}.stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            safe_extractall(zf, stage_dir)
+    except zipfile.BadZipFile:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise ValueError(msg.UPLOAD_MUST_ZIP) from None
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    return _swap_extracted_dir(root, stage_dir, token)
 
 
 def _atomic_write_and_extract(
@@ -70,19 +111,8 @@ def _atomic_write_and_extract(
         raise
 
     os.replace(tmp_zip, zip_path)
-    old_dir: Path | None = None
-    try:
-        if extract_dir.exists():
-            old_dir = root / f".project.{token}.old"
-            os.replace(extract_dir, old_dir)
-        os.replace(stage_dir, extract_dir)
-    except OSError:
-        shutil.rmtree(extract_dir, ignore_errors=True)
-        os.replace(stage_dir, extract_dir)
-    finally:
-        if old_dir is not None and old_dir.exists():
-            shutil.rmtree(old_dir, ignore_errors=True)
-    return zip_path.resolve(), _detect_project_root(extract_dir).resolve()
+    project_root = _swap_extracted_dir(root, stage_dir, token)
+    return zip_path.resolve(), project_root
 
 
 class LocalArtifactStore:
@@ -106,6 +136,16 @@ class LocalArtifactStore:
     def resolve_zip_path(stored_uri: str) -> Path:
         root = artifacts_root()
         return resolve_file_under_root(stored_uri, root)
+
+    @staticmethod
+    def ensure_extracted(
+        artifact_id: str, stored_uri: str, extract_path: str = ""
+    ) -> str:
+        existing = (extract_path or "").strip()
+        if existing and Path(existing).is_dir():
+            return str(Path(existing).resolve())
+        zip_path = LocalArtifactStore.resolve_zip_path(stored_uri)
+        return str(_atomic_extract_zip(zip_path.parent, zip_path))
 
     @staticmethod
     def delete(artifact_id: str, stored_uri: str) -> None:
@@ -210,22 +250,12 @@ class S3ArtifactStore:
 
     def put_zip(self, artifact_id: str, data: bytes) -> tuple[str, str]:
         key = self._key(artifact_id)
-        # 先在本地校验并安全解压，确认合法 zip 后再上传 S3
+        # 先在本地校验并通过临时目录原子解压，确认合法 zip 后再上传 S3
         local_root = self._cache / artifact_id
-        local_root.mkdir(parents=True, exist_ok=True)
-        zip_path = local_root / "project.zip"
-        zip_path.write_bytes(data)
-        extract_dir = local_root / "project"
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                safe_extractall(zf, extract_dir)
-        except zipfile.BadZipFile:
-            shutil.rmtree(local_root, ignore_errors=True)
-            raise ValueError(msg.UPLOAD_MUST_ZIP) from None
-        except ValueError:
-            shutil.rmtree(local_root, ignore_errors=True)
-            raise
+        had_existing = local_root.exists()
+        _zip_path, project_root = _atomic_write_and_extract(
+            local_root, lambda p: p.write_bytes(data)
+        )
         try:
             self._s3.put_object(
                 Bucket=self._bucket,
@@ -234,30 +264,20 @@ class S3ArtifactStore:
                 ContentType="application/zip",
             )
         except Exception:
-            shutil.rmtree(local_root, ignore_errors=True)
+            if not had_existing:
+                shutil.rmtree(local_root, ignore_errors=True)
             raise
-        project_root = _detect_project_root(extract_dir)
         evict_s3_cache(self._cache, preserve_name=artifact_id)
         uri = f"s3://{self._bucket}/{key}"
-        return uri, str(project_root.resolve())
+        return uri, str(project_root)
 
     def put_zip_path(self, artifact_id: str, source: Path) -> tuple[str, str]:
         key = self._key(artifact_id)
         local_root = self._cache / artifact_id
-        local_root.mkdir(parents=True, exist_ok=True)
-        zip_path = local_root / "project.zip"
-        shutil.copyfile(source, zip_path)
-        extract_dir = local_root / "project"
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                safe_extractall(zf, extract_dir)
-        except zipfile.BadZipFile:
-            shutil.rmtree(local_root, ignore_errors=True)
-            raise ValueError(msg.UPLOAD_MUST_ZIP) from None
-        except ValueError:
-            shutil.rmtree(local_root, ignore_errors=True)
-            raise
+        had_existing = local_root.exists()
+        zip_path, project_root = _atomic_write_and_extract(
+            local_root, lambda p: shutil.copyfile(source, p)
+        )
         try:
             self._s3.upload_file(
                 str(zip_path),
@@ -266,10 +286,11 @@ class S3ArtifactStore:
                 ExtraArgs={"ContentType": "application/zip"},
             )
         except Exception:
-            shutil.rmtree(local_root, ignore_errors=True)
+            if not had_existing:
+                shutil.rmtree(local_root, ignore_errors=True)
             raise
         evict_s3_cache(self._cache, preserve_name=artifact_id)
-        return f"s3://{self._bucket}/{key}", str(_detect_project_root(extract_dir).resolve())
+        return f"s3://{self._bucket}/{key}", str(project_root)
 
     def resolve_zip_path(self, stored_uri: str) -> Path:
         root = artifacts_root()
@@ -290,9 +311,30 @@ class S3ArtifactStore:
                 pass
             return resolve_file_under_root(str(cached), root)
         cached.parent.mkdir(parents=True, exist_ok=True)
-        self._s3.download_file(bucket, key, str(cached))
+        tmp_zip = cached.parent / f".project.{uuid.uuid4().hex}.zip.tmp"
+        try:
+            self._s3.download_file(bucket, key, str(tmp_zip))
+            os.replace(tmp_zip, cached)
+        except Exception:
+            tmp_zip.unlink(missing_ok=True)
+            raise
         evict_s3_cache(self._cache, preserve_name=artifact_id)
         return resolve_file_under_root(str(cached), root)
+
+    def ensure_extracted(
+        self, artifact_id: str, stored_uri: str, extract_path: str = ""
+    ) -> str:
+        existing = (extract_path or "").strip()
+        if existing and Path(existing).is_dir():
+            try:
+                os.utime(existing, None)
+            except OSError:
+                pass
+            return str(Path(existing).resolve())
+        zip_path = self.resolve_zip_path(stored_uri)
+        project_root = _atomic_extract_zip(zip_path.parent, zip_path)
+        evict_s3_cache(self._cache, preserve_name=artifact_id)
+        return str(project_root)
 
     def delete(self, artifact_id: str, stored_uri: str) -> None:
         """删除远端对象与本地缓存；对象不存在时忽略。"""

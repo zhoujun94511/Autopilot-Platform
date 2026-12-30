@@ -2,7 +2,7 @@
 /**
  * DesignChat 消息列表（AUD-2026-12 Wave 2）。
  */
-import { computed, ref } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import type { ChatMessage } from "../../api/designChat";
 import {
   chatRoleLabel,
@@ -10,6 +10,8 @@ import {
   renderChatBody,
 } from "../../utils/chatMessageDisplay";
 import { CHAT_STARTER_QUESTIONS } from "../../utils/chatStarters";
+
+const MAX_RENDER_CACHE = 500;
 
 const props = defineProps<{
   messages: ChatMessage[];
@@ -27,7 +29,102 @@ const emit = defineEmits<{
 }>();
 
 const rootEl = ref<HTMLElement | null>(null);
-defineExpose({ rootEl });
+
+/** 按消息 id + role + content 缓存历史消息的 Markdown HTML，避免流式输出时重复解析。 */
+const renderCache = new Map<string, { role: string; content: string; html: string }>();
+
+function getRenderedMessageHtml(message: ChatMessage): string {
+  const key = String(message.id || "");
+  if (key) {
+    const cached = renderCache.get(key);
+    if (cached && cached.role === message.role && cached.content === message.content) {
+      return cached.html;
+    }
+  }
+  const html = renderChatBody(message.content, message.role);
+  if (key) {
+    if (renderCache.size >= MAX_RENDER_CACHE) {
+      const oldestKey = renderCache.keys().next().value;
+      if (oldestKey !== undefined) renderCache.delete(oldestKey);
+    }
+    renderCache.set(key, { role: message.role, content: message.content, html });
+  }
+  return html;
+}
+
+const renderedMessages = computed(() =>
+  props.messages.map((message) => ({
+    message,
+    html: getRenderedMessageHtml(message),
+  })),
+);
+
+/** 流式气泡与滚动底部通过 requestAnimationFrame 合帧节流，避免高频 token 导致 O(N) 正则与布局抖动。 */
+const throttledStreamingText = ref(props.streamingText);
+let streamingRafId: number | null = null;
+let scrollRafId: number | null = null;
+
+function cancelStreamingRaf() {
+  if (streamingRafId != null) {
+    cancelAnimationFrame(streamingRafId);
+    streamingRafId = null;
+  }
+}
+
+function cancelScrollRaf() {
+  if (scrollRafId != null) {
+    cancelAnimationFrame(scrollRafId);
+    scrollRafId = null;
+  }
+}
+
+function flushStreamingText() {
+  cancelStreamingRaf();
+  throttledStreamingText.value = props.streamingText;
+}
+
+function scrollToBottom(immediate = false) {
+  if (immediate) {
+    cancelScrollRaf();
+    const el = rootEl.value;
+    if (el) el.scrollTop = el.scrollHeight;
+    return;
+  }
+  if (scrollRafId != null) return;
+  scrollRafId = requestAnimationFrame(() => {
+    scrollRafId = null;
+    const el = rootEl.value;
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+}
+
+watch(
+  () => props.streamingText,
+  (next) => {
+    if (!next) {
+      flushStreamingText();
+      return;
+    }
+    if (streamingRafId != null) return;
+    streamingRafId = requestAnimationFrame(() => {
+      streamingRafId = null;
+      throttledStreamingText.value = props.streamingText;
+    });
+  },
+);
+
+const streamingHtml = computed(() =>
+  throttledStreamingText.value
+    ? renderChatBody(throttledStreamingText.value, "assistant")
+    : "",
+);
+
+onUnmounted(() => {
+  cancelStreamingRaf();
+  cancelScrollRaf();
+});
+
+defineExpose({ rootEl, scrollToBottom, flushStreamingText });
 
 const displayStarters = computed(() =>
   props.starters.length ? props.starters : [...CHAT_STARTER_QUESTIONS],
@@ -88,17 +185,17 @@ const displayStarters = computed(() =>
         </ul>
       </div>
       <div
-        v-for="m in messages"
-        :key="m.id"
+        v-for="item in renderedMessages"
+        :key="item.message.id"
         class="msg-bubble"
-        :class="m.role === 'assistant' ? 'assistant' : 'user'"
+        :class="item.message.role === 'assistant' ? 'assistant' : 'user'"
       >
         <div class="bubble-head">
-          {{ chatRoleLabel(m.role) }}
-          <span v-if="m.model_name" class="model-tag">{{ m.model_name }}</span>
-          <span v-if="m.created_at" class="time-tag">{{ formatChatTime(m.created_at) }}</span>
+          {{ chatRoleLabel(item.message.role) }}
+          <span v-if="item.message.model_name" class="model-tag">{{ item.message.model_name }}</span>
+          <span v-if="item.message.created_at" class="time-tag">{{ formatChatTime(item.message.created_at) }}</span>
         </div>
-        <div class="bubble-body md" v-html="renderChatBody(m.content, m.role)" />
+        <div class="bubble-body md" v-html="item.html" />
       </div>
       <div v-if="streamingText" class="msg-bubble assistant streaming">
         <div class="bubble-head">
@@ -106,7 +203,7 @@ const displayStarters = computed(() =>
           <span v-if="streamMode === 'buffered'" class="stream-badge">缓冲分块</span>
           <span v-else-if="streamMode === 'token'" class="stream-badge token">流式</span>
         </div>
-        <div class="bubble-body md" v-html="renderChatBody(streamingText, 'assistant')" />
+        <div class="bubble-body md" v-html="streamingHtml" />
       </div>
     </template>
   </div>

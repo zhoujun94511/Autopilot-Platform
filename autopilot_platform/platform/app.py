@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from .core.db import init_db, reset_engine
 from .core.error_handlers import register_error_handlers
 from .core.logging_setup import setup_platform_logging
+from .core.body_limit_middleware import BodyLimitMiddleware
 from .core.query_privacy import RedactSensitiveQueryMiddleware
 from .core.rate_limit_middleware import ApiRateLimitMiddleware
 from .core.request_context import RequestContextMiddleware
@@ -37,8 +38,14 @@ from .core.settings import (
     metrics_enabled,
 )
 from .core.urls import default_cors_origins
+from autopilot_platform.core.aes_transport import (
+    AES_HEADER,
+    AES_KEY_ID_HEADER,
+    AesTransportMiddleware,
+)
 from .api import intent_heal as intent_heal_api
 from .api import remote_group as remote_group_api
+from .api import security as security_api
 from .api import tokens as tokens_api
 from .api import webhooks as webhooks_api
 from .ops.scheduler_loop import start_schedule_loop, stop_schedule_loop
@@ -410,6 +417,8 @@ def create_app(*, database_url: str | None = None) -> FastAPI:
         openapi_url=None if is_production() else "/openapi.json",
     )
 
+    app.add_middleware(AesTransportMiddleware)
+    app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(ApiRateLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
@@ -417,6 +426,7 @@ def create_app(*, database_url: str | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[AES_HEADER, AES_KEY_ID_HEADER],
     )
     # 后添加的中间件更靠外；在 access log 写出前脱敏 ?access_token=
     app.add_middleware(SecurityHeadersMiddleware)
@@ -549,6 +559,7 @@ def create_app(*, database_url: str | None = None) -> FastAPI:
         return PlainTextResponse(text, media_type="text/plain; version=0.0.4; charset=utf-8")
 
     app.include_router(auth_router)
+    app.include_router(security_api.router)
     app.include_router(router)
     app.include_router(tokens_api.router)
     app.include_router(webhooks_api.router)

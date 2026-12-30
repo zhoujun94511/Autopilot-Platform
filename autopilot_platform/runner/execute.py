@@ -455,12 +455,18 @@ def execute_job(
         # D3：把工程内 evidence 打进 report_tmp，避免制品临时目录被清理后丢失
         try:
             ev_src = os.path.join(project_dir, "reports", "evidence")
-            if os.path.isdir(ev_src) and any(os.scandir(ev_src)):
+            if os.path.isdir(ev_src) and not os.path.islink(ev_src) and any(os.scandir(ev_src)):
                 zip_path = os.path.join(report_tmp, "evidence.zip")
+                real_project_dir = Path(os.path.realpath(project_dir))
                 with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                     for root, _dirs, files in os.walk(ev_src):
                         for fn in files:
                             abs_f = os.path.join(root, fn)
+                            if os.path.islink(abs_f):
+                                continue
+                            real_f = Path(os.path.realpath(abs_f))
+                            if not real_f.is_relative_to(real_project_dir):
+                                continue
                             # zip 内路径：reports/evidence/...
                             rel = os.path.relpath(abs_f, project_dir).replace("\\", "/")
                             zf.write(abs_f, rel)
