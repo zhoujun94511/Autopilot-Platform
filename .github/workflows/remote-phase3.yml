@@ -33,7 +33,7 @@ jobs:
           cache: npm
           cache-dependency-path: autopilot_platform/frontend/package-lock.json
       - name: Install Python dependencies
-        run: pip install -e ".[dev,runner_remote]"
+        run: pip install -e ".[dev,runner,runner_remote]"
       - name: Remote backend tests
         run: pytest tests/test_device_remote_sessions.py tests/test_remote_link_whitebox.py tests/test_remote_device_dialog_js.py tests/test_remote_turn_optional.py tests/test_remote_phase3_live.py -q
       # TURN：未配置 secrets 时 test_remote_turn_optional 自动 skip
