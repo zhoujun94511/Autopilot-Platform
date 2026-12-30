@@ -324,7 +324,7 @@ def list_reports(
             (ReportRow.app_build_id == bid)
             | ((ReportRow.app_build_id.is_(None)) & (JobRow.app_build_id == bid))
         )
-    if need_auth_filter:
+    if need_auth_filter and auth is not None:
         vis = resource_visibility_clause(
             db,
             auth,
