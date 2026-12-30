@@ -47,9 +47,39 @@ def _write_spec(spec: dict, out: Path, *, pretty: bool) -> None:
     print(f"[export_openapi] wrote {out} ({paths} paths)")
 
 
+def _normalize_schema_node(node: object) -> object:
+    """屏蔽跨 FastAPI/Pydantic 版本生成的非业务契约差异（如 UploadFile binary 写法）。"""
+    if isinstance(node, list):
+        return [_normalize_schema_node(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: _normalize_schema_node(v) for k, v in node.items()}
+    if out.get("type") == "string" and out.get("contentMediaType") == "application/octet-stream":
+        out.pop("contentMediaType", None)
+        out["format"] = "binary"
+    return out
+
+
+def _normalize_for_contract(spec: dict) -> dict:
+    """归一化 FastAPI 框架内置 schema（ValidationError 等）与 UploadFile 表达差异，
+    同时保持所有业务 paths / methods / 参数 / 业务模型字段的严格比对。"""
+    norm = _normalize_schema_node(spec)
+    assert isinstance(norm, dict)
+    if isinstance(norm.get("openapi"), str) and norm["openapi"].startswith("3.1."):
+        norm["openapi"] = "3.1.x"
+    components = norm.get("components")
+    if isinstance(components, dict):
+        schemas = components.get("schemas")
+        if isinstance(schemas, dict):
+            for builtin in ("ValidationError", "HTTPValidationError"):
+                if builtin in schemas:
+                    schemas[builtin] = {"__fastapi_builtin__": builtin}
+    return norm
+
+
 def _canonical(spec: dict) -> str:
-    """稳定序列化，供契约 diff（忽略键序 / 空白差异）。"""
-    return json.dumps(spec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    """稳定序列化，供契约 diff（忽略键序 / 空白及 FastAPI 内置版本差异）。"""
+    return json.dumps(_normalize_for_contract(spec), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def check_contract(*, contract_path: Path | None = None) -> int:
