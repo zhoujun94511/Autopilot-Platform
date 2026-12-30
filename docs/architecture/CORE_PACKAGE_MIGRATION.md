@@ -42,13 +42,13 @@
 python tools/build_core_wheel.py --offline --smoke --outdir dist-core
 
 # 推荐发布方式：推送 core-v* Tag 自动触发 GitHub Actions 发布 GitHub Release（免 PyPI 账号）
-git tag core-v0.1.0
-git push origin core-v0.1.0
+git tag core-v0.1.1
+git push origin core-v0.1.1
 
 # 发布后在独立 Runner / Platform / CI 虚拟环境直接通过 pip 安装：
-pip install https://github.com/zhoujun94511/AutoPilot/releases/download/core-v0.1.0/autopilot_core-0.1.0-py3-none-any.whl
+pip install https://github.com/zhoujun94511/AutoPilot/releases/download/core-v0.1.1/autopilot_core-0.1.1-py3-none-any.whl
 # 或叠加移动端 / 数据 / Playwright 扩展：
-pip install "autopilot-core[mobile,data,web_playwright] @ https://github.com/zhoujun94511/AutoPilot/releases/download/core-v0.1.0/autopilot_core-0.1.0-py3-none-any.whl"
+pip install "autopilot-core[mobile,data,web_playwright] @ https://github.com/zhoujun94511/AutoPilot/releases/download/core-v0.1.1/autopilot_core-0.1.1-py3-none-any.whl"
 ```
 
 > **版本约定**：`autopilot-core` 采用语义化版本（如 `0.1.0`），与 `contracts/VERSION` 主次版本联动；Platform Runner 通过显式版本范围钉住兼容窗口（例如 `autopilot-core>=0.1.0,<0.2.0`）。

@@ -24,6 +24,7 @@ class _SqliteConn:
         self.conn.row_factory = sqlite3.Row
 
     def query(self, sql: str) -> list[dict]:
+        # noinspection PyBroadException
         try:
             cur = self.conn.execute(sql)
             rows = [dict(r) for r in cur.fetchall()]
@@ -62,6 +63,7 @@ class _SqlAlchemyConn:
         self._text = text
 
     def query(self, sql: str) -> list[dict]:
+        # noinspection PyBroadException
         try:
             result = self.conn.execute(self._text(sql))
             # noinspection PyProtectedMember
@@ -73,6 +75,7 @@ class _SqlAlchemyConn:
         return rows
 
     def execute_script(self, sql: str) -> None:
+        # noinspection PyBroadException
         try:
             self.conn.execute(self._text(sql))
             self.conn.commit()
@@ -81,6 +84,7 @@ class _SqlAlchemyConn:
             raise
 
     def execute(self, sql: str) -> None:
+        # noinspection PyBroadException
         try:
             self.conn.execute(self._text(sql))
             self.conn.commit()
